@@ -161,12 +161,45 @@ def _classify_track(j: dict) -> str:
         return "DS"
     return "AI"
 
+def _env_int(name: str, default: int, lo: int, hi: int) -> int:
+    """A whole-number setting from the environment, held within lo..hi. A value
+    that is not a number falls back to the default: a typo in the task
+    definition must not stop a run."""
+    raw = os.environ.get(name, "").strip()
+    try:
+        value = int(raw) if raw else default
+    except ValueError:
+        print(f"  [Scorer] {name} is not a whole number: using {default}")
+        value = default
+    return max(lo, min(hi, value))
+
+
 BATCH_SIZE = 10
+
+# Room for the answer to one group of BATCH_SIZE ads (2026-12-01). At 1,500
+# tokens six answers were cut off in four runs from 25 to 29 November
+# ("Unterminated string" near character 4,900 to 5,800): ten verdicts with
+# reason, missing_keywords and cv_hint can need more. The longest reasons run
+# to about 800 characters, so ten full verdicts come to about 12,000
+# characters, some 3,500 tokens. Only the tokens written are billed.
+SCORE_MAX_TOKENS = _env_int("JOBHUNTER_SCORE_MAX_TOKENS", 4096, 1000, 16000)
 
 # Mean Haiku score per batch from the last run - a drift signal for
 # run_stats.jsonl. If batch means trend up or down over weeks with a stable
 # job mix, the judge is drifting, not the market.
 SCORE_BATCH_MEANS: list = []
+
+# What went wrong or was corrected while scoring, for run_stats.jsonl
+# (main.node_persist, key "scoring"; 2026-12-01). score_jobs sets them to 0.
+#   unscored      jobs left without a score at the end (node_persist retries them)
+#   left_out      jobs a usable answer left out, counted each time (asked again)
+#   cut_off       answers that stopped at SCORE_MAX_TOKENS
+#   asked_again   extra requests for halves of a group or for left-out jobs
+#   capped        scores lowered to the cap the model named in its answer
+#   cap_mismatch  reasons naming a cap below the score, with no cap field (kept)
+#   cap_ignored   cap fields outside the prompt's caps (not applied)
+SCORE_CHECKS: dict = {"unscored": 0, "left_out": 0, "cut_off": 0, "asked_again": 0,
+                      "capped": 0, "cap_mismatch": 0, "cap_ignored": 0}
 
 # Two-stage scoring (budget mode):
 #   Stage 2 - Haiku scores everything that survives the pre-screen (cheap bulk)
@@ -217,6 +250,9 @@ _SCORE_SCHEMA = {
                     "reason": {"type": "string"},
                     "missing_keywords": {"type": "array", "items": {"type": "string"}},
                     "cv_hint": {"type": "string"},
+                    # The lowest hard cap that applied, left out when none did
+                    # (2026-12-01): _check_cap holds the score to it.
+                    "cap": {"type": "integer"},
                 },
                 "required": ["index", "score", "reason"],
                 "additionalProperties": False,
@@ -548,6 +584,43 @@ _RE_UNPAID = re.compile(
     re.IGNORECASE,
 )
 
+# 2026-12-01: "Unpaid Internship- AI-Stable diffusion & Generative AI Image
+# generation" was emailed with 62. Check 8 read only the ad text, never the
+# title, and the text said "(Unpaid mandatory Internship)": a word between the
+# two, which the pattern above does not allow. A title that says unpaid now
+# decides (unless it also says paid: "paid or unpaid"), and the text is read in
+# the other common word orders, for one job, not plural statements such as "we
+# offer no unpaid internships". A word for time off right after "unpaid" is a
+# benefit, not the pay of the job ("unpaid leave", "no unpaid overtime"), and a
+# denial just before the words keeps the ad ("kein unbezahltes Praktikum").
+_TIME_OFF = (r"(?:leave|overtime|time|days?|vacations?|holidays?|sabbaticals?|breaks?"
+             r"|urlaub\w*|(?:ü|ue)berstunden)\b")
+_RE_UNPAID_TITLE = re.compile(rf"\b(?:unpaid|unbezahlt\w*)\b(?!\s+{_TIME_OFF})", re.IGNORECASE)
+_RE_PAID_WORD = re.compile(r"\b(?:paid|bezahlt)", re.IGNORECASE)
+_RE_UNPAID_WORDING = re.compile(
+    rf"\bunpaid,?\s+(?!{_TIME_OFF})(?:[\w-]+\s+){{0,2}}?(?:internship|intern|position|role|placement|traineeship)\b"
+    r"|\b(?:internship|position|role|placement|traineeship|\w*praktikum|stelle)\s*(?:is\s+|will\s+be\s+|ist\s+)?"
+    rf"[(|:,\-–]?\s*(?:unpaid|unbezahlt)\b(?!\s+{_TIME_OFF})"
+    r"|\bunbezahlte[snr]?\s+(?:\w*praktikum|stelle|position|t(?:ä|ae)tigkeit|mitarbeit)\b",
+    re.IGNORECASE,
+)
+
+
+def _unpaid_rule_wide() -> bool:
+    """JOBHUNTER_UNPAID_RULE=narrow restores check 8 as it was before 2026-12-01."""
+    return os.environ.get("JOBHUNTER_UNPAID_RULE", "wide").strip().lower() != "narrow"
+
+
+def _says_unpaid(t_low: str, d_low: str) -> bool:
+    """The wider reading of check 8: an unpaid title, or one of the wordings
+    above in the ad text that no denial stands right before."""
+    if _RE_UNPAID_TITLE.search(t_low) and not _RE_PAID_WORD.search(t_low):
+        return True
+    for m in _RE_UNPAID_WORDING.finditer(d_low):
+        if not _RE_DEMAND_DENIED_BEFORE.search(d_low[max(0, m.start() - 25):m.start()]):
+            return True
+    return False
+
 # Fluent / business / native German required - catches English-language JDs
 # that bury the German requirement in the body.  The candidate's German level
 # is below that bar (see candidate_facts in the private profile).
@@ -805,7 +878,7 @@ def _hard_disqualify(j: dict) -> tuple[bool, str, str]:
             return True, "Primary focus is web analytics (GA4/tag management), not ML/AI", "web_analytics"
 
     # -- Check 8: Unpaid / equity-only ----------------------------------------
-    if _RE_UNPAID.search(d_low):
+    if _RE_UNPAID.search(d_low) or (_unpaid_rule_wide() and _says_unpaid(t_low, d_low)):
         return True, "Unpaid or equity-only role \u2014 not paid employment", "unpaid"
 
     # -- Check 9: Master's degree strictly required (no Bachelor's alternative)
@@ -1057,6 +1130,8 @@ OUTPUT FORMAT
 Return ONLY a valid JSON array. No preamble, no markdown fences, no commentary.
 Each entry MUST have: {{"index": N, "score": 0-100, "reason": "ONE concrete sentence: identify the cap that applied OR the tier match, and the single biggest factor."}}
 
+When a hard cap applied (the HARD CAPS above, the off-target cap at 25 and the work-authorization limit of 15 included), ALSO include "cap": the LOWEST cap that applied, as a number: 15, 20, 25, 35 or 50. Leave "cap" out when no cap applied. If your reason names a cap, "cap" MUST be set, and "score" must not be above it.
+
 For any job you score >= 55, ALSO include two tailoring fields (omit them for lower scores):
 - "missing_keywords": array of 4-8 EXACT terms/skills/tools the job description requires that are absent or weak in the candidate's CV profile above (e.g. ["Airflow", "dbt", "Tableau", "stakeholder management"]). These are what he should add/emphasise before applying so his CV passes the ATS keyword filter for THIS job. Use the job's own wording.
 - "cv_hint": ONE short concrete sentence telling him how to re-angle his CV for this specific role (e.g. "{F["cv_hint_example"]}").
@@ -1082,7 +1157,13 @@ JOBS:
 
 # How much of an ad's text the model is shown. main._archive_scored records it
 # with every kept posting, so the archive says what a score was based on.
-SNIPPET_CHARS = 1500
+# 2026-12-01: the whole text the pipeline keeps (scrapers.job keeps 5,000
+# characters, LinkedIn rows 3,000) instead of the first 1,500. In two emailed
+# ads the line saying German is not required stood at characters 2,064 and
+# 2,470, and reasons said "truncated JD". From the texts of 741 judged ads
+# (25 Nov to 1 Dec) this adds some 19,000 to 25,000 input tokens to a run,
+# about a cent at batch prices. JOBHUNTER_SNIPPET_CHARS=1500 restores the old view.
+SNIPPET_CHARS = _env_int("JOBHUNTER_SNIPPET_CHARS", 5000, 500, 20000)
 
 
 def _format_job_block(jobs: list[dict]) -> str:
@@ -1110,9 +1191,67 @@ def _build_prompt(batch: list[dict]) -> str:
     return prompt
 
 
-def _apply_scores(batch: list[dict], raw: str) -> None:
+# The hard caps the prompt names (HARD CAPS and OFF-TARGET in _system_prompt).
+# A "cap" field with any other value is not applied: a cap the model made up
+# must not lower a job (2026-12-01).
+_HARD_CAPS = (15, 20, 25, 35, 50)
+# A cap named in the words of a reason: "Capped at 20", "domain cap 20
+# applies", "cap of 35", "the 50 cap". Only counted, never applied: a misread
+# such as "would be capped at 20 if ..." must not drop a good job.
+_RE_CAP_IN_WORDS = re.compile(r"\bcap(?:s|ped)?\s*(?:at|of|to|=|:)?\s*(\d{1,3})\b|\b(\d{1,3})[\s-]*cap\b",
+                              re.IGNORECASE)
+
+
+def _cap_enforced() -> bool:
+    """JOBHUNTER_SCORE_CAP=off keeps the model's score; the cap is still recorded."""
+    return os.environ.get("JOBHUNTER_SCORE_CAP", "on").strip().lower() != "off"
+
+
+def _is_int(value) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _cap_named_in_words(reason: str):
+    """The lowest cap a reason names in words, or None."""
+    named = [int(a or b) for a, b in _RE_CAP_IN_WORDS.findall(reason or "")]
+    named = [n for n in named if 0 < n < 100]
+    return min(named) if named else None
+
+
+def _check_cap(j: dict, score, reason: str, cap):
+    """Hold a verdict to the cap the model named in its own answer, and return
+    the score to keep (2026-12-01). Seven emailed jobs carried a score above
+    the cap their own reason named ("Capped at 20: requires ... C1 German"
+    with 45, "capped at 50" with 72), although the prompt says boosts never
+    exceed a cap and penalties come after it. The cap is kept on the job for
+    the archive, and the model's own number in _score_before_cap."""
+    title = (j.get("title") or "")[:70]
+    if _is_int(cap) and cap in _HARD_CAPS:
+        j["cap"] = cap
+        if _is_int(score) and score > cap and _cap_enforced():
+            print(f"  [Scorer] score {score} lowered to {cap}, the cap the model named: "
+                  f"{title} | {reason[:120]}")
+            j["_score_before_cap"] = score
+            SCORE_CHECKS["capped"] += 1
+            return cap
+        return score
+    if cap is not None:
+        SCORE_CHECKS["cap_ignored"] += 1
+        print(f"  [Scorer] cap {str(cap)[:12]} is not one of the prompt's caps, not applied: {title}")
+    named = _cap_named_in_words(reason)
+    if named is not None and _is_int(score) and score > named:
+        SCORE_CHECKS["cap_mismatch"] += 1
+        print(f"  [Scorer] the reason names a cap of {named} but the score is {score} and the answer "
+              f"set no cap field (score kept): {title} | {reason[:120]}")
+    return score
+
+
+def _apply_scores(batch: list[dict], raw: str) -> set:
     """Parse a scoring response (structured output or legacy fenced JSON) and
-    write score/reason/tailoring fields onto the batch in place."""
+    write score/reason/tailoring fields onto the batch in place. Returns the
+    indexes the answer gave a verdict for; a job that is not among them got no
+    answer (2026-12-01). An entry that cannot be read counts as missing, and
+    no longer costs the readable entries next to it."""
     raw = raw.strip()
     # Legacy fence-stripping kept as a harmless fallback
     if raw.startswith("```"):
@@ -1121,19 +1260,31 @@ def _apply_scores(batch: list[dict], raw: str) -> None:
             raw = raw[4:]
     data = json.loads(raw.strip())
     scores = data["scores"] if isinstance(data, dict) else data
+    answered: set = set()
     for item in scores:
-        idx = item["index"]
-        if 0 <= idx < len(batch):
-            batch[idx]["score"] = item.get("score", 0)
-            batch[idx]["reason"] = item.get("reason", "")
-            # Optional tailoring fields (present for score >= 55). Kept only
-            # when non-empty so a later pass can't blank out an earlier one.
-            mk = item.get("missing_keywords")
-            if isinstance(mk, list) and mk:
-                batch[idx]["missing_keywords"] = [str(x) for x in mk][:8]
-            hint = item.get("cv_hint")
-            if isinstance(hint, str) and hint.strip():
-                batch[idx]["cv_hint"] = hint.strip()
+        idx = item.get("index") if isinstance(item, dict) else None
+        if not _is_int(idx) or not 0 <= idx < len(batch):
+            continue
+        j = batch[idx]
+        reason = item.get("reason")
+        if not isinstance(reason, str) or not reason.strip():
+            # A verdict without words is still a verdict. An empty reason is
+            # what _finalize_scores reads as "no answer".
+            reason = "(no reason given)"
+        j.pop("cap", None)                  # a new verdict replaces an earlier one whole
+        j.pop("_score_before_cap", None)
+        j["score"] = _check_cap(j, item.get("score", 0), reason, item.get("cap"))
+        j["reason"] = reason
+        # Optional tailoring fields (present for score >= 55). Kept only
+        # when non-empty so a later pass can't blank out an earlier one.
+        mk = item.get("missing_keywords")
+        if isinstance(mk, list) and mk:
+            j["missing_keywords"] = [str(x) for x in mk][:8]
+        hint = item.get("cv_hint")
+        if isinstance(hint, str) and hint.strip():
+            j["cv_hint"] = hint.strip()
+        answered.add(idx)
+    return answered
 
 
 # Marker left in `reason` when the model returned no score for a job. main.py's
@@ -1142,41 +1293,131 @@ SCORER_FAILED_PREFIX = "[scorer-failed]"
 
 
 def _finalize_scores(batch: list[dict]) -> list[dict]:
-    """Guarantee every job leaves with a score. setdefault keeps this safe for
-    the Sonnet re-score stage too: on a Stage-3 failure the jobs already
-    carry their Haiku score/reason and are left untouched, while a Stage-2
-    failure yields score 0 instead of a missing key that would crash main."""
+    """Guarantee every job leaves with a score, and that a job without a
+    verdict leaves with the marker node_persist retries.
+
+    The marker used to be written with setdefault, which never wrote it in a
+    real run: scrapers.job() gives every job "score": 0 and "reason": "", so a
+    job the answer left out was saved as judged with an empty reason and marked
+    seen (2026-12-01: 16 jobs from 20 November to 1 December). A job counts as
+    judged when it carries a reason, which _apply_scores writes for every
+    verdict. A verdict from an earlier pass (a re-score stage) is kept when the
+    later pass fails; a pre-screened job keeps its "[Pre-screened]" reason."""
     for j in batch:
-        j.setdefault("score", 0)
-        j.setdefault("reason", f"{SCORER_FAILED_PREFIX} no score returned")
+        reason = j.get("reason")
+        if isinstance(reason, str) and reason.strip() and not reason.startswith(SCORER_FAILED_PREFIX):
+            j.setdefault("score", 0)
+            continue
+        j["score"] = 0
+        j["reason"] = f"{SCORER_FAILED_PREFIX} no score returned"
     return batch
+
+
+# How often a group may be asked again in smaller parts (2026-12-01): halved
+# after two answers that came back but could not be used (cut off, unreadable,
+# or naming none of the jobs), and asked again for the jobs a usable answer
+# left out. Three levels take a group of ten down to one or two jobs.
+_SCORE_SPLIT_DEPTH = 3
+# Extra requests of that kind in one run, all groups together. If every answer
+# breaks (an answer format that changed, say), this stops them multiplying the
+# bill; the jobs left are marked and tried again by the next run.
+_EXTRA_ASKS_MAX = 30
+
+
+def _reask_on() -> bool:
+    """JOBHUNTER_SCORE_REASK=off: no halves and no second question for left-out
+    jobs (the jobs are still marked, and node_persist retries them)."""
+    return os.environ.get("JOBHUNTER_SCORE_REASK", "on").strip().lower() != "off"
+
+
+def _cut_off(message) -> bool:
+    """The answer stopped at max_tokens. The Messages API reports it as
+    stop_reason "max_tokens", on a direct response and on the message of a
+    batch entry alike (always set outside streaming)."""
+    return getattr(message, "stop_reason", None) == "max_tokens"
+
+
+def _ask_once(batch: list[dict], model: str, cv_profile: str):
+    """One request on the direct route. Returns (indexes answered, None), or
+    (None, (kind, why)): kind "request" when the request itself failed (the
+    service is down or refuses), "answer" when an answer came back but was cut
+    off, could not be read or named none of the jobs."""
+    try:
+        prompt = _build_prompt(batch)
+    except Exception as e:
+        return None, ("answer", f"the request could not be built ({type(e).__name__}: {e})")
+    try:
+        response = _client().messages.create(
+            model=model,
+            max_tokens=SCORE_MAX_TOKENS,
+            system=_system_blocks(cv_profile),
+            messages=[{"role": "user", "content": prompt}],
+            output_config=_OUTPUT_CONFIG,
+            **_thinking_kwargs(model),
+        )
+    except Exception as e:
+        return None, ("request", str(e))
+    _record_usage(model, getattr(response, "usage", None))
+    if _cut_off(response):
+        SCORE_CHECKS["cut_off"] += 1
+        return None, ("answer", f"answer cut off at the limit of {SCORE_MAX_TOKENS} tokens")
+    try:
+        text = next(b.text for b in response.content if getattr(b, "type", "text") == "text")
+        answered = _apply_scores(batch, text)
+    except Exception as e:
+        return None, ("answer", str(e) or type(e).__name__)
+    if not answered:
+        return None, ("answer", "the answer named none of the jobs")
+    return answered, None
+
+
+def _score_group(batch: list[dict], model: str, cv_profile: str, depth: int = 0) -> None:
+    """Score one group on the direct route, in place. Two attempts, as before.
+    Then, when an answer came back but could not be used, each half is asked
+    for separately, so one long or broken answer cannot cost the whole group;
+    and the jobs a usable answer left out are asked for again. Both stop at
+    _SCORE_SPLIT_DEPTH and at the run's _EXTRA_ASKS_MAX. Whatever is still
+    without a verdict is marked by _finalize_scores."""
+    if not batch:
+        return
+    answered, answer_broke = None, False
+    for attempt in (1, 2):
+        if depth:
+            if SCORE_CHECKS["asked_again"] >= _EXTRA_ASKS_MAX:
+                return                      # score_jobs says so once, at the end
+            SCORE_CHECKS["asked_again"] += 1
+        answered, failure = _ask_once(batch, model, cv_profile)
+        if answered is not None:
+            break
+        kind, why = failure
+        answer_broke = answer_broke or kind == "answer"
+        print(f"  [Scorer] batch failed (attempt {attempt}/2): {why}")
+        if attempt == 1:
+            time.sleep(3)
+    go_on = _reask_on() and depth < _SCORE_SPLIT_DEPTH
+    if answered is None:
+        # A service that is down is not helped by smaller requests: only an
+        # answer that came back and could not be used leads to halves.
+        if go_on and answer_broke and len(batch) > 1:
+            half = (len(batch) + 1) // 2
+            print(f"  [Scorer] asking for the {len(batch)} jobs in two halves")
+            _score_group(batch[:half], model, cv_profile, depth + 1)
+            _score_group(batch[half:], model, cv_profile, depth + 1)
+        return
+    missing = [j for i, j in enumerate(batch) if i not in answered]
+    if missing:
+        SCORE_CHECKS["left_out"] += len(missing)
+        print(f"  [Scorer] the answer left out {len(missing)} of {len(batch)} jobs"
+              + (": asking again for those" if go_on else ""))
+        if go_on:
+            _score_group(missing, model, cv_profile, depth + 1)
 
 
 def _score_batch(batch: list[dict], model: str = HAIKU_MODEL,
                  cv_profile: str = CV_PROFILE) -> list[dict]:
-    prompt = _build_prompt(batch)
-
     # Two attempts: one transient API error / malformed response must not cost
-    # a batch of jobs.
-    for attempt in (1, 2):
-        try:
-            response = _client().messages.create(
-                model=model,
-                max_tokens=1500,
-                system=_system_blocks(cv_profile),
-                messages=[{"role": "user", "content": prompt}],
-                output_config=_OUTPUT_CONFIG,
-                **_thinking_kwargs(model),
-            )
-            _record_usage(model, getattr(response, "usage", None))
-            _apply_scores(batch, response.content[0].text)
-            break
-
-        except Exception as e:
-            print(f"  [Scorer] batch failed (attempt {attempt}/2): {e}")
-            if attempt == 1:
-                time.sleep(3)
-
+    # a batch of jobs (_score_group).
+    _score_group(batch, model, cv_profile)
     return _finalize_scores(batch)
 
 
@@ -1197,7 +1438,7 @@ def _score_groups_via_batch_api(groups: list[tuple[list[dict], str, str]]) -> bo
                 "custom_id": f"g{gi}",
                 "params": {
                     "model": model,
-                    "max_tokens": 1500,
+                    "max_tokens": SCORE_MAX_TOKENS,
                     "system": _system_blocks(profile, long_ttl=True),
                     "messages": [{"role": "user", "content": prompt}],
                     "output_config": _OUTPUT_CONFIG,
@@ -1237,35 +1478,54 @@ def _score_groups_via_batch_api(groups: list[tuple[list[dict], str, str]]) -> bo
                 timed_out = True
                 break
 
-        ok, redo = 0, []
+        ok, redo, left_out = 0, [], []
         seen_ids = set()
         for result in _client().messages.batches.results(batch.id):
             seen_ids.add(result.custom_id)
             gi = int(result.custom_id[1:])
             grp, model, profile = groups[gi]
-            if result.result.type == "succeeded":
-                try:
-                    msg = result.result.message
-                    text = next(b.text for b in msg.content if b.type == "text")
-                    _record_usage(model, getattr(msg, "usage", None), batched=True)
-                    _apply_scores(grp, text)
-                    ok += 1
-                except Exception as e:
-                    print(f"  [BatchAPI] parse failed for {result.custom_id}: {e}")
-                    redo.append(gi)
-            else:
+            if result.result.type != "succeeded":
                 redo.append(gi)
+                continue
+            try:
+                msg = result.result.message
+                _record_usage(model, getattr(msg, "usage", None), batched=True)
+                if _cut_off(msg):
+                    SCORE_CHECKS["cut_off"] += 1
+                    raise ValueError(f"answer cut off at the limit of {SCORE_MAX_TOKENS} tokens")
+                text = next(b.text for b in msg.content if b.type == "text")
+                answered = _apply_scores(grp, text)
+                if not answered:
+                    raise ValueError("the answer named none of the jobs")
+            except Exception as e:
+                print(f"  [BatchAPI] parse failed for {result.custom_id}: {e}")
+                redo.append(gi)
+                continue
+            ok += 1
+            # Jobs this answer left out are asked for again on the direct
+            # route (2026-12-01): they used to keep the preset score 0.
+            missing = [j for i, j in enumerate(grp) if i not in answered]
+            if missing:
+                SCORE_CHECKS["left_out"] += len(missing)
+                print(f"  [BatchAPI] the answer for {result.custom_id} left out "
+                      f"{len(missing)} of {len(grp)} jobs")
+                left_out.append((missing, model, profile))
         # Entries the batch never returned at all also need the sync fallback
         redo.extend(gi for gi in range(len(groups)) if f"g{gi}" not in seen_ids)
 
         for gi in redo:
             grp, model, profile = groups[gi]
             _score_batch(grp, model=model, cv_profile=profile)
+        if _reask_on():
+            for missing, model, profile in left_out:
+                _score_group(missing, model, profile, depth=1)
         for grp, _, _ in groups:
             _finalize_scores(grp)
         print(f"  [BatchAPI] {'timed out' if timed_out else 'done'} after ~{waited}s: "
               f"{ok}/{len(groups)} groups from the batch (50% off), "
-              f"{len(redo)} re-scored synchronously")
+              f"{len(redo)} re-scored synchronously, "
+              f"{sum(len(m) for m, _, _ in left_out)} jobs left out of an answer"
+              + (" and asked for again" if _reask_on() else ""))
         return True
 
     except Exception as e:
@@ -1275,6 +1535,8 @@ def _score_groups_via_batch_api(groups: list[tuple[list[dict], str, str]]) -> bo
 
 def score_jobs(jobs: list[dict]) -> list[dict]:
     print(f"Scoring {len(jobs)} jobs...")
+    for key in SCORE_CHECKS:
+        SCORE_CHECKS[key] = 0
 
     # -- Stage 1: hard pre-screening (no Claude API call) ----------------------
     to_score: list[dict] = []
@@ -1338,6 +1600,16 @@ def score_jobs(jobs: list[dict]) -> list[dict]:
             time.sleep(1)
             print(f"  Scored {done}/{len(to_score)}")
     scored = [j for grp, _, _ in groups for j in grp]
+
+    # Jobs still without a verdict carry SCORER_FAILED_PREFIX: node_persist
+    # keeps them unseen for another try, main.node_score names them in the
+    # digest (2026-12-01).
+    SCORE_CHECKS["unscored"] = sum(1 for j in scored
+                                   if str(j.get("reason", "")).startswith(SCORER_FAILED_PREFIX))
+    print("  Scoring checks: " + ", ".join(f"{k} {v}" for k, v in SCORE_CHECKS.items()))
+    if SCORE_CHECKS["asked_again"] >= _EXTRA_ASKS_MAX:
+        print(f"  [Scorer] the limit of {_EXTRA_ASKS_MAX} extra requests in one run was reached: "
+              f"the jobs left without a score are tried again by the next run")
 
     SCORE_BATCH_MEANS.clear()
     for grp, _, _ in groups:

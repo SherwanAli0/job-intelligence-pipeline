@@ -71,10 +71,14 @@ class TestScoreBatch:
         assert "[scorer-failed]" in out[0]["reason"]
 
     def test_partial_response_fills_missing_with_zero(self, monkeypatch):
-        monkeypatch.setattr(scorer, "client", make_client(
-            '[{"index": 0, "score": 80, "reason": "fit"}]'))
+        # Since 2026-12-01 a job the answer left out is asked for again. This
+        # fake never answers it, so it leaves with 0 and the marker that
+        # node_persist retries.
+        monkeypatch.setattr(scorer, "client", make_client(texts=[
+            '[{"index": 0, "score": 80, "reason": "fit"}]'] + ["[]"] * 10))
         out = scorer._score_batch(_jobs(2))
         assert out[0]["score"] == 80 and out[1]["score"] == 0
+        assert out[1]["reason"].startswith(scorer.SCORER_FAILED_PREFIX)
 
     def test_garbage_response_survives(self, monkeypatch):
         monkeypatch.setattr(scorer, "client", make_client("I cannot score these jobs, sorry!"))
