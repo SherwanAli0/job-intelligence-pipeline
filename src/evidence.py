@@ -838,6 +838,14 @@ def _demand_is_soft(t: str, m) -> bool:
     return bool(_RE_SOFT_BEHIND.search(_RE_COORD_SPLIT.split(rest)[0]))
 
 
+def mentions_of(text: str, lang: str = "german") -> int:
+    """How often the text names `lang` as a language ("German", "Deutsch",
+    "Deutschkenntnisse"), with or without a level; "Germany" does not count.
+    scorer._requires_fluent_german reads a phrase-list hit with
+    language_demands() only when its words name German once (2026-12-02)."""
+    return sum(1 for m in _RE_DEMAND_MENTION.finditer(_demand_text(text)) if _DEMAND_FORMS[m.group(1)] == lang)
+
+
 def required_level(text: str, lang: str = "german") -> tuple[int, str]:
     """(highest CEFR rank the text demands outright for `lang`, the wording);
     (0, "") when it states none. Demands the ad calls a plus are ignored."""

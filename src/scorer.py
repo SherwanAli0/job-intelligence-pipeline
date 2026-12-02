@@ -678,6 +678,101 @@ _GERMAN_SOFTENING = (
 # "Good German" is a B2 demand: it blocks a candidate below B2 and nobody else.
 _GERMAN_B2_PHRASES = ("gute deutschkenntnisse",)
 
+# -- Phrase-list hits read again with the level reader (2026-12-02) ------------
+# The phrase list drops an ad on a wording alone. The level reader
+# (evidence.language_demands) knows which language a level belongs to and when
+# an ad calls a demand a plus. In the week to 1 December 2026, 5 of 136 German
+# pre-screens were wrong, all through the phrase list:
+#   "Fluency in German desirable"                     (Compass Lexecon)
+#   "German native-level skills are highly welcome"   (E.CA Economics)
+#   "Very good German skills (minimum B1)"            (BMW; B1 is his level)
+#   "Fluent English required (minimum C1 level). German language skills are a
+#   plus"                                             (WMF, Groupe SEB; English's C1)
+# A hit now stands unless the words around it show that it is no demand above
+# his level. JOBHUNTER_GERMAN_PHRASES=old restores the phrase list as it was.
+#
+# Phrases that name no language ("c1 level"): set aside when the level reader
+# gives that very level to another language ("Fluent English required (minimum
+# C1 level)"). A level it gives to no language still drops: "C2
+# level-proficiency in the local language of the office" (Frontier Economics,
+# Cologne) means German.
+_LEVEL_ONLY_PHRASES = frozenset(p for p in _GERMAN_FLUENCY_PHRASES
+                                if "german" not in p and "deutsch" not in p)
+# A softener right behind the phrase that ends its item: "Fluency in German
+# desirable" (the line ended there). The level reader reads no level there,
+# because nothing behind the bare word "German" says it means the language. The
+# item ends at a line break, a stop, a comma or the end, or, in a list that
+# arrived as one line, where a capitalised word opens the next item; then the
+# softener itself must be in lower case, so that a heading such as "Preferred
+# Qualifications" behind "Fluent German" softens nothing. Never across a comma
+# or a stop: "Fluent German, ideally SAP" keeps the demand.
+_RE_SOFT_RIGHT_BEHIND = re.compile(
+    r"(?i:[ \t(\-–:]*(?:(?:is|are|ist|sind|would\s+be|w(?:ä|ae)ren?)\s+)?"
+    r"(?:(?:highly|very|most|strongly|sehr|gerne?)\s+)?"
+    r"(?P<soft>desirable|preferred|preferable|welcome|willkommen|nice[- ]to[- ]have|optional"
+    r"|(?:a|an|ein|eine)\s+(?:big\s+|great\s+|gro(?:ß|ss)e[rs]?\s+)?(?:plus|advantage|asset|bonus|vorteil)"
+    r"|advantageous|beneficial|appreciated|helpful|von\s+vorteil|vorteilhaft|w(?:ü|ue)nschenswert"
+    r"|erw(?:ü|ue)nscht|gerne?\s+gesehen|hilfreich"
+    r"|not\s+(?:strictly\s+)?(?:required|necessary|needed|mandatory|essential)|not\s+a\s+(?:must|requirement)"
+    r"|nicht\s+(?:zwingend\s+|unbedingt\s+)?(?:erforderlich|notwendig|n(?:ö|oe)tig)"
+    r"|kein\s+muss|keine\s+(?:voraussetzung|pflicht))\b[ \t)]*)"
+    r"(?:$|[\n.;,!?]|(?P<next>(?=[A-ZÄÖÜ])))")
+# A capitalised word behind the hit that opens a "plus" heading or item in a
+# list that arrived as one line: "Fluent German Preferred Qualifications SAP".
+# The level reader would read "preferred" as softening the German; the words
+# it is shown end before such a word.
+_RE_SOFT_HEADING_AHEAD = re.compile(
+    r"(?<![\w-])(?:Preferred|Preferable|Desirable|Desired|Nice|Bonus|Optional|Plus|Pluspunkt\w*|Ideally"
+    r"|Idealerweise|W(?:ü|ue)nschenswert|Von Vorteil|Vorteilhaft|Gerne?|Hilfreich|Helpful|Beneficial"
+    r"|Advantageous|Erw(?:ü|ue)nscht)\b")
+
+
+def _german_phrases_read_again() -> bool:
+    """JOBHUNTER_GERMAN_PHRASES=old: phrase-list hits decide alone, as before 2026-12-02."""
+    return os.environ.get("JOBHUNTER_GERMAN_PHRASES", "read").strip().lower() != "old"
+
+
+def _phrase_hit_stands(d_low: str, text, start: int, end: int, phrase: str, candidate: int) -> bool:
+    """Does the phrase-list hit d_low[start:end] demand German above the
+    candidate's level? False only when the words around it show otherwise: a
+    phrase that names no language states the level of another language, a
+    softener ends its item, or the level reader, on the hit's own line with
+    German named there once, reads the demand at most at the candidate's level
+    or (when the original spelling is known) as a plus. When the reader reads
+    no level there ("Mandatory: English and German") the hit stands."""
+    # The original spelling, when it lines up with the lower-cased text: its
+    # capital letters show where the items of a one-line list begin.
+    spelled = (text is not None and len(text) == len(d_low) and any(ch.isupper() for ch in text))
+    src = text if spelled else d_low
+    level_only = phrase in _LEVEL_ONLY_PHRASES
+    lo = max(d_low.rfind("\n", 0, start) + 1, start - 150)
+    if spelled and not level_only and src[start].isupper() and src[start + 1:start + 2].islower():
+        lo = start                      # a capitalised word opens the hit's item: "... (preferred) Native German"
+    line_end = d_low.find("\n", end)
+    hi = min(len(d_low) if line_end == -1 else line_end, end + 150)
+    if spelled:
+        heading = _RE_SOFT_HEADING_AHEAD.search(src, end, hi)
+        hi = heading.start() if heading else hi
+    near = src[lo:hi]
+    if level_only:
+        code = re.search(r"[abc][12]", phrase)
+        level = code.group(0).upper() if code else ""
+        demands = evidence.language_demands(near)
+        if any(d["lang"] == "german" and not d["soft"] and d["rank"] > candidate for d in demands):
+            return True
+        return not any(d["lang"] != "german" and d["label"] == level for d in demands)
+    soft = _RE_SOFT_RIGHT_BEHIND.match(src, end)
+    if soft and (soft.group("next") is None or src[soft.start("soft")].islower()):
+        return False
+    if evidence.mentions_of(near) != 1:
+        return True                     # several mentions: which one is the hit's is not known
+    demands = [d for d in evidence.language_demands(near) if d["lang"] == "german"]
+    if not demands or any(not d["soft"] and d["rank"] > candidate for d in demands):
+        return True
+    # Every reading is a plus or at most his level. Without capital letters a
+    # "plus" may be the heading of the next item, so only the level counts then.
+    return not spelled and any(d["soft"] for d in demands)
+
 
 def _candidate_german_rank() -> int:
     """CEFR rank of the candidate's German from the private facts (B1 = 3,
@@ -717,6 +812,9 @@ def _requires_fluent_german(d_low: str, text: str | None = None) -> bool:
             continue  # soft requirement - don't disqualify on this match
         if evidence.german_or_english(d_low, idx, idx + len(phrase)):
             continue  # "very good German or English": English is enough
+        if _german_phrases_read_again() and not _phrase_hit_stands(
+                d_low, text, idx, idx + len(phrase), phrase, candidate):
+            continue  # a plus, at most his level, or another language's level (2026-12-02)
         return True
     # `text` is the description in its original spelling: in a description that
     # arrives as one line, the capital letter of the next list item is the only
