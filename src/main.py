@@ -1736,15 +1736,14 @@ def _looks_like_posting_url(j: dict) -> bool:
 # lists; and the scraper's _WEB_LISTING_TITLE_RE wants a number before "Jobs".
 # These rules read the title and the link of web-search rows of every form.
 # Tried on the 7,248 titles and links of 24 Nov to 1 Dec, they matched 61 of
-# the 197 web-search rows, every one a search page, a list or an article
-# about jobs and none a single ad, and none of the 7,051 rows from the other
-# sources. A title with a gender marker ("(m/w/d)")
-# names one role for applicants, so only the link rule applies to it. Two
-# marks that look tempting are not used: "| Jobsuche der BA" also ends the
-# titles of the Arbeitsagentur's single ads ("Working Student - Data & AI (all
-# genders) | Jobsuche der BA", /jobsuche/jobdetail/...), and a search word in
-# the link path also serves single ads ("/jobs/search?gh_jid=",
-# "db.jobs/de-de/Suche/<title>-<id>").
+# the 197 web-search rows (search pages, lists and articles about jobs, not
+# one single ad) and none of the 7,051 rows from the other sources. A title
+# with a gender marker ("(m/w/d)") names one role for applicants, so only the
+# link rule applies to it. Two marks that look tempting are not used: "|
+# Jobsuche der BA" also ends the titles of the Arbeitsagentur's single ads
+# ("Working Student - Data & AI (all genders) | Jobsuche der BA",
+# /jobsuche/jobdetail/...), and a search word in the link path also serves
+# single ads ("/jobs/search?gh_jid=", "db.jobs/de-de/Suche/<title>-<id>").
 _RE_WEB_LIST_TITLE = re.compile(
     # A plural job word and a preposition open the title: "Jobs in Teilzeit in
     # Herten", "Jobs für KI in Vollzeit", "Stellenangebote für Werkstudenten".
@@ -1855,11 +1854,11 @@ def _web_row_is_one_ad(j: dict) -> bool:
 # check as before, on its title and snippet, and when it passes them all it
 # goes to the list to check by hand (title, place and link, no score) instead
 # of to the scorer. The pipeline's body fetch has run by then; it fetches
-# rows under 25 words, and the page of a longer snippet is not asked again,
-# because the scraper asked for it in the same run and got the paywall, the
-# cookie notice or the script page a second request would get.
-# JOBHUNTER_WEB_MIN_CHARS sets the limit, 0 sends such rows to the scorer
-# again.
+# rows under 25 words, and the page of a longer snippet is not asked again:
+# the scraper asked for it minutes before and got a paywall, a cookie notice
+# or a page built by script, which a second request in the same run would
+# most likely get again. JOBHUNTER_WEB_MIN_CHARS sets the limit, 0 sends
+# such rows to the scorer again.
 _WEB_MIN_CHARS = 500
 
 
