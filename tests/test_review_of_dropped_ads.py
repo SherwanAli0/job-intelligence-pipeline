@@ -189,11 +189,12 @@ class TestWrongDomain:
     def test_a_data_or_ml_role_at_such_an_employer_goes_to_the_model(self, title):
         assert scorer._hard_disqualify(_j(title, self.COMPANY + ENGLISH * 2))[2] != "wrong_domain"
 
+    # "ML Engineer (FPGA)" left this list on 2026-12-02: a title that also names AI,
+    # ML, data or agent work now goes to the model (tests/test_fixes_1201_cap_kinds.py).
     @pytest.mark.parametrize("title", ["Embedded Software Engineer", "FPGA Developer", "Firmware Engineer (m/w/d)",
                                        "Hardware Design Engineer", "Software Engineer (Embedded)",
                                        "Embedded C++ Developer", "Softwareentwickler Embedded (m/w/d)",
-                                       "Entwicklungsingenieur Hardware", "Software Engineer, Medical Devices",
-                                       "ML Engineer (FPGA)"])
+                                       "Entwicklungsingenieur Hardware", "Software Engineer, Medical Devices"])
     def test_a_title_in_the_wrong_domain_still_drops(self, title):
         assert scorer._hard_disqualify(_j(title, ENGLISH * 2))[2] == "wrong_domain"
 

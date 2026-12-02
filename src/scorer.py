@@ -485,6 +485,14 @@ _RE_BAD_DOMAIN_TITLE = re.compile(
     r"|leiterplatte\w*|medical\s+devices?|medizintechnik\w*)\b",
     re.IGNORECASE,
 )
+# Agent work in a title ("Agentic AI", "KI-Agenten"); not "Agentur" (agency).
+_RE_AGENT_TITLE = re.compile(r"\bagent(?:ic|s|en)?\b", re.IGNORECASE)
+
+
+def _ai_title_beats_domain() -> bool:
+    """JOBHUNTER_DOMAIN_TITLE=old: a domain word in the title drops the ad
+    whatever else the title names, as before 2026-12-02."""
+    return os.environ.get("JOBHUNTER_DOMAIN_TITLE", "ai").strip().lower() != "old"
 
 # Freelance / contractor-only signals
 _RE_FREELANCE_TITLE = re.compile(
@@ -889,9 +897,17 @@ def _hard_disqualify(j: dict) -> tuple[bool, str, str]:
     # employer is in scope: a title that names that work goes on to the model
     # (2026-11-17: a Data Scientist at a medical-device maker, a statistics
     # internship in pharma and a machine-learning internship were dropped).
-    # A title that names the domain itself always drops.
-    if (_RE_BAD_DOMAIN.search(t_low) or _RE_BAD_DOMAIN_TITLE.search(t_low)
-            or (_RE_BAD_DOMAIN.search(d_low) and not _RE_DATA_OR_ML_TITLE.search(t_low))):
+    # A title that names the domain itself drops, unless it also names AI, ML,
+    # data or agent work (2026-12-02: "Intern Agentic AI for Embedded System SW
+    # Integration", agentic-AI work for data science and AI students, was
+    # dropped for "Embedded"). The model's domain cap judges such a title.
+    domain_in_title = _RE_BAD_DOMAIN.search(t_low) or _RE_BAD_DOMAIN_TITLE.search(t_low)
+    if _ai_title_beats_domain():
+        wrong_domain = ((domain_in_title or _RE_BAD_DOMAIN.search(d_low))
+                        and not (_RE_DATA_OR_ML_TITLE.search(t_low) or _RE_AGENT_TITLE.search(t_low)))
+    else:
+        wrong_domain = domain_in_title or (_RE_BAD_DOMAIN.search(d_low) and not _RE_DATA_OR_ML_TITLE.search(t_low))
+    if wrong_domain:
         return True, "Wrong domain (embedded / hardware / biomedical / pharma)", "wrong_domain"
 
     # -- Check 5: Location - Germany on-site OR remote-that-covers-Germany -----

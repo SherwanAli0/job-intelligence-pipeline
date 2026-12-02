@@ -152,7 +152,65 @@ class TestTheGermanCheck:
         monkeypatch.setenv("JOBHUNTER_GERMAN_PHRASES", "old")
         assert all(scorer._requires_fluent_german(line.lower(), line) for line in FALSE_POSITIVES)
 
+    def test_a_hit_with_several_mentions_of_german_around_it_keeps_its_old_reading(self, b1):
+        text = "Fluent German for our German customers is desirable"
+        assert evidence.mentions_of(text) == 2
+        assert scorer._requires_fluent_german(text.lower(), text) == scorer._requires_fluent_german(text.lower())
+
     def test_mentions_of_german_are_counted_as_a_language_only(self):
         assert evidence.mentions_of("Fluent German, German-speaking clients, Deutschkenntnisse") == 3
         assert evidence.mentions_of("Offices in Germany and Deutschland, a German company") == 1
         assert evidence.mentions_of("Fluent English") == 0
+
+
+# -- 3. a domain word in a title that names AI, data or agent work --------------------
+MERCEDES = "Intern Agentic AI for Embedded System SW Integration"
+
+
+class TestDomainWordsInATitleThatNamesAIWork:
+    AGENTIC = ("Your tasks: you develop agentic AI workflows with LLMs that automate the integration of "
+               "embedded system software. Your profile: student of data science, computer science or AI, "
+               "Python, very good English, German beneficial.")
+    PLAIN = ("You join our development team for twelve months. Enrolled student, "
+             "English-speaking team, flexible hours.")
+
+    def test_the_agentic_ai_internship_reaches_the_model(self, job):
+        dq, why, category = scorer._hard_disqualify(job(
+            title=MERCEDES, location="Sindelfingen, Baden-Württemberg, Germany", description=self.AGENTIC))
+        assert not dq, why
+
+    @pytest.mark.parametrize("title", [
+        "Embedded Firmware Engineer (m/w/d)", "Werkstudent Embedded Firmware Entwicklung",
+        "Intern Embedded Systems Firmware", "Praktikum Embedded Software", "FPGA Developer Intern",
+    ])
+    def test_a_plain_embedded_or_firmware_title_is_still_dropped(self, title, job):
+        dq, _why, category = scorer._hard_disqualify(job(title=title, location="Stuttgart, Germany",
+                                                         description=self.PLAIN))
+        assert dq and category == "wrong_domain"
+
+    @pytest.mark.parametrize("title", [
+        "Business Analyst (m/w/d) RWE Analytics & Clinical Trial Simulation",     # dropped the same week
+        "Working Student Machine Learning for Embedded Systems",
+        "Data Scientist Medical Devices (m/w/d)",
+        "Werkstudent KI-Agenten für Embedded Software",
+        "Intern Agentic Workflows for Embedded Systems",
+        "ML Engineer (FPGA)",
+    ])
+    def test_other_titles_that_name_ai_data_or_agent_work_reach_the_model(self, title, job):
+        _dq, why, category = scorer._hard_disqualify(job(title=title, location="Stuttgart, Germany",
+                                                          description=self.PLAIN))
+        assert category != "wrong_domain", why
+
+    def test_an_agency_is_no_agent_work(self, job):
+        _dq, _why, category = scorer._hard_disqualify(job(title="Werkstudent Agentur Embedded Systeme",
+                                                          location="Stuttgart, Germany", description=self.PLAIN))
+        assert category == "wrong_domain"
+
+    def test_the_old_title_rule_can_be_switched_back(self, monkeypatch, job):
+        monkeypatch.setenv("JOBHUNTER_DOMAIN_TITLE", "old")
+        dq, _why, category = scorer._hard_disqualify(job(
+            title=MERCEDES, location="Sindelfingen, Baden-Württemberg, Germany", description=self.AGENTIC))
+        assert dq and category == "wrong_domain"
+        dq, _why, category = scorer._hard_disqualify(job(title="ML Engineer (FPGA)", location="Stuttgart, Germany",
+                                                         description=self.PLAIN))
+        assert dq and category == "wrong_domain"
