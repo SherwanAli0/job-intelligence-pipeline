@@ -571,18 +571,28 @@ _EXP_LINK_WORDS = frozenset({"und", "oder", "bzw", "sowie", "and", "or"})
 _RE_EXP_PHRASE_END = re.compile(r"[.;!?\n•|()\[\]]|:(?=\s)|\s[-–—]\s")
 _RE_EXP_SENTENCE_END = re.compile(r"[.;!?\n•|]|\s[-–—]\s")
 # The company describing itself: "Acme ist ein mittelständisches Unternehmen
-# bei Bonn mit ...", "Acme is a company with ..."
-_RE_EXP_IS_A_WITH = re.compile(r"\b(?:ist|is)\s+(?:ein\w*|an?)\s+[^.;!?\n•|]{0,60}?\b(?:mit|with)\s+$",
-                               re.IGNORECASE)
+# bei Bonn mit ...", "Acme is a company with ...". It has to name a kind of
+# company: "Wichtig ist ein Background mit ..." and "Er ist ein Teamplayer
+# mit ..." are requirements.
+_RE_EXP_IS_A_WITH = re.compile(
+    r"\b(?:ist|is)\s+(?:ein\w*|an?)\s+[^.;!?\n•|]{0,40}?"
+    r"(?:unternehmen\w*|firma|konzern\w*|gruppe|teams?|arbeitgeber\w*|start-?ups?|mittelst[äa]ndler\w*"
+    r"|dienstleister\w*|anbieter\w*|hersteller\w*|beratung\w*|agentur\w*|institut\w*|betrieb\w*"
+    r"|company|firm|employer|business|organi[sz]ation|group|provider|manufacturer|agency|consultancy"
+    r"|institute)\b[^.;!?\n•|]{0,40}?\b(?:mit|with)\s+$",
+    re.IGNORECASE)
 # The company's own people: "unsere Kolleg:innen", "our customers"
 _RE_EXP_OWN_PEOPLE = re.compile(
     r"\b(?:unser\w*|our)\s+(?:kolleg\w*(?::innen)?|mitarbeit\w*(?::innen)?|teammitglied\w*|team\s+members?"
     r"|teams?|kund\w*(?::innen)?|partner\w*(?::innen)?|mandant\w*|klient\w*"
     r"|colleagues?|employees?|staff|people|customers?|clients?|partners?)\b",
     re.IGNORECASE)
-# Words for the applicant that filters.py's list leaves out ("Der/die
-# Kandidat:in ist ein Profi mit mehrjähriger Erfahrung").
-_RE_EXP_APPLICANT_MORE = re.compile(r"\b(?:kandidat\w*|pers[öo]nlichkeit\w*|verst[äa]rkung)\b", re.IGNORECASE)
+# Words for the applicant, or for a demand, that filters.py's list leaves out
+# ("Der/die Kandidat:in ist ...", "Für unser Team wichtig: mehrjährige ...").
+_RE_EXP_APPLICANT_MORE = re.compile(
+    r"\b(?:kandidat\w*|pers[öo]nlichkeit\w*|verst[äa]rkung|wichtig\w*|entscheidend\w*|notwendig\w*"
+    r"|unerl[äa]sslich\w*|important|essential|crucial|necessary|matters?)\b",
+    re.IGNORECASE)
 
 
 def _exp_words_not_asked(text: str, start: int, end: int) -> bool:

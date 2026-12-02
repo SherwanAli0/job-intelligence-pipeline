@@ -197,6 +197,7 @@ class TestExperienceWordsAboutOthers:
         "Unsere Kolleg:innen mit langjähriger Erfahrung unterstützen dich beim Einstieg.",
         "Unsere Kunden und unsere Kolleg:innen mit langjähriger Erfahrung begleiten dich.",
         "Unser Kunde ist ein Unternehmen mit langjähriger Erfahrung im Maschinenbau.",
+        "Acme ist ein führender Anbieter mit langjähriger Erfahrung im Bereich Cloud.",
         "Our customers have trusted us for several years.",
         "Our team members have several years of experience in machine learning.",
         "Acme is a company with several years of experience in AI.",
@@ -238,6 +239,11 @@ class TestExperienceWordsAboutOthers:
         "Our team members should bring several years of experience.",
         "Our customers expect several years of experience.",
         "The ideal candidate is a person with several years of experience.",
+        # "is a ... with" that is not the company speaking of itself
+        "Wichtig ist ein Background mit mehrjähriger Erfahrung in Python.",
+        "Er ist ein Teamplayer mit mehrjähriger Erfahrung.",
+        "What matters is a track record with several years of experience.",
+        "Für unser Team wichtig: mehrjährige Erfahrung mit Python.",
     ])
     def test_a_requirement_still_drops(self, sentence):
         j = _student(sentence)
