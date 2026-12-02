@@ -812,6 +812,36 @@ def _candidate_german_rank() -> int:
     return evidence._LEVEL_RANK[m.group(1)] if m else 4
 
 
+def _phrase_spared(d_low: str, text, start: int, end: int, phrase: str, candidate: int) -> bool:
+    """A hit at d_low[start:end] that is no demand: a softener within 50
+    characters, German offered as an alternative to English, or (2026-12-02)
+    the words around it (_phrase_hit_stands)."""
+    window = d_low[max(0, start - 50):end + 50]
+    if any(soft in window for soft in _GERMAN_SOFTENING):
+        return True                     # soft requirement - don't disqualify on this match
+    if evidence.german_or_english(d_low, start, end):
+        return True                     # "very good German or English": English is enough
+    # a plus, at most his level, or another language's level (2026-12-02)
+    return _german_phrases_read_again() and not _phrase_hit_stands(d_low, text, start, end, phrase, candidate)
+
+
+def _german_demand_hit(d_low: str, text: str | None = None):
+    """(start, end, phrase) of the first phrase-list hit that demands German
+    above the candidate's level; None when there is none.
+    _requires_fluent_german decides with it, and the English filter's audit
+    note quotes it (main._german_demand_words), so the note names the words
+    that decided (2026-12-02)."""
+    candidate = _candidate_german_rank()
+    for phrase in _GERMAN_FLUENCY_PHRASES:
+        if phrase in _GERMAN_B2_PHRASES and candidate >= 4:
+            continue
+        idx = d_low.find(phrase)
+        if idx == -1 or _phrase_spared(d_low, text, idx, idx + len(phrase), phrase, candidate):
+            continue
+        return idx, idx + len(phrase), phrase
+    return None
+
+
 def _requires_fluent_german(d_low: str, text: str | None = None) -> bool:
     """
     True if the description demands German above the candidate's level and no
@@ -828,29 +858,12 @@ def _requires_fluent_german(d_low: str, text: str | None = None) -> bool:
        The level test follows the profile: once german_level says B2, ads
        asking for good German pass.
     """
-    candidate = _candidate_german_rank()
-    for phrase in _GERMAN_FLUENCY_PHRASES:
-        if phrase in _GERMAN_B2_PHRASES and candidate >= 4:
-            continue
-        idx = d_low.find(phrase)
-        if idx == -1:
-            continue
-        # Look for softening within +/- 50 chars
-        window_start = max(0, idx - 50)
-        window_end   = idx + len(phrase) + 50
-        window = d_low[window_start:window_end]
-        if any(soft in window for soft in _GERMAN_SOFTENING):
-            continue  # soft requirement - don't disqualify on this match
-        if evidence.german_or_english(d_low, idx, idx + len(phrase)):
-            continue  # "very good German or English": English is enough
-        if _german_phrases_read_again() and not _phrase_hit_stands(
-                d_low, text, idx, idx + len(phrase), phrase, candidate):
-            continue  # a plus, at most his level, or another language's level (2026-12-02)
+    if _german_demand_hit(d_low, text) is not None:
         return True
     # `text` is the description in its original spelling: in a description that
     # arrives as one line, the capital letter of the next list item is the only
     # sign that a language item ended (evidence._german_item_ends).
-    return evidence.required_level(d_low if text is None else text, "german")[0] > candidate
+    return evidence.required_level(d_low if text is None else text, "german")[0] > _candidate_german_rank()
 
 
 def _hard_disqualify(j: dict) -> tuple[bool, str, str]:
@@ -1343,7 +1356,10 @@ _RE_CAP_IN_WORDS = re.compile(r"\bcap(?:s|ped)?\s*(?:at|of|to|=|:)?\s*(\d{1,3})\
 
 
 def _cap_enforced() -> bool:
-    """JOBHUNTER_SCORE_CAP=off keeps the model's score; the cap is still recorded."""
+    """JOBHUNTER_SCORE_CAP=off: a score above the cap the model named is not
+    lowered to it; the cap is still recorded. A refused cap (a place, or German
+    without a demand in the ad) still gives the score without it when that is
+    higher: JOBHUNTER_SCORE_CAP_REFUSE=off stops that (2026-12-02)."""
     return os.environ.get("JOBHUNTER_SCORE_CAP", "on").strip().lower() != "off"
 
 

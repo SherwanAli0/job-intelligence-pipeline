@@ -981,11 +981,15 @@ def _one_row_per_job(good: list[dict]) -> list[dict]:
             out.append(group[0])
             continue
         kept = max(group, key=lambda c: (not c.get("_german_ad"), _own_site(c), c.get("score", 0)))
-        best = max(c.get("score", 0) for c in group)
+        top_copy = max(group, key=lambda c: c.get("score", 0))
+        best = top_copy.get("score", 0)
         _merge_copies(kept, group)
         if best > kept.get("score", 0):
             kept["_own_score"] = kept.get("score", 0)
             kept["score"] = best
+            # The reason shown is this copy's own, which can name a cap below
+            # the score: the row says whose score it is (2026-12-02).
+            kept["_score_from"] = str(top_copy.get("source") or "another source")
         print(f"[One row per job] {kept.get('title', '')[:60]} @ {kept.get('company', '')[:30]}: "
               f"{len(group)} copies, shown from {kept.get('source', '')} with {kept.get('score', 0)}")
         out.append(kept)
@@ -1825,8 +1829,9 @@ def _english_drop_note(j: dict, body: str | None) -> str:
 
 def _german_demand_words(body: str) -> str:
     """The German demand that made _requires_fluent_german true, with its level:
-    the level the ad states (evidence.required_level), else the first phrase of
-    the scorer's list that applies, read the way that function reads it.
+    the level the ad states (evidence.required_level), else the phrase-list hit
+    or wording that decided (scorer._german_demand_hit, the same call the check
+    makes, so a hit the check sets aside is never quoted: 2026-12-02).
     Empty when it cannot be found again."""
     try:
         import evidence
@@ -1835,25 +1840,20 @@ def _german_demand_words(body: str) -> str:
         rank, wording = evidence.required_level(body, "german")
         if rank > own and wording:
             return f'German {_CEFR.get(rank, "above B1")} demanded: "{wording}"'
-        for phrase in getattr(scorer, "_GERMAN_FLUENCY_PHRASES", ()):
-            at = body.find(phrase)
-            if at == -1 or (phrase in getattr(scorer, "_GERMAN_B2_PHRASES", ()) and own >= 4):
-                continue
-            near = body[max(0, at - 50):at + len(phrase) + 50]
-            if any(s in near for s in getattr(scorer, "_GERMAN_SOFTENING", ())):
-                continue
-            if evidence.german_or_english(body, at, at + len(phrase)):
-                continue
-            level = evidence._demand_level_in(phrase)
-            lo, hi = max(0, at - 30), min(len(body), at + len(phrase) + 30)
-            cut = body.find(" ", lo, at)                    # whole words only
-            lo = cut + 1 if lo and cut != -1 else lo
-            cut = body.rfind(" ", at + len(phrase), hi)
-            hi = cut if hi < len(body) and cut != -1 else hi
-            quote = " ".join(body[lo:hi].split())
-            if level and level[0] in _CEFR:
-                return f'German {_CEFR[level[0]]} demanded: "{quote}"'
-            return f'German demanded, no level stated: "{quote}"'
+        hit = scorer._german_demand_hit(body)
+        if hit is None:
+            return ""
+        at, end, phrase = hit
+        level = evidence._demand_level_in(phrase)
+        lo, hi = max(0, at - 30), min(len(body), end + 30)
+        cut = body.find(" ", lo, at)                    # whole words only
+        lo = cut + 1 if lo and cut != -1 else lo
+        cut = body.rfind(" ", end, hi)
+        hi = cut if hi < len(body) and cut != -1 else hi
+        quote = " ".join(body[lo:hi].split())
+        if level and level[0] in _CEFR:
+            return f'German {_CEFR[level[0]]} demanded: "{quote}"'
+        return f'German demanded, no level stated: "{quote}"'
     except Exception:
         pass
     return ""
@@ -3005,7 +3005,11 @@ def _archive_scored(scored: list[dict], skip_ids=()) -> None:
                 "posted_at": str(j.get("posted_at") or ""),
                 # score: what the digest used (after the stale-posting penalty).
                 # model_score: what the model returned; None when a rule decided.
-                "score": j.get("score", 0),
+                # A copy shown with the higher score of another copy of the job
+                # (_one_row_per_job) keeps its own here: this line is the verdict
+                # on this text (2026-12-02). The postings archive and the shown
+                # log keep the score the email showed.
+                "score": j.get("_own_score", j.get("score", 0)),
                 "model_score": None if by_rule else j.get("_model_score", j.get("score", 0)),
                 "cap": j.get("cap"),                # hard cap the model named, None if none (2026-12-01)
                 # What the cap was about and the model's score without it; True
@@ -3640,8 +3644,12 @@ def _missed_run_warnings(history: list[dict], now=None) -> list[str]:
     if newest is None:
         return []
     lines = []
-    sent = newest.get("email_ok") is not False and any(
-        isinstance(newest.get(k), int) and newest.get(k) > 0 for k in ("digest", "near", "by_hand"))
+    # An email also goes out without rows when jobs got no score (node_notify,
+    # 2026-12-01); run_stats records that as scoring.unscored.
+    scoring = newest.get("scoring") if isinstance(newest.get("scoring"), dict) else {}
+    sent = newest.get("email_ok") is not False and (
+        any(isinstance(newest.get(k), int) and newest.get(k) > 0 for k in ("digest", "near", "by_hand"))
+        or (isinstance(scoring.get("unscored"), int) and scoring.get("unscored") > 0))
     earlier = newest.get("warnings")
     if not sent and isinstance(earlier, list):
         lines = [w for w in earlier if isinstance(w, str) and w.startswith(_MISSED_RUN_PREFIX)]
@@ -4131,6 +4139,10 @@ def node_filter(state: dict) -> dict:
     # Stale postings never reach the digest; the whole point is applying fast.
     # Ads carried over for a body or score retry were fresh when first found.
     retrying = _body_retry_ids() | _score_retry_ids()
+    # ...also when this run keeps another copy of the job and merges the
+    # retried one into it (_dedup_cross_source): the retry files hold the id of
+    # the copy kept in the earlier run (2026-12-02).
+    retrying |= {j["id"] for j in new_jobs if retrying.intersection(j.get("_merged_ids") or ())}
     # An ad that is new on a board read before is new, whatever date it prints.
     _, over_the_limit = _mark_new_on_read_boards(new_jobs, retrying)
     new_jobs = _apply_filter(new_jobs, lambda j: j["id"] in retrying or _fresh_or_noted(j),

@@ -125,11 +125,16 @@ def _by_hand_html(by_hand: list[dict] | None) -> str:
         return ""
     from html import escape
     shown = by_hand[:_BY_HAND_MAX]
+    # A web-search row with too little text is listed here (main._web_rows_by_hand,
+    # 2026-12-01) also when copies of the job were merged into it before the
+    # filters, for example a German ad with its full text: their links follow
+    # the row, so the readable copy is one click away (2026-12-02).
     items = "".join(
         f'<div style="margin-top:4px;">&bull; <a href="{escape(str(j.get("url") or ""), quote=True)}" '
         f'style="color:#1d4ed8;text-decoration:none;">{escape(str(j.get("title") or ""))}</a>'
         f' <span style="color:#6b7280;">{escape(str(j.get("company") or ""))}'
-        f'{", " + escape(str(j.get("location") or "")) if j.get("location") else ""}</span></div>'
+        f'{", " + escape(str(j.get("location") or "")) if j.get("location") else ""}</span>'
+        f'{_also_html(j)}</div>'
         for j in shown)
     # main.node_filter keeps the rest unseen, so the next email lists them.
     more = (f'<div style="margin-top:4px;color:#6b7280;">and {len(by_hand) - len(shown)} more '
@@ -186,7 +191,16 @@ def _build_html(jobs: list[dict], warnings: list[str] | None = None,
     # not just in expiring CI logs.
     warn_html = ""
     if warnings:
-        items = "".join(f"<div>⚠️ {w}</div>" for w in warnings[:5])
+        # Escaped: since 2026-12-01 a warning can carry the title and company
+        # of a job ad (main.node_score names jobs left without a score).
+        items = "".join(f"<div>⚠️ {html.escape(str(w), quote=False)}</div>" for w in warnings[:5])
+        # The banner shows five. Several checks now put their line first (jobs
+        # without a score, a missed run), so the rest are counted, not dropped
+        # without a word (2026-12-02).
+        if len(warnings) > 5:
+            more = len(warnings) - 5
+            items += (f"<div>... and {more} more warning{'' if more == 1 else 's'}: "
+                      "they are in the run log and in this run's line of run_stats.jsonl.</div>")
         warn_html = (
             f'<div style="background:#fef2f2;border:1px solid #fecaca;color:#991b1b;'
             f'border-radius:8px;padding:10px 14px;margin:16px 28px 0;font-size:13px;">'
@@ -293,6 +307,14 @@ def _build_html(jobs: list[dict], warnings: list[str] | None = None,
                 f'border-radius:8px;font-size:10px;font-weight:700;margin-right:6px;">{wtxt}</span>'
             )
         row_notes = _also_html(j)
+        # Shown with the higher score of another copy of the job
+        # (main._one_row_per_job); the reason below is this copy's own and can
+        # name a cap under that score (2026-12-02).
+        own = j.get("_own_score")
+        if j.get("_score_from") and isinstance(own, int) and not isinstance(own, bool):
+            row_notes += ('<br><span style="color:#6b7280;font-size:12px;">'
+                          f'Score {html.escape(str(j.get("score")))} is that of its copy on '
+                          f'{html.escape(str(j["_score_from"]))}; this copy got {own} for the reason below.</span>')
         if j.get("_german_ad"):                  # student roles only, since 2026-11-11
             where_html += (
                 '<span style="background:#7c3aed;color:#fff;padding:1px 6px;'
