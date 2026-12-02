@@ -22,6 +22,325 @@ BERLIN = ZoneInfo("Europe/Berlin")
 
 
 # =================================================================================
+# Web-search rows: search pages, lists, and text too short to judge
+# =================================================================================
+def _web(id, title, url, description, location="", company="Example"):
+    return {"id": id, "title": title, "company": company, "location": location, "url": url,
+            "source": "BraveSearch", "posted_at": "", "description": description}
+
+
+HERTEN = _web(
+    "ba-herten", "Jobs in Teilzeit in Herten, Westfalen | Jobsuche der BA",
+    "https://www.arbeitsagentur.de/jobsuche/suche?suchbereich=jobs&wo=Herten%2C+Westfalen&arbeitszeit=tz",
+    # The start of the page text the scraper kept (3,000 characters in production).
+    "Meine Vormerkungen Meine Stellensuchen\nJobsuche\nWas suchen Sie?\nWo suchen Sie?\nUmkreis\n25 km\n"
+    "5.352 Jobs in Teilzeit in Herten, Westfalen | Jobsuche der BA\nSuche speichern | Jobs per E-Mail\n"
+    "Ergebnisliste\n1: Werkstudent (m/w/d) - IT / Künstliche Intelligenz (KI) bei Hertener Stadtwerke GmbH\n"
+    "Praktikum/Trainee/Werkstudent\nArbeitsort: Herten, Westfalen (2 km) Anstellungsart: Teilzeit\n"
+    "2: Ausbildungsleitung (m/w/d) bei Stadt Herten\nArbeitsort: Herten, Westfalen (0 km) Anstellungsart: "
+    "Teilzeit Befristung: Unbefristet\nVeröffentlichungsdatum: Vor 12 Tagen veröffentlicht",
+    company="Arbeitsagentur")
+
+# The short web-search rows the scorer judged from 24 November to 1 December, as
+# the pipeline held them (title, link, place and text).
+JOBLEADS_STUTTGART = _web(
+    "jobleads-stuttgart",
+    "Internship Machine Learning for Energy-Efficient Vehicle Control and Thermal Management (m/f/d) | Stuttgart"
+    " | JobLeads.com",
+    "https://www.jobleads.com/de/job/internship-machine-learning-for-energy-efficient-vehicle-control-and-"
+    "thermal-management-m-f-d--stuttgart--ed1c0efd1676986b9e995175ce50f8e1b",
+    "<strong>Grundkenntnisse im Bereich maschinelles Lernen oder Data Science</strong>. Gute Python-Kenntnisse "
+    "(NumPy, Pandas, Scikit-Learn, PyTorch) und agiles Software-Development-Verständnis. Interesse an "
+    "Reinforcement Learning, KI und datengetriebenen Modellen.", company="Jobleads")
+JOBLEADS_SANKT_GALLEN = _web(
+    "jobleads-ch", "Business Intelligence Analyst | Sankt Gallen | JobLeads.com",
+    "https://www.jobleads.com/ch/job/business-intelligence-analyst--sankt-gallen--ee03e7bb93cef1f1b32a5463e0b44da7e",
+    "You will maintain and improve BI data products, enable stakeholders to interpret KPIs, and drive data-driven "
+    "process improvements across a global team. <strong>The role requires strong SQL, Python, and Power BI "
+    "skills, plus experience with large datasets and ERP/MRP awareness in manufacturing</strong>.",
+    company="Jobleads")
+JOBLEADS_DUSSELDORF = _web(
+    "jobleads-dus", "Werkstudent Gesundheitsmanagement (m/w/d) | Düsseldorf | JobLeads.com",
+    "https://www.jobleads.com/de/job/werkstudent-gesundheitsmanagement-m-w-d--dusseldorf--e7440aacf1241425f7d857425ea24c317",
+    "Werkstudent Sustainability &amp; Supply Chain im Einkauf (m/w/d) Speichere diesen Job. Jedes Speichern macht "
+    "deine Matches präziser. Rheinmetall • Bonn · Vor Ort · <strong>EUR 12.000 - 17.000</strong> · Flexible "
+    "Arbeitszeitmodelle · Attraktive Vergütung · Corporate Benefits Plattform ·", location="Bonn",
+    company="Jobleads")
+EJOBS = _web(
+    "ejobs", "Decision AI & Reinforcement Learning Intern - Aplica pe eJobs",
+    "https://www.ejobs.ro/user/locuri-de-munca/decision-ai-reinforcement-learning-intern/99278608",
+    "Familiarity with offline or model-based reinforcement learning, world models, multi-agent systems or "
+    "operations research is a plus · Professional working proficiency in English At Nestlé, we place people and "
+    "innovation at the heart of everything we do.", company="Ejobs")
+REMOTE_GIG = _web(
+    "remote-gig", "Junior Machine Learning Engineer - Remote Job Leads",
+    "https://www.remotejobleads.com/junior-machine-learning-engineer/",
+    "<strong>The position is fully remote and flexible, with an expected commitment of roughly 15 hours per week "
+    "and a pay range of $60–$120 per hour</strong>. micro1 is described as a data lab that supports AI labs and "
+    "enterprises in training foundational models ...", location="Remote", company="Remotejobleads")
+SHORT_ROWS = [JOBLEADS_STUTTGART, JOBLEADS_SANKT_GALLEN, JOBLEADS_DUSSELDORF, EJOBS, REMOTE_GIG]
+
+# Real single ads found by the web search, with the whole ad: these reach the scorer.
+ENGLISH_STUDENT = (
+    "We are looking for a working student to join our data and AI team in Cologne. You will build data "
+    "pipelines in Python and SQL, prepare dashboards in Power BI and help with machine learning projects "
+    "for our energy customers. You study computer science, data science, mathematics or a similar subject "
+    "and enjoy working with data. Our team language is English. Hybrid work: two days per week in the "
+    "office in Cologne, the rest from home. 16 to 20 hours per week, flexible around your lectures. "
+    "We offer a modern office, mentoring by experienced data scientists and the chance to stay after "
+    "your studies.")
+GERMAN_STUDENT = (
+    "Wir suchen ab sofort eine Werkstudentin oder einen Werkstudenten für unser Team Datenanalyse in "
+    "Bonn. Deine Aufgaben: Auswertung von Verbrauchsdaten mit Python und SQL, Aufbau von Dashboards in "
+    "Power BI und Mitarbeit an Projekten zum maschinellen Lernen. Dein Profil: Studium der Informatik, "
+    "Data Science oder Mathematik, erste Erfahrung mit Python und Freude an Zahlen. Wir bieten flexible "
+    "Arbeitszeiten von 15 bis 20 Stunden pro Woche, Homeoffice an zwei Tagen und ein kollegiales Team "
+    "mitten in Bonn. Bewirb dich mit Lebenslauf und aktueller Studienbescheinigung über unser Portal.")
+ENGLISH_INTERN = (
+    "Join our machine learning team in Düsseldorf for a six-month internship. You will train and "
+    "evaluate models for demand forecasting in Python, write clean code with tests and present your "
+    "results to the product team. You are enrolled at a university in computer science, statistics or "
+    "a related field and know the basics of scikit-learn and pandas. Our working language is English. "
+    "Hybrid: three days in our Düsseldorf office, two days remote. The internship is paid and can be "
+    "the practical part of your studies. Send us your CV and a short note on a project you liked.")
+GOOD_ROWS = [
+    _web("ba-detail", "Working Student - Data & AI (all genders) | Jobsuche der BA",
+         "https://www.arbeitsagentur.de/jobsuche/jobdetail/12649-1655918-1-S", ENGLISH_STUDENT, "Köln",
+         "Arbeitsagentur"),
+    _web("career-page", "Werkstudent Data Analytics (m/w/d)",
+         "https://www.stadtwerke-beispiel.de/karriere/stellenangebote/werkstudent-data-analytics-4711",
+         GERMAN_STUDENT, "Bonn", "Stadtwerke-Beispiel"),
+    _web("aggregator-ad", "Internship Machine Learning (m/f/d) at Beispiel Retail in Düsseldorf | Dreamwork",
+         "https://www.dreamworkhq.com/job/6db26e3c-b22e-44be-8573-8da68678da97", ENGLISH_INTERN, "Düsseldorf",
+         "Dreamworkhq"),
+]
+
+
+def _row(**kw):
+    base = _web("w", "Werkstudent Data Science (m/w/d)", "https://www.example.de/karriere/werkstudent-data-science-123",
+                ENGLISH_STUDENT, "Bonn")
+    base.update(kw)
+    return base
+
+
+def _run_filter(monkeypatch, jobs):
+    monkeypatch.setattr(main, "load_digested", lambda: {})
+    monkeypatch.setattr(main, "_ever_shown_keys", lambda: set())
+    monkeypatch.setattr(main, "_ever_shown_url_hashes", lambda: set())
+    monkeypatch.setattr(main, "_fill_missing_bodies", lambda js: [])
+    monkeypatch.setattr(main, "_skill_radar", lambda js: None)
+    monkeypatch.setattr(main, "_body_retry_ids", lambda: set())
+    out = main.node_filter({"seen": {}, "all_jobs": [dict(j) for j in jobs]})
+    return out, {r["id"]: r for r in main._RUN_AUDIT}
+
+
+def _ids(rows):
+    return {j["id"] for j in rows}
+
+
+class TestSearchAndListPages:
+    def test_the_arbeitsagentur_search_page_is_not_one_ad(self):
+        j = dict(HERTEN)
+        assert not main._web_row_is_one_ad(j)
+        assert j["_drop_note"] == "search or list page, not one ad (title: Jobs in)"
+
+    @pytest.mark.parametrize("title", [
+        # from the week to 1 December
+        "Jobs für Data Analyst/in in Nürnberg, Mittelfranken | Jobsuche der BA",
+        "Jobs für KI in Vollzeit mit Homeoffice | Jobsuche der BA",
+        "Jobs in Ulm, Donau | Jobsuche der BA",
+        "Junior Data Scientist Jobs - 50 Open Positions (Nov 2026) | Haystack",
+        "Remote Jobs for Students: 310 open positions | Nomado24",
+        "Remote Jobs Cologne: 145 open positions | Nomado24",
+        "English-speaking jobs in Hamburg? 177 adverts in English",
+        "English-Speaking Jobs in Hamburg: 557 Open Roles - MySeera",
+        "Werkstudent Jobs in München – Arbeitsagentur Job List · Apify",
+        "Startup Jobs in Munich — Hiring Startups | StartupMap",
+        "Tech Werkstudentenjobs & Praktika in Dortmund (November 2026) | workingstudentjobs.de",
+        "Minijobs Bielefeld - job.nw.de - Neue Westfälische",
+        "Jupiter IT Service UG Careers & Jobs in Germany (2026) | Jupiter IT Service UG karriere",
+        "Data Scientist Jobs with Visa Sponsorship | JobMetasearch",
+        "Remote Reinforcement Learning Jobs (RL, RLHF, Robotics) | RemoteAI",
+        "Umwelt, Politik | Jobs",
+        "Psychologie, Psychotherapie, Kultur Jobs - academics",
+        "Top Jobs der Woche: Remote- & Hybrid-Jobs mit Gehalt in Sales, IT und Steuer",
+        # other forms of the same thing
+        "Data Science: 1.234 Jobs gefunden",
+        "Werkstudent Data Analytics: 57 Stellenangebote in Köln",
+        "Stellenangebote für Werkstudenten in Köln",
+        "127 Werkstudent Jobs in Köln",
+        "Internships in Berlin for Data Science Students",
+        "Open positions at Example GmbH",
+        "Studentenjobs in Bonn",
+    ])
+    def test_list_and_search_titles(self, title):
+        j = _row(title=title)
+        assert not main._web_row_is_one_ad(j), title
+        assert j["_drop_note"].startswith("search or list page, not one ad (title: ")
+
+    @pytest.mark.parametrize("title,url", [
+        # single ads the web search found in the week to 1 December
+        ("Working Student - Data & AI (all genders) | Jobsuche der BA",
+         "https://www.arbeitsagentur.de/jobsuche/jobdetail/12649-1655918-1-S"),
+        (JOBLEADS_STUTTGART["title"], JOBLEADS_STUTTGART["url"]),
+        ("IT-Experte als AI Engineer (m/w/d) | Job in Frankfurt am Main",
+         "https://www.jobvector.de/job/it-experte-692c2c7e9e7d7308/"),
+        ("Internship Special Aircraft Services Division - Start date: by arrangement, duration: 3 - 6 months "
+         "- Hamburg | hamburger.jobs",
+         "https://www.hamburger.jobs/job/internship-special-aircraft-services-division-start-date-arrangement"),
+        ("Working Student – Data Engineering & MLOps – TYTAN Technologies GmbH – Munich | Arbeitnow",
+         "https://www.arbeitnow.com/jobs/companies/tytan-technologies-gmbh/working-student-data-engineering-264532"),
+        ("Stellenausschreibung: Studentische Hilfskraft für das Projekt Q_munity - Queeres Netzwerk NRW",
+         "https://queeres-netzwerk.nrw/stellenausschreibung-studentische-hilfskraft-fuer-das-projekt-q_munity/"),
+        ("Werkstudent:in (m/w/d) Personalabteilung / HR (KHS-44617) » Krankenhaus-Stellen",
+         "https://www.krankenhaus-stellen.de/stellenangebote/werkstudent-in-m-w-d-personalabteilung-hr-khs-44617/"),
+        ("Werkstudent:in – HR-Digitalisierung & KI Job in Jena oder full remote - zollsoft Stellenmarkt",
+         "https://zollsoft.de/jobs/studentenjobs-praktika/werkstudentin-hr-digitalisierung-ki/"),
+        ("Working Student Data Protection - Myworkdayjobs.com",
+         "https://iberdrola.wd3.myworkdayjobs.com/en-US/Iberdrola/job/Germany-Berlin/Working-Student_R-35636"),
+        (EJOBS["title"], EJOBS["url"]),
+        ("Junior Data Scientist | Alfragide | Landing.Jobs", "https://landing.jobs/at/we-are-meta/junior-data-scientist"),
+        ("WerkstudentIn internationale Entwicklungszusammenarbeit (m/w/d) in Köln gesucht",
+         "https://www.unistellenmarkt.de/anzeige/234061-werkstudentin-internationale-entwicklungszusammenarbeit"),
+        # a gender marker names one role, whatever list word stands next to it
+        ("Data Engineer (2 Stellen) (m/w/d)", "https://karriere.example.de/stelle/data-engineer-2-stellen-881"),
+        ("Data Engineer (m/w/d) – Spark Jobs in der Cloud", "https://karriere.example.de/stelle/data-engineer-882"),
+        ("Werkstudent (m/w/d) Batch Jobs mit Python", "https://karriere.example.de/stelle/werkstudent-883"),
+        # a site's name, a year, a reference number
+        ("Werkstudent Data Science | Werkstudentenjobs.de", "https://www.werkstudentenjobs.de/job/data-science-884"),
+        ("Praktikum Data Analytics ab März 2026 - Stellenausschreibung", "https://www.example.de/praktikum-885"),
+        ("Data Analyst - Ref. 4711 Stellenanzeige", "https://www.example.de/stelle/data-analyst-4711"),
+        # Greenhouse boards and db.jobs serve single ads under search paths
+        ("Machine Learning Engineer, Payments", "https://stripe.com/jobs/search?gh_jid=7930343"),
+        ("Werkstudent Wirtschaftsprüfung (all genders)",
+         "https://karriere-de.forvismazars.com/stellensuche?gh_jid=5047788101"),
+        ("Werkstudent:in Geoinformatik – Multikopterbefliegungen",
+         "https://db.jobs/de-de/Suche/Werkstudent-in-Geoinformatik-Multikopterbefliegungen-14104036"),
+        ("Data Scientist", "https://jobs.example.com/job/12345-data-scientist?q=data+scientist"),
+    ])
+    def test_single_ads_are_kept(self, title, url):
+        j = _row(title=title, url=url)
+        assert main._web_row_is_one_ad(j), title
+        assert "_drop_note" not in j
+
+    @pytest.mark.parametrize("url", [
+        HERTEN["url"],
+        "https://www.arbeitsagentur.de/jobsuche/suche?suchbereich=jobs&was=Data+Science&wo=K%C3%B6ln",
+        "https://careers.example.com/jobs?q=data+scientist&location=Bonn",
+        "https://www.example.de/karriere/stellenangebote?search=werkstudent",
+        "https://www.example.de/?s=werkstudent+data",
+        "https://jobs.example.com/de-de/suche?keywords=machine+learning",
+    ])
+    def test_a_search_link_is_a_search_page_whatever_the_title(self, url):
+        j = _row(title="Werkstudent Data Science (m/w/d)", url=url)
+        assert not main._web_row_is_one_ad(j), url
+        assert j["_drop_note"] == "search or list page, not one ad (the link is a search)"
+
+    def test_the_rule_is_for_web_search_rows_only(self):
+        for source in ("Greenhouse", "Arbeitsagentur", "linkedin", "indeed"):
+            assert main._web_row_is_one_ad(dict(HERTEN, source=source)), source
+        assert not main._web_row_is_one_ad(dict(HERTEN, source="WebSearch"))
+
+    def test_the_switch_turns_the_step_off(self, monkeypatch):
+        monkeypatch.setenv("JOBHUNTER_WEB_PAGE_FILTER", "off")
+        assert main._web_row_is_one_ad(dict(HERTEN))
+        stuttgart = dict(JOBLEADS_STUTTGART)
+        assert main._web_row_is_one_ad(stuttgart) and stuttgart["location"] == ""
+
+
+class TestJobLeadsPlace:
+    def test_the_city_of_the_title_is_the_place(self):
+        for row, city in ((JOBLEADS_STUTTGART, "Stuttgart"), (JOBLEADS_SANKT_GALLEN, "Sankt Gallen"),
+                          (JOBLEADS_DUSSELDORF, "Düsseldorf")):         # the scraper had Bonn, from another job
+            j = dict(row)
+            assert main._web_row_is_one_ad(j)
+            assert j["location"] == city
+
+    def test_other_sites_and_other_sources_keep_their_place(self):
+        other_site = _row(title="Data Analyst | Köln | Example.com", url="https://www.example.com/job/1", location="")
+        assert main._web_row_is_one_ad(other_site) and other_site["location"] == ""
+        ats = dict(JOBLEADS_STUTTGART, source="Greenhouse")
+        assert main._web_row_is_one_ad(ats) and ats["location"] == ""
+        no_city = dict(JOBLEADS_STUTTGART, title="Internship Machine Learning (m/f/d) - JobLeads", location="Ulm")
+        assert main._web_row_is_one_ad(no_city) and no_city["location"] == "Ulm"
+
+
+class TestWebRowsThroughTheFilterStep:
+    def test_the_herten_page_is_dropped_with_its_reason_in_the_audit(self, monkeypatch):
+        out, audit = _run_filter(monkeypatch, [HERTEN])
+        assert "ba-herten" not in _ids(out["new_jobs"]) | _ids(out["by_hand"])
+        assert audit["ba-herten"]["filter"] == "Web-search page filter"
+        assert audit["ba-herten"]["why"] == "search or list page, not one ad (title: Jobs in)"
+
+    def test_real_single_ads_from_the_web_search_still_reach_the_scorer(self, monkeypatch):
+        out, audit = _run_filter(monkeypatch, GOOD_ROWS)
+        assert _ids(out["new_jobs"]) == {"ba-detail", "career-page", "aggregator-ad"}, audit
+        assert not out["by_hand"]
+
+    def test_rows_with_too_little_text_are_listed_by_hand_not_scored(self, monkeypatch):
+        out, audit = _run_filter(monkeypatch, SHORT_ROWS + GOOD_ROWS)
+        assert _ids(out["new_jobs"]) == {"ba-detail", "career-page", "aggregator-ad"}
+        listed = {j["id"]: j for j in out["by_hand"]}
+        assert set(listed) == {"jobleads-stuttgart", "jobleads-dus", "ejobs", "remote-gig"}
+        assert listed["jobleads-stuttgart"]["location"] == "Stuttgart"
+        assert listed["jobleads-dus"]["location"] == "Düsseldorf"
+        # The job in Switzerland stops at the place rules, with its reason.
+        assert audit["jobleads-ch"]["filter"] == "Focus-area filter"
+        assert audit["jobleads-ch"]["location"] == "Sankt Gallen"
+        assert not set(listed) & set(audit)
+        assert out["held_over"] == []
+
+    def test_every_check_still_applies_to_a_short_row(self, monkeypatch):
+        # Modelled on "Junior Experte / Referent ... | Bonn | JobLeads.com", a full-time
+        # ad with a German teaser that the English filter dropped on 28 Nov.
+        bonn = dict(JOBLEADS_STUTTGART, id="jobleads-bonn",
+                    title='Junior Experte / Referent "Data Analyst & AI" (m/w/d) | Bonn | JobLeads.com',
+                    url="https://www.jobleads.com/de/job/junior-experte-referent-data-analyst-ai-m-w-d--bonn--e9b11f3",
+                    description="Sie analysieren Daten mit Python und SQL, entwickeln Anwendungen der künstlichen "
+                                "Intelligenz für die öffentliche Verwaltung und beraten die Fachreferate bei der "
+                                "Auswahl geeigneter Verfahren und Werkzeuge.")
+        years = _web("web-years", "Machine Learning Engineer (m/f/d)",
+                     "https://careers.example-ai.de/jobs/machine-learning-engineer-77",
+                     description="Python, PyTorch and MLOps for our forecasting platform in a remote-first team. "
+                                 "You bring 5+ years of professional experience as a machine learning engineer. "
+                                 "Professional working proficiency in English.")
+        out, audit = _run_filter(monkeypatch, [bonn, years])
+        assert not out["new_jobs"] and not out["by_hand"]
+        assert audit["jobleads-bonn"]["filter"] == "English filter"
+        assert audit["jobleads-bonn"]["location"] == "Bonn"
+        assert audit["web-years"]["filter"] == "ExperienceFilter"
+
+    def test_long_rows_and_other_sources_are_not_touched(self, monkeypatch):
+        adzuna = dict(GOOD_ROWS[0], id="adzuna", source="Adzuna", url="https://www.adzuna.de/details/1",
+                      description=ENGLISH_STUDENT[:450])
+        just_long_enough = dict(GOOD_ROWS[2], id="web-500", description=ENGLISH_INTERN[:500])
+        out, _ = _run_filter(monkeypatch, [adzuna, just_long_enough])
+        assert _ids(out["new_jobs"]) == {"adzuna", "web-500"}
+        assert not out["by_hand"]
+
+    def test_the_limit_can_be_changed_or_switched_off(self, monkeypatch):
+        assert main._WEB_MIN_CHARS == 500 and main._web_min_chars() == 500
+        monkeypatch.setenv("JOBHUNTER_WEB_MIN_CHARS", "0")
+        out, _ = _run_filter(monkeypatch, [JOBLEADS_STUTTGART, REMOTE_GIG])
+        assert _ids(out["new_jobs"]) == {"jobleads-stuttgart", "remote-gig"} and not out["by_hand"]
+        monkeypatch.setenv("JOBHUNTER_WEB_MIN_CHARS", "262")
+        out, _ = _run_filter(monkeypatch, [JOBLEADS_STUTTGART, REMOTE_GIG])
+        assert _ids(out["new_jobs"]) == {"remote-gig"} and _ids(out["by_hand"]) == {"jobleads-stuttgart"}
+        for unreadable in ("a lot", "-5", ""):
+            monkeypatch.setenv("JOBHUNTER_WEB_MIN_CHARS", unreadable)
+            assert main._web_min_chars() == (0 if unreadable == "-5" else 500), unreadable
+
+    def test_more_rows_than_one_email_lists_wait_for_the_next_one(self, monkeypatch):
+        import notifier
+        rows = [dict(REMOTE_GIG, id=f"gig-{i}", title=f"Junior Machine Learning Engineer {i} - Remote Job Leads",
+                     url=f"https://www.remotejobleads.com/junior-machine-learning-engineer-{i}/")
+                for i in range(notifier._BY_HAND_MAX + 2)]
+        out, _ = _run_filter(monkeypatch, rows)
+        assert len(out["by_hand"]) == notifier._BY_HAND_MAX + 2 and not out["new_jobs"]
+        assert out["held_over"] == [f"gig-{i}" for i in (notifier._BY_HAND_MAX, notifier._BY_HAND_MAX + 1)]
+
+
+# =================================================================================
 # A missed email run
 # =================================================================================
 def _berlin(*args):

@@ -1727,6 +1727,170 @@ def _looks_like_posting_url(j: dict) -> bool:
     return bool(_RE_JOB_URL_PATH.search(u.path or "") or _RE_JOB_URL_HOST.search(u.netloc or ""))
 
 
+# -- Web-search rows that are not one job ad (2026-12-01) ---------------------
+# The Arbeitsagentur's own search page "Jobs in Teilzeit in Herten, Westfalen |
+# Jobsuche der BA" was scored 78 and emailed as a job on 30 Nov; the score came
+# from the first ad listed on it. Three rules let it through: the link test
+# above (_looks_like_posting_url) runs for full-time rows only, and the title
+# said "Teilzeit"; _RE_NOT_A_POSTING_TITLE knows pay guides and courses, not
+# lists; and the scraper's _WEB_LISTING_TITLE_RE wants a number before "Jobs".
+# These rules read the title and the link of web-search rows of every form.
+# Tried on the 7,248 titles and links of 24 Nov to 1 Dec, they matched 61 of
+# the 197 web-search rows, every one a search page, a list or an article
+# about jobs and none a single ad, and none of the 7,051 rows from the other
+# sources. A title with a gender marker ("(m/w/d)")
+# names one role for applicants, so only the link rule applies to it. Two
+# marks that look tempting are not used: "| Jobsuche der BA" also ends the
+# titles of the Arbeitsagentur's single ads ("Working Student - Data & AI (all
+# genders) | Jobsuche der BA", /jobsuche/jobdetail/...), and a search word in
+# the link path also serves single ads ("/jobs/search?gh_jid=",
+# "db.jobs/de-de/Suche/<title>-<id>").
+_RE_WEB_LIST_TITLE = re.compile(
+    # A plural job word and a preposition open the title: "Jobs in Teilzeit in
+    # Herten", "Jobs für KI in Vollzeit", "Stellenangebote für Werkstudenten".
+    r"^\W*(?:(?:alle|aktuelle|neue|offene|freie|top)\s+)?"
+    r"(?:\w*jobs|stellen|stellenangebote|stellenanzeigen|jobangebote|vacancies|internships|praktika"
+    r"|job\s+openings|open\s+positions|current\s+openings)"
+    r"\s+(?:in|im|f(?:ü|ue)r|for|bei|at|near|mit|ohne|von|zum|zur|der|des)\b"
+    # German plural compounds name a list wherever they stand ("Minijobs
+    # Bielefeld"), but not as the name of a site ("Minijobs.de").
+    r"|\b(?:mini|neben|ferien|studenten|werkstudenten|teilzeit|aushilfs)jobs\b(?!\.\w)"
+    # A plural job word after another word, then a place or a group: "Werkstudent
+    # Jobs in München", "Remote Jobs for Students", "Careers & Jobs in Germany".
+    r"|(?<=[\w):&])\s+(?:\w*jobs|stellenangebote|stellenanzeigen|jobangebote)"
+    r"(?:\s+(?:&|und|and)\s+[\w-]+)?\s+(?:in|im|near|f(?:ü|ue)r|for|with|mit|ohne)\s"
+    # A count of jobs or results: "127 Werkstudent Jobs", "50 Open Positions",
+    # "1.234 Jobs gefunden", "57 Stellenangebote". Under ten Stellen can be one
+    # ad for several people ("Data Engineer (2 Stellen)"), and a year is no
+    # count ("ab März 2026 - Stellenausschreibung").
+    r"|\b\d{1,3}(?:[.,]\d{3})*\+?\s+(?:[\w-]+\s+){0,3}jobs\b"
+    r"|\b\d{2,3}(?:[.,]\d{3})*\+?\s+(?:[\w-]+\s+){0,2}"
+    r"(?:stellen|stellenangebote|stellenanzeigen|positions|vacancies|openings|adverts|roles|results"
+    r"|ergebnisse|treffer|jobangebote)\b"
+    r"|\b(?:jobs|stellen|stellenangebote|results?|ergebnisse|treffer|positions|vacancies)\s+(?:found|gefunden)\b"
+    # "Jobs" before a bracket or as the end of a site's title: "Remote
+    # Reinforcement Learning Jobs (RL, RLHF)", "Umwelt, Politik | Jobs", "Kultur
+    # Jobs - academics". Not ".jobs" or "eJobs": those are names of sites.
+    r"|(?<![.\w])jobs\s*\(|\|\s*jobs\s*$|(?<![.\w])jobs\s+[-–—]\s+\w+\s*$",
+    re.IGNORECASE,
+)
+# A link with the fields of a search ("?was=Data+Science&wo=Köln", "?q=...")
+# on a list address ("/jobsuche/suche", "/jobs", "/") is a search page. A
+# posting id in the query ("?gh_jid=", "?jobId=") or a longer path is not:
+# a single ad can carry the search it was found with.
+_RE_WEB_SEARCH_FIELD = re.compile(
+    r"(?:^|&)(?:q|s|query|keywords?|search|searchterm|search_term|suchbegriff|was|wo|what|where|kw"
+    r"|suchbereich|arbeitszeit|umkreis|radius)=", re.IGNORECASE)
+_RE_WEB_LIST_PATH = re.compile(
+    r"^/?(?:[a-z]{2}(?:[-_][a-z]{2})?/)?"
+    r"(?:(?:jobs?|stellen|stellenangebote|stellenanzeigen|stellenmarkt|stellenboerse|stellensuche|karriere"
+    r"|careers?|jobboerse|jobsearch|job-search|search-jobs|vacancies|openings|positions|search|suche"
+    r"|jobsuche)/?){0,2}$", re.IGNORECASE)
+_RE_POSTING_ID_FIELD = re.compile(
+    r"(?:^|&)(?:gh_jid|jid|job_?id|id|job|ref|refnr|req\w*|posting\w*|vacancy\w*|stelle\w*|anzeige\w*"
+    r"|ad_?id)=", re.IGNORECASE)
+
+
+def _web_search_link(url: str) -> bool:
+    from urllib.parse import urlsplit
+    u = urlsplit(url or "")
+    query = u.query or ""
+    return bool(_RE_WEB_SEARCH_FIELD.search(query) and _RE_WEB_LIST_PATH.match(u.path or "")
+                and not _RE_POSTING_ID_FIELD.search(query))
+
+
+# A JobLeads page names the city in its title ("... | Stuttgart | JobLeads.com")
+# and in no text a program gets (2026-12-01): the scraper found no place for
+# the Stuttgart internship, and for "Werkstudent Gesundheitsmanagement (m/w/d)
+# | Düsseldorf | JobLeads.com" it took Bonn from the teaser of another job. The
+# city of the title is the row's place, so the location rules can judge it:
+# "Business Intelligence Analyst | Sankt Gallen | JobLeads.com", a job in
+# Switzerland that was scored 68 and emailed on 1 Dec, now stops at the
+# focus-area rule.
+_RE_JOBLEADS_TITLE_CITY = re.compile(r"\|\s*([^|]{2,60}?)\s*\|\s*jobleads(?:\.com)?\s*$", re.IGNORECASE)
+
+
+def _jobleads_place(j: dict) -> None:
+    from urllib.parse import urlsplit
+    host = (urlsplit(j.get("url") or "").hostname or "").lower()
+    if host == "jobleads.com" or host.endswith(".jobleads.com"):
+        m = _RE_JOBLEADS_TITLE_CITY.search(j.get("title") or "")
+        if m:
+            j["location"] = m.group(1).strip()
+
+
+def _web_page_filter_on() -> bool:
+    """JOBHUNTER_WEB_PAGE_FILTER=off switches the step below off."""
+    return os.environ.get("JOBHUNTER_WEB_PAGE_FILTER", "on").strip().lower() != "off"
+
+
+def _web_row_is_one_ad(j: dict) -> bool:
+    """Web-search page filter: False for a web-search row whose title or link
+    shows a search page or a list of jobs; what it found goes to the audit
+    line. A JobLeads row that passes takes the city of its title as place."""
+    if j.get("source") not in _WEB_SEARCH_SOURCES or not _web_page_filter_on():
+        return True
+    title = j.get("title") or ""
+    m = None if _RE_GENDER_MARKER.search(title) else _RE_WEB_LIST_TITLE.search(title)
+    if m:
+        j["_drop_note"] = f"search or list page, not one ad (title: {m.group(0).strip()})"
+        return False
+    if _web_search_link(j.get("url") or ""):
+        j["_drop_note"] = "search or list page, not one ad (the link is a search)"
+        return False
+    _jobleads_place(j)
+    return True
+
+
+# A web-search row whose page gave little more than the search snippet
+# (2026-12-01). The scraper keeps the longer of page text and snippet, so a
+# page it could not read leaves the snippet, 250 to 360 characters, and a
+# score on it rests on the title. From 24 Nov to 1 Dec eight such rows were
+# scored: three from JobLeads, whose pages show the ad to members only, at 79
+# (the Stuttgart internship, emailed on 26 Nov), 68 (Sankt Gallen, emailed)
+# and 0, and five others at 40, 15, 8, 5 and 0. Every page that gave the ad
+# itself had 2,400 characters or more. A score on a snippet means nothing,
+# but the job behind it can be real and wanted (the Stuttgart internship came
+# through no other source), so such a row is not dropped: it takes every
+# check as before, on its title and snippet, and when it passes them all it
+# goes to the list to check by hand (title, place and link, no score) instead
+# of to the scorer. The pipeline's body fetch has run by then; it fetches
+# rows under 25 words, and the page of a longer snippet is not asked again,
+# because the scraper asked for it in the same run and got the paywall, the
+# cookie notice or the script page a second request would get.
+# JOBHUNTER_WEB_MIN_CHARS sets the limit, 0 sends such rows to the scorer
+# again.
+_WEB_MIN_CHARS = 500
+
+
+def _web_min_chars() -> int:
+    raw = os.environ.get("JOBHUNTER_WEB_MIN_CHARS", "").strip()
+    try:
+        return max(0, int(raw)) if raw else _WEB_MIN_CHARS
+    except ValueError:
+        return _WEB_MIN_CHARS
+
+
+def _web_text_too_short(j: dict) -> bool:
+    limit = _web_min_chars()
+    return (limit > 0 and j.get("source") in _WEB_SEARCH_SOURCES
+            and len((j.get("description") or "").strip()) < limit)
+
+
+def _web_rows_by_hand(jobs: list[dict], by_hand: list[dict]) -> tuple[list[dict], list[dict]]:
+    """Move the web-search rows with too little text to judge from `jobs` to
+    the end of `by_hand`. Returns (jobs, by_hand)."""
+    short = [j for j in jobs if _web_text_too_short(j)]
+    if not short:
+        return jobs, by_hand
+    print(f"[By hand] {len(short)} web-search rows have under {_web_min_chars()} characters of text: "
+          "listed by title, not scored")
+    for j in short[:5]:
+        print(f"  - {j.get('title', '')[:90]} ({len((j.get('description') or '').strip())} characters)")
+    moved = {id(j) for j in short}
+    return [j for j in jobs if id(j) not in moved], list(by_hand) + short
+
+
 def _job_form(j: dict) -> str:
     """student / internship / part-time / full-time, for the digest label."""
     if _is_student_role(j):
@@ -2986,6 +3150,8 @@ def node_filter(state: dict) -> dict:
                              f"Freshness filter (<={_MAX_POSTING_AGE_HOURS}h or unknown)")
     new_jobs = _apply_filter(new_jobs, _is_eligible_form,
                              "Employment-form filter (any form except thesis, Ausbildung, PhD, freelance)")
+    new_jobs = _apply_filter(new_jobs, _web_row_is_one_ad,
+                             "Web-search page filter (search results and job lists)")
     for j in new_jobs:
         j["_form"] = _job_form(j)
     new_jobs = _apply_filter(new_jobs, _fulltime_title_ok,
@@ -3030,6 +3196,10 @@ def node_filter(state: dict) -> dict:
     new_jobs = _apply_filter(new_jobs, _no_experience_overload, "ExperienceFilter (>=2 years)")
     new_jobs = _apply_filter(new_jobs, _not_fulltime_senior, "Senior-title filter")
     new_jobs = _apply_filter(new_jobs, _no_masters_required, "MastersFilter")
+    # Web-search rows with too little text to judge are listed by hand after
+    # every check, not scored (2026-12-01, _web_rows_by_hand).
+    new_jobs, by_hand = _web_rows_by_hand(new_jobs, by_hand)
+    by_hand_later = by_hand[_notifier._BY_HAND_MAX:]
 
     if drop_by_filter_track:
         print("\n-- A2 per-track drop matrix (which filter kills which track) --")
