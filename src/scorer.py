@@ -812,6 +812,59 @@ def _candidate_german_rank() -> int:
     return evidence._LEVEL_RANK[m.group(1)] if m else 4
 
 
+# -- German demands in wordings the phrase list did not know (2026-12-02) --------
+# Real demands for German above his level in the week to 1 December 2026 that
+# neither the phrase list nor the level reader could read. Since the same day a
+# German cap of the model is refused when this check finds no demand, so such
+# an ad would be scored as if German were not asked for:
+#   "Proficiency in German"                      (a bullet of its own; the list
+#                                                 knew "proficient in german")
+#   "Sehr gute Ausdrucksfähigkeit in Wort und Schrift (Deutsch und Englisch)",
+#   "ein sehr gutes sprachliches und schriftliches Ausdrucksvermögen in Deutsch
+#   und Englisch", "eine sehr gute verbale, wie schriftliche Ausdrucksweise in
+#   deutscher Sprache"
+#   "Du kommunizierst sicher und überzeugend auf Deutsch und Englisch (jeweils
+#   fließend)"                                   (the reader knows "sicher auf")
+#   "Du sprichst und schreibst sehr gut Deutsch (mindestens C1)", with the next
+#   heading "Wünschenswert:" glued to it in a list that arrived as one line
+#   "Exceptional written and spoken German and English"
+# A hit goes through every step a phrase-list hit goes through (a softener
+# near it, German offered as an alternative to English, the reading of its own
+# line), so "Proficiency in German is a plus" and "(Deutsch von Vorteil)" stay
+# soft. A denial in front ("no proficiency in German required") or a weaker
+# word in front ("basic", "limited working", "conversational" proficiency) leaves
+# the wording to the level reader. Each pattern needs German named in the words
+# that carry the level: "Eine sehr gute Ausdrucksfähigkeit in Wort und Schrift"
+# without a language is no German demand.
+_GERMAN_DEMAND_WORDINGS = (
+    re.compile(r"(?<![\w-])proficiency\s+in\s+(?:(?:both\s+)?english\s+(?:and|&)\s+)?german\b"),
+    re.compile(r"\bsehr\s+gute[nrs]?\s+(?:[\w-]+,?\s+){0,4}?"
+               r"ausdrucks(?:f(?:ä|ae)higkeit|verm(?:ö|oe)gen|weise|-\s+und\s+\w+)\s+"
+               r"(?:in\s+(?:wort\s+und\s+schrift|schrift\s+und\s+wort)\s*)?(?:\(\s*|in\s+|auf\s+)(?:der\s+)?"
+               r"deutsch(?:e[nr]\s+sprache)?\b"),
+    re.compile(r"\b(?:kommuniziere?n|kommunizierst|sprichst|sprechen|schreibst|schreiben"
+               r"|verst(?:ä|ae)ndigst|verst(?:ä|ae)ndigen|dr(?:ü|ue)ckst|dr(?:ü|ue)cken)\s+(?:dich\s+|sich\s+)?"
+               r"sicher\s+und\s+[a-zäöüß]+\s+(?:auf|in)\s+deutsch\b"),
+    re.compile(r"\bdeutsch(?:kenntnisse)?\s*,?\s*(?:(?:in\s+)?(?:wort\s+und\s+schrift|schrift\s+und\s+wort)\s*)?"
+               r"\(\s*(?:mindestens|mind\.?|min\.?|ab|niveau|level)?\s*c[12]\s*\)"),
+    re.compile(r"\bexceptional\s+(?:(?:written|spoken|verbal|oral)\s+(?:and|&)\s+(?:written|spoken|verbal|oral)\s+)?"
+               r"(?:command\s+of\s+|knowledge\s+of\s+)?german\b"),
+)
+# A weaker level right in front of a wording: the level reader decides then.
+_RE_WEAKER_IN_FRONT = re.compile(
+    r"\b(?:basic|elementary|beginners?|limited|some|minimal|rudimentary|working|conversational|intermediate"
+    r"|functional|general|initial|first|good|reasonable|decent|sufficient|moderate|adequate|erste|[ab][12])"
+    r"[\s-]+$")
+
+
+def _german_wordings_on() -> bool:
+    """JOBHUNTER_GERMAN_WORDINGS=off leaves the wordings above out. Their soft
+    forms rest on the reading of the line, so JOBHUNTER_GERMAN_PHRASES=old
+    (no such reading) leaves them out too."""
+    return (_german_phrases_read_again()
+            and os.environ.get("JOBHUNTER_GERMAN_WORDINGS", "on").strip().lower() != "off")
+
+
 def _phrase_spared(d_low: str, text, start: int, end: int, phrase: str, candidate: int) -> bool:
     """A hit at d_low[start:end] that is no demand: a softener within 50
     characters, German offered as an alternative to English, or (2026-12-02)
@@ -826,11 +879,11 @@ def _phrase_spared(d_low: str, text, start: int, end: int, phrase: str, candidat
 
 
 def _german_demand_hit(d_low: str, text: str | None = None):
-    """(start, end, phrase) of the first phrase-list hit that demands German
-    above the candidate's level; None when there is none.
-    _requires_fluent_german decides with it, and the English filter's audit
-    note quotes it (main._german_demand_words), so the note names the words
-    that decided (2026-12-02)."""
+    """(start, end, wording) of the first phrase-list hit, or hit of a wording
+    above, that demands German above the candidate's level; None when there is
+    none. _requires_fluent_german decides with it, and the English filter's
+    audit note quotes it (main._german_demand_words), so the note names the
+    words that decided (2026-12-02)."""
     candidate = _candidate_german_rank()
     for phrase in _GERMAN_FLUENCY_PHRASES:
         if phrase in _GERMAN_B2_PHRASES and candidate >= 4:
@@ -839,6 +892,17 @@ def _german_demand_hit(d_low: str, text: str | None = None):
         if idx == -1 or _phrase_spared(d_low, text, idx, idx + len(phrase), phrase, candidate):
             continue
         return idx, idx + len(phrase), phrase
+    if _german_wordings_on():
+        for pattern in _GERMAN_DEMAND_WORDINGS:
+            for m in pattern.finditer(d_low):
+                # The words in front of the wording on its own line or item only.
+                front = d_low[max(0, m.start() - 30):m.start()]
+                front = front[max(front.rfind(c) for c in "\n•;|") + 1:]
+                if _RE_DEMAND_DENIED_BEFORE.search(front[-25:]) or _RE_WEAKER_IN_FRONT.search(front):
+                    continue
+                if _phrase_spared(d_low, text, m.start(), m.end(), m.group(0), candidate):
+                    continue
+                return m.start(), m.end(), m.group(0)
     return None
 
 
@@ -857,6 +921,9 @@ def _requires_fluent_german(d_low: str, text: str | None = None) -> bool:
        German were scored up to 82 in the runs of 11 to 13 November 2026.
        The level test follows the profile: once german_level says B2, ads
        asking for good German pass.
+
+    Since 2026-12-02 the phrase list is followed by the wordings of
+    _GERMAN_DEMAND_WORDINGS (_german_demand_hit does both).
     """
     if _german_demand_hit(d_low, text) is not None:
         return True
