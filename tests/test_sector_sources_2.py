@@ -134,8 +134,9 @@ class TestSectorBatch3Config:
     def test_consulting_and_retail_boards_configured(self):
         from config import (GREENHOUSE_SLUGS, ASHBY_SLUGS, PERSONIO_SLUGS,
                             SMARTRECRUITERS_SLUGS, WORKDAY_CXS_TENANTS)
-        for s in ("mindsquareag", "forvismazars", "thoughtworks"):
+        for s in ("mindsquareag", "forvismazars"):
             assert s in GREENHOUSE_SLUGS, s
+        assert "thoughtworks" not in GREENHOUSE_SLUGS      # its board answers 404, removed 2026-12-02
         assert "hrs" in ASHBY_SLUGS
         for s in ("trusteq-gmbh", "maibornwolff"):
             assert s in PERSONIO_SLUGS, s
