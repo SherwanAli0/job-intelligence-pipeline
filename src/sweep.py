@@ -131,8 +131,9 @@ def _resume_from(mark: dict, start: datetime) -> datetime | None:
         begun = _parse(mark.get("from"))
     else:
         # A mark written before 2026-12-01. "asked" after "covered" means its
-        # last read cut it short, and the reads of 25 November to 1 December
-        # cut the lists short after 200 cards each: that read read it in part.
+        # last read cut it short, and the reads from 30 November 13:30 to
+        # 1 December 10:00 cut the lists short after 180 to 360 cards each:
+        # that read read it in part.
         asked = _parse(mark.get("asked"))
         begun = asked if covered is not None and asked is not None and covered < asked < start else None
     times = [t for t in (covered, begun) if t is not None]
