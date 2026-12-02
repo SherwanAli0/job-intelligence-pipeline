@@ -2367,6 +2367,17 @@ def _personio_text(el, tag):
     return (child.text or "").strip()
 
 
+def _personio_id_before_utf8(url: str, title: str, company: str) -> str:
+    """The id an ad got while the feed was read as ISO-8859-1 (until
+    2026-12-02): made from its title with every non-ASCII character garbled.
+    On 2 December 2026, 392 of the 870 ads in the 75 live feeds had such a
+    title. Without this, each of them would have looked new once, gone through
+    the filters again and filled the run's limit of ads let past the age rule
+    (with the warning that the memory of seen ads may have been reset)."""
+    garbled = title.encode("utf-8", "replace").decode("latin-1")
+    return make_id(url, _visible(garbled).strip(), company)
+
+
 def scrape_personio() -> list[dict]:
     """
     Iterate PERSONIO_SLUGS, parse each company's XML feed, return all positions.
@@ -2382,7 +2393,11 @@ def scrape_personio() -> list[dict]:
             )
             if r.status_code != 200:
                 continue
-            soup = BeautifulSoup(r.text, "xml")
+            # The feeds answer "text/xml" without a charset, so r.text is
+            # ISO-8859-1 by HTTP's old default and "Köln" became "KÃ¶ln"
+            # (2026-12-01: four GESIS internships in Köln dropped as on-site
+            # outside NRW). The bytes are UTF-8, as the feeds declare.
+            soup = BeautifulSoup(_utf8_text(r), "xml")
             positions = soup.find_all("position")
             company_name = slug.replace("-", " ").title()
             rows: list[dict] = []
@@ -2435,6 +2450,11 @@ def scrape_personio() -> list[dict]:
                     description=desc,
                     posted_at=posted,
                 )
+                # An ad already seen under its garbled title keeps that id.
+                if not title.isascii():
+                    seen_as = _personio_id_before_utf8(url, title, company_name)
+                    if seen_as in KNOWN_JOB_IDS:
+                        row["id"] = seen_as
                 rows.append(row)
                 results.append(row)
             if positions:

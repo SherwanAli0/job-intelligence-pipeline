@@ -1263,13 +1263,96 @@ _EXP_SOFTENERS = (
     "desirable", "bonus", "would be great", "would be a plus",
 )
 
+# -- Words about the company, its staff or its customers (2026-12-02) ---------
+# "langjährig" and "mehrjährig" ask for experience only when the noun they go
+# with is an experience word ("mehrjährige Berufserfahrung", "langjährige
+# Praxis", "Berufserfahrung: mehrjährig"). Otherwise they describe others: in
+# the week of 25 November 2026 working-student ads were dropped for "viele
+# langjährige Kolleg:innen sind schon im Studium bei uns ..." and for
+# "langjähriges Netzwerk". With an experience word they still describe others
+# when the company or its own people have that experience: a working-student
+# ad near Bonn was dropped for "ein mittelständisches Unternehmen bei Bonn mit
+# langjähriger Erfahrung". That last test also covers "several years" and
+# "mehrere Jahre" ("Our customers have trusted us for several years").
+# JOBHUNTER_EXP_CONTEXT=off reads every such word as a requirement again.
+import filters as _filters
 
-def _drop_noted(j: dict, text: str, start: int, end: int) -> bool:
+_RE_EXP_ADJECTIVE = re.compile(r"(?:mehr|lang)j[äa]hrig", re.IGNORECASE)
+_RE_EXP_NOUN = re.compile(r"erfahrung|praxis|t[äa]tigkeit|expertise|kenntnis|know-?how|routine",
+                          re.IGNORECASE)
+_RE_EXP_TOKEN = re.compile(r"[a-zäöüß][a-zäöüß0-9:*_/-]*", re.IGNORECASE)
+_EXP_LINK_WORDS = frozenset({"und", "oder", "bzw", "sowie", "and", "or"})
+# Where the words that go with a mention end: the end of a sentence or list
+# item, a bracket, a heading's colon ("Kunden: Siemens"; "Kolleg:innen" is one
+# word), a dash set off by spaces ("Netzwerk – Zusammenarbeit").
+_RE_EXP_PHRASE_END = re.compile(r"[.;!?\n•|()\[\]]|:(?=\s)|\s[-–—]\s")
+_RE_EXP_SENTENCE_END = re.compile(r"[.;!?\n•|]|\s[-–—]\s")
+# The company describing itself: "Acme ist ein mittelständisches Unternehmen
+# bei Bonn mit ...", "Acme is a company with ...". It has to name a kind of
+# company, as a whole word or the end of one ("Familienunternehmen", not
+# "Unternehmensberater"): "Wichtig ist ein Background mit ...", "Er ist ein
+# Betriebswirt mit ..." and "He is a team player with ..." are requirements.
+_RE_EXP_IS_A_WITH = re.compile(
+    r"\b(?:ist|is)\s+(?:ein\w*|an?)\s+[^.;!?\n•|]{0,40}?"
+    r"(?:unternehmen|firma|konzern|gruppe|arbeitgeber|start-?up|mittelst[äa]ndler|dienstleister|anbieter"
+    r"|hersteller|beratung|agentur|institut|betrieb|company|firm|employer|organi[sz]ation|provider"
+    r"|manufacturer|agency|consultancy|institute)\b[^.;!?\n•|]{0,40}?\b(?:mit|with)\s+$",
+    re.IGNORECASE)
+# The company's own people: "unsere Kolleg:innen", "our customers"
+_RE_EXP_OWN_PEOPLE = re.compile(
+    r"\b(?:unser\w*|our)\s+(?:kolleg\w*(?::innen)?|mitarbeit\w*(?::innen)?|teammitglied\w*|team\s+members?"
+    r"|teams?|kund\w*(?::innen)?|partner\w*(?::innen)?|mandant\w*|klient\w*"
+    r"|colleagues?|employees?|staff|people|customers?|clients?|partners?)\b",
+    re.IGNORECASE)
+# Words for the applicant, or for a demand, that filters.py's list leaves out
+# ("Der/die Kandidat:in ist ...", "Er ist ein Experte für Unternehmen mit ...",
+# "Für unser Team wichtig: mehrjährige ...").
+_RE_EXP_APPLICANT_MORE = re.compile(
+    r"\b(?:kandidat\w*|pers[öo]nlichkeit\w*|verst[äa]rkung|er|he|she|wichtig\w*|entscheidend\w*"
+    r"|notwendig\w*|unerl[äa]sslich\w*|important|essential|crucial|necessary|matters?)\b",
+    re.IGNORECASE)
+
+
+def _exp_words_not_asked(text: str, start: int, end: int) -> bool:
+    """True when the words at text[start:end] ("langjährige", "mehrere
+    Jahre", "several years", ...) describe the company, its staff or its
+    customers instead of asking something of the applicant. Anything it
+    cannot decide is read as a requirement, as before."""
+    if os.environ.get("JOBHUNTER_EXP_CONTEXT", "on").strip().lower() == "off":
+        return False
+    try:
+        lead_from = max(0, start - 120)
+        for m in _RE_EXP_SENTENCE_END.finditer(text, lead_from, start):
+            lead_from = m.end()
+        lead = text[lead_from:start]
+        if _RE_EXP_ADJECTIVE.match(text, start):
+            after = text[end:end + 80]
+            stop = _RE_EXP_PHRASE_END.search(after)
+            words = [w for w in _RE_EXP_TOKEN.findall(after[:stop.start()] if stop else after)
+                     if w.lower() not in _EXP_LINK_WORDS][:3]
+            if not words:               # the adjective ends its phrase: "Berufserfahrung: mehrjährig"
+                words = [w for w in _RE_EXP_TOKEN.findall(lead) if w.lower() not in _EXP_LINK_WORDS][-3:]
+            if not any(_RE_EXP_NOUN.search(w) for w in words):
+                return True             # colleagues, customers, a network, projects ...
+        tail = text[end:end + 60]
+        stop = _RE_EXP_SENTENCE_END.search(tail)
+        if _filters._RE_EXP_REQUIRED_AFTER.search(tail[:stop.start()] if stop else tail):
+            return False                # "... Erfahrung setzen wir voraus", "... required"
+        if not (_RE_EXP_OWN_PEOPLE.search(lead) or _RE_EXP_IS_A_WITH.search(lead)):
+            return False
+        # Their own people are not the applicant; anyone else in the clause is.
+        clause = _RE_EXP_OWN_PEOPLE.sub(" ", text[lead_from:end])
+        return not (_filters._RE_EXP_APPLICANT_VOICE.search(clause) or _RE_EXP_APPLICANT_MORE.search(clause))
+    except Exception:
+        return False
+
+
+def _drop_noted(j: dict, text: str, start: int, end: int, before: int = 60, after: int = 40) -> bool:
     """Remember the words a text rule tripped on and return False, the verdict
     of the filter. node_filter writes the note into the audit line of the
     drop, so the next misread sentence can be found in the log (the C&A one
     could only be reconstructed by running the filters again on the ad)."""
-    j["_drop_note"] = " ".join(text[max(0, start - 60):end + 40].split())
+    j["_drop_note"] = " ".join(text[max(0, start - before):end + after].split())
     return False
 
 
@@ -1336,7 +1419,8 @@ def _no_experience_overload(j: dict) -> bool:
     # mehrjährige Erfahrung" survives, and so does the employer speaking of
     # itself ("dank unserer langjährigen Erfahrung").
     for m in _RE_EXP_GERMAN_WORDS.finditer(desc):
-        if _softened(m.start(), m.end()) or _employer_history(desc, m.start(), m.end()):
+        if (_softened(m.start(), m.end()) or _employer_history(desc, m.start(), m.end())
+                or _exp_words_not_asked(desc, m.start(), m.end())):
             continue
         return _drop_noted(j, desc, m.start(), m.end())
 
@@ -1604,8 +1688,11 @@ def _no_masters_required(j: dict) -> bool:
             # A Bachelor alternative in the same breath? Not required.
             if _RE_BACHELOR_ALT.search(window) and not _RE_BACHELOR_NOT_ENOUGH.search(window):
                 continue
-            # Real Master/PhD requirement found → drop
-            return False
+            # Real Master/PhD requirement found → drop. The 120 characters
+            # around the degree go to the audit line (2026-12-02): these drops
+            # left no words, and four Munich Re internships dropped in the week
+            # of 25 November could not be judged afterwards.
+            return _drop_noted(j, text, m.start(), m.end(), after=60)
 
     return True
 
@@ -1691,7 +1778,7 @@ def _is_english_friendly(j: dict) -> bool:
     judged: the ad stays out until its real body has been fetched.
     """
     if j.get("_stub"):
-        return False
+        return _english_drop(j, None)
     body = (j.get("description") or "").lower()
     if _reads_as_english(body):
         return True
@@ -1701,7 +1788,75 @@ def _is_english_friendly(j: dict) -> bool:
             and not _requires_fluent_german(body)):
         j["_german_ad"] = True
         return True
+    return _english_drop(j, body)
+
+
+# -- Why the English filter dropped an ad (2026-12-02) --------------------------
+# These drops left no words in the audit line: 164 wanted-looking ads in the
+# week of 25 November 2026, and nobody could judge a single one afterwards.
+# The note names the German demand with its level, or the measured share of
+# German words. It is written after the verdict and never changes it.
+_CEFR = {1: "A1", 2: "A2", 3: "B1", 4: "B2", 5: "C1", 6: "C2"}
+
+
+def _english_drop(j: dict, body: str | None) -> bool:
+    """Leave the reason for an English-filter drop and return False, the verdict."""
+    try:
+        note = _english_drop_note(j, body)
+        if note:
+            j["_drop_note"] = note
+    except Exception:
+        pass
     return False
+
+
+def _english_drop_note(j: dict, body: str | None) -> str:
+    if body is None:
+        return "stub: the ad's own text was not fetched"
+    n = len(re.findall(r"[a-zäöüß]+", body))
+    if n < 25:
+        return f"too short to judge: {n} words"
+    share = f"German words {_german_share(body):.0%} of {n} words"
+    if (j.get("_form") in ("student", "internship", "part-time")
+            and os.environ.get("JOBHUNTER_GERMAN_ADS", "student").strip().lower() != "off"):
+        return f"{_german_demand_words(body) or 'German demanded (wording not found again)'}; {share}"
+    return f"{share}; English ads stay under {_GERMAN_BODY_THRESHOLD / 2:.0%}"
+
+
+def _german_demand_words(body: str) -> str:
+    """The German demand that made _requires_fluent_german true, with its level:
+    the level the ad states (evidence.required_level), else the first phrase of
+    the scorer's list that applies, read the way that function reads it.
+    Empty when it cannot be found again."""
+    try:
+        import evidence
+        import scorer
+        own = scorer._candidate_german_rank()
+        rank, wording = evidence.required_level(body, "german")
+        if rank > own and wording:
+            return f'German {_CEFR.get(rank, "above B1")} demanded: "{wording}"'
+        for phrase in getattr(scorer, "_GERMAN_FLUENCY_PHRASES", ()):
+            at = body.find(phrase)
+            if at == -1 or (phrase in getattr(scorer, "_GERMAN_B2_PHRASES", ()) and own >= 4):
+                continue
+            near = body[max(0, at - 50):at + len(phrase) + 50]
+            if any(s in near for s in getattr(scorer, "_GERMAN_SOFTENING", ())):
+                continue
+            if evidence.german_or_english(body, at, at + len(phrase)):
+                continue
+            level = evidence._demand_level_in(phrase)
+            lo, hi = max(0, at - 30), min(len(body), at + len(phrase) + 30)
+            cut = body.find(" ", lo, at)                    # whole words only
+            lo = cut + 1 if lo and cut != -1 else lo
+            cut = body.rfind(" ", at + len(phrase), hi)
+            hi = cut if hi < len(body) and cut != -1 else hi
+            quote = " ".join(body[lo:hi].split())
+            if level and level[0] in _CEFR:
+                return f'German {_CEFR[level[0]]} demanded: "{quote}"'
+            return f'German demanded, no level stated: "{quote}"'
+    except Exception:
+        pass
+    return ""
 
 
 # -- Werkstudent mode: student roles only, commutable from Bonn or DE-remote --
@@ -2130,9 +2285,10 @@ def _body_retry_update(unresolved_ids: list[str]) -> set[str]:
 # Jobs the model returned no score for (API outage, malformed response) used to
 # be scored 0 and marked seen like any other, so they were never looked at
 # again. They now stay unseen for a bounded number of runs, same pattern as
-# the body retry above. A retried job still goes through every filter, the
-# freshness filter included. Only meaningful for real runs: node_persist is
-# the only caller and only reaches it when the digest was delivered.
+# the body retry above. A retried job still goes through every filter except
+# the freshness filter (since 2026-12-02, _score_retry_ids). Only meaningful
+# for real runs: node_persist is the only caller and only reaches it when the
+# digest was delivered.
 _SCORE_RETRY_FILE = Path("score_retry.json")
 _SCORE_RETRY_MAX = 3             # total attempts, including the first
 
@@ -2140,6 +2296,22 @@ _SCORE_RETRY_MAX = 3             # total attempts, including the first
 def _score_retry_update(failed_ids: list[str]) -> set[str]:
     return _retry_update(failed_ids, _SCORE_RETRY_FILE, _SCORE_RETRY_MAX,
                          "Score retry", "unscored jobs")
+
+
+def _score_retry_ids() -> set[str]:
+    """Ids carried over because the model gave them no score. node_filter
+    lets them past the age check, as it does the body retries: each one
+    passed every filter, the age check included, in the run that tried to
+    score it, and an ad that was a day old when it was found is past the
+    48-hour limit by the next morning, before the retry can help (2026-12-02).
+    JOBHUNTER_SCORE_RETRY_EXEMPT=off puts them through the age check again."""
+    if os.environ.get("JOBHUNTER_SCORE_RETRY_EXEMPT", "on").strip().lower() == "off":
+        return set()
+    try:
+        raw = storage.read_text(str(_SCORE_RETRY_FILE))
+        return set(json.loads(raw)) if raw else set()
+    except Exception:
+        return set()
 
 
 # -- Tech-relevance gate (free) -----------------------------------------------
@@ -3957,8 +4129,8 @@ def node_filter(state: dict) -> dict:
         return not match
     new_jobs = _apply_filter(new_jobs, _not_emailed, "Already-digested filter (company+title)")
     # Stale postings never reach the digest; the whole point is applying fast.
-    # Ads carried over for a body retry were fresh when first found.
-    retrying = _body_retry_ids()
+    # Ads carried over for a body or score retry were fresh when first found.
+    retrying = _body_retry_ids() | _score_retry_ids()
     # An ad that is new on a board read before is new, whatever date it prints.
     _, over_the_limit = _mark_new_on_read_boards(new_jobs, retrying)
     new_jobs = _apply_filter(new_jobs, lambda j: j["id"] in retrying or _fresh_or_noted(j),
