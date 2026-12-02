@@ -400,6 +400,35 @@ class TestWithoutRefusals:
         assert {k: v["complete"] for k, v in new_rows.items()} == {k: v["complete"] for k, v in old_rows.items()}
         assert {p["status"] for p in new["pools"].values()} == {"end"}
 
+    def test_two_reads_find_at_least_what_the_old_order_found_and_finish_at_least_as_much(self, lane,
+                                                                                         monkeypatch, tmp_path):
+        # The first read ends by time inside a keyword search; the second goes on
+        # with it instead of reading its first pages again.
+        found, finished = {}, {}
+        for on in (False, True):
+            (tmp_path / "search_marks.json").unlink(missing_ok=True)
+            fake = FakeLinkedIn()
+            fake.set("Werkstudent", NRW, 250)
+            fake.set("Praktikum", NRW, 300)
+            queries = QUERIES + tuple(f"Werkstudent Data {i}" for i in range(100))
+            for i, words in enumerate(queries):
+                fake.set(words, "Germany", 40 + (i * 37) % 200)
+            l = lane(fake=fake, pools=(), nrw_only=LISTS, queries=queries)
+            _live_settings(monkeypatch)
+            monkeypatch.setattr(scrapers, "_LI_SECONDS", 900)
+            _switch(monkeypatch, on)
+            found[on] = set()
+            for n in range(2):
+                found[on] |= {j["url"] for j in l.run(now=NOW + n * timedelta(hours=3, minutes=30), save=True)}
+                assert scrapers.LINKEDIN_REPORT["halt"] == "time" and scrapers.LINKEDIN_REPORT["refusals"] == 0
+            # read to its end in one of the two reads: marked at the start of the first or later
+            finished[on] = {k for k, v in _saved(tmp_path).items()
+                            if k.startswith("linkedin|q|") and v["covered"] >= _iso(NOW)}
+            if on:
+                assert scrapers.LINKEDIN_REPORT["parts"]["keyword"]["continued"] == 1
+        assert found[True] >= found[False]
+        assert finished[True] >= finished[False]
+
     def test_a_read_with_time_to_spare_reads_everything(self, lane, monkeypatch):
         old_urls, old, _ = self._read(lane, monkeypatch, on=False, seconds=10 ** 6, more=12)
         new_urls, new, _ = self._read(lane, monkeypatch, on=True, seconds=10 ** 6, more=12)

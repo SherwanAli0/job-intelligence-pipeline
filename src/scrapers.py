@@ -4567,18 +4567,19 @@ _LI_POOL_FIRST_HOURS = 3
 # The keyword searches' share of every read (2026-12-01). From 28 November
 # LinkedIn refused 147 of 395 requests in the email runs (37%), in 31 of 32
 # reads within the first eleven requests, and a read got 23 to 64 answered
-# requests (median 38). The two NRW lists, read first, need about 14 of them at
-# 06:30 and 12 at 10:00, but 34 at 13:30, 50 at 17:00 and 40 at 22:30 (medians
-# of the lists read to their end, 19 to 30 November): they took whole reads,
-# and five reads in a row (30 November 13:30 to 1 December 10:00) finished none
-# of the 114 searches. Per page, the keyword searches found 1.09 postings that
-# no other search found and nobody had seen, the lists 0.22 (61 reads from 19
-# November). So while both parts have something open, the keyword searches get
-# at least this share of the answered requests: 19 of a median read, about one
-# keyword search to its full depth (_LI_DEPTH: 20 requests). The lists keep the
-# rest, enough for both of them at 06:30 and 10:00. What a read leaves of a
-# keyword search, the next read goes on with (_LI_RESUME_HOURS), so every
-# answered page of the share moves the keyword searches on.
+# requests (median 38). The two NRW lists, read first, need about 15 of them at
+# 06:30 and 11 at 10:00, but 33 at 13:30, 57 at 17:00 and 40 at 22:30 (medians
+# of the reads that read both to their end, 19 to 30 November): they took
+# whole reads, and five reads in a row (30 November 13:30 to 1 December 10:00)
+# finished none of the 114 searches. Per page, the keyword searches found 1.09
+# postings that no other search found and nobody had seen, the lists 0.22 (60
+# reads from 19 November). So while both parts have something open, the
+# keyword searches get at least this share of the answered requests: 19 of a
+# median read, about one keyword search to its full depth (_LI_DEPTH: 20
+# requests). The lists keep the rest, enough for both of them at 06:30 and
+# 10:00. What a read leaves of a keyword search, the next read goes on with
+# (_LI_RESUME_HOURS), so every answered page of the share moves the keyword
+# searches on.
 _LI_SEARCH_SHARE = 0.5
 # A keyword search that a read cut short goes on in the next read from where
 # it stopped (sweep.open_pass), one page before it, for the same stretch plus
@@ -4625,9 +4626,12 @@ def linkedin_lane_on() -> bool:
 
 
 def linkedin_share_on() -> bool:
-    """The keyword searches' share of every read and the fresh start of a list
-    cut short (2026-12-01), unless JOBHUNTER_LINKEDIN_SHARE=off asks for the
-    lists first and their growing windows, as before."""
+    """The keyword searches' share of every read, a keyword search going on
+    where a read stopped, and the fresh start of a list cut short
+    (2026-12-01), unless JOBHUNTER_LINKEDIN_SHARE=off asks for the lists
+    first, their growing windows and every keyword search from its first page,
+    as before. The marks keep where each search stopped either way, so the
+    switch can be turned back on at any time."""
     return os.environ.get("JOBHUNTER_LINKEDIN_SHARE", "").strip().lower() != "off"
 
 
@@ -5086,7 +5090,8 @@ def _li_lists_read_in_part(r: dict) -> list[tuple[str, dict]]:
 
 
 def _li_keyword_turns(r: dict) -> str:
-    """'the keyword searches had 19 of 38 answered requests ...', or '' without the share."""
+    """'the keyword searches 19 of 38 answered requests: ...' (after "This run
+    gave"), or '' without the share."""
     parts = r.get("parts") or {}
     kp = parts.get("keyword")
     if not r.get("search_share") or not kp:
