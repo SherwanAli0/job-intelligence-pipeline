@@ -38,7 +38,7 @@ FEED = """<?xml version="1.0" encoding="UTF-8"?>
 <createdAt>2026-12-01T10:00:00+00:00</createdAt>
 </position>
 <position>
-<id>2840157</id>
+<id>7001</id>
 <office>München</office>
 <name>Werkstudent (m/w/d) für Data Science</name>
 <createdAt>2026-12-01T10:00:00+00:00</createdAt>
@@ -100,8 +100,8 @@ class TestThePersonioFeedIsReadAsUtf8:
     def test_koeln_and_muenchen_arrive_intact(self, personio):
         rows = personio(_feed_response(FEED))
         assert rows["2840863"]["location"] == "Köln"
-        assert rows["2840157"]["location"] == "München"
-        assert rows["2840157"]["title"] == "Werkstudent (m/w/d) für Data Science"
+        assert rows["7001"]["location"] == "München"
+        assert rows["7001"]["title"] == "Werkstudent (m/w/d) für Data Science"
         assert "Du unterstützt unser Team in Köln" in rows["2840863"]["description"]
         for row in rows.values():
             assert "Ã" not in row["title"] + row["location"] + row["description"]
@@ -116,7 +116,7 @@ class TestThePersonioFeedIsReadAsUtf8:
     def test_a_feed_that_names_its_charset_is_read_as_named(self, personio):
         rows = personio(_feed_response(FEED, "text/xml; charset=UTF-8"))
         assert rows["2840863"]["location"] == "Köln"
-        assert rows["2840157"]["location"] == "München"
+        assert rows["7001"]["location"] == "München"
 
     def test_correct_plain_text_stays_unchanged(self, personio):
         (row,) = personio(_feed_response(ASCII_FEED)).values()
@@ -133,24 +133,24 @@ class TestThePersonioFeedIsReadAsUtf8:
 
 
 class TestIdsOfAdsSeenBeforeTheFix:
-    URL = "https://gesis.jobs.personio.de/job/2840157"
+    URL = "https://gesis.jobs.personio.de/job/7001"
 
     def test_an_ad_seen_under_its_garbled_title_keeps_that_id(self, personio, monkeypatch):
         # Without this, every Personio ad with an umlaut in its title (392 of
         # 870 on 2 December 2026) would look new once and go through the
         # filters again.
-        old = _old_reading(FEED, "2840157")
+        old = _old_reading(FEED, "7001")
         assert old["title"] == "Werkstudent (m/w/d) fÃ¼r Data Science"
         monkeypatch.setattr(scrapers, "KNOWN_JOB_IDS", {old["id"]})
-        row = personio(_feed_response(FEED))["2840157"]
+        row = personio(_feed_response(FEED))["7001"]
         assert row["id"] == old["id"]
         assert row["title"] == "Werkstudent (m/w/d) für Data Science"
         assert row["location"] == "München"
 
     def test_a_new_ad_gets_the_id_of_its_real_title(self, personio):
-        row = personio(_feed_response(FEED))["2840157"]
+        row = personio(_feed_response(FEED))["7001"]
         assert row["id"] == scrapers.make_id(self.URL, "Werkstudent (m/w/d) für Data Science", "Gesis")
-        assert row["id"] != _old_reading(FEED, "2840157")["id"]
+        assert row["id"] != _old_reading(FEED, "7001")["id"]
 
     def test_a_title_without_umlauts_keeps_its_id_anyway(self, personio, monkeypatch):
         old = _old_reading(FEED, "2840863")
