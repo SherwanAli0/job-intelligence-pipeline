@@ -2446,6 +2446,95 @@ def _dead_source_warnings(history: list[dict], current: dict) -> list[str]:
     return warnings
 
 
+# -- A missed email run (2026-12-01) --------------------------------------------
+# A run that never starts sends no email and writes no line in the run
+# history, and nothing in AWS says so. The next email says it instead. The
+# email runs are at 10:00 and 17:00 Berlin time every day, and a run writes
+# its record when it ends, about 45 minutes in. From one record to the start
+# of the next run there are therefore about 16 hours at most (16.3 in every
+# run from 18 to 30 November), 17 on the night the clocks go back; a missed
+# run makes it about 23. A wait longer than the limit means a run did not
+# start, stopped before writing its record, or started very late, and the
+# line names the time of the last record and the start of this run, so the
+# reader can tell which. Every record counts, also one whose email failed:
+# that run took place. (_previous_run_start skips such runs and measures from
+# the start of a run, which on the night the clocks go back already comes to
+# 18 hours.) The line goes first in the banner, which shows five lines, and
+# the next run repeats it while no email has carried it (nothing to send, or
+# the email failed). JOBHUNTER_MISSED_RUN_HOURS sets the limit, 0 or "off"
+# switches the line off. Without the afternoon run the normal wait is about
+# 23 hours, and the limit must then be raised (26).
+_MISSED_RUN_HOURS = 18.0
+_MISSED_RUN_PREFIX = "Missed run? "
+_WEEKDAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+_MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+
+
+def _missed_run_hours():
+    """The limit in hours, or None when the line is switched off."""
+    import math
+    raw = os.environ.get("JOBHUNTER_MISSED_RUN_HOURS", "").strip().lower()
+    if raw == "off":
+        return None
+    try:
+        hours = float(raw) if raw else _MISSED_RUN_HOURS
+    except ValueError:
+        return _MISSED_RUN_HOURS
+    if not math.isfinite(hours):
+        return _MISSED_RUN_HOURS
+    return hours if hours > 0 else None
+
+
+def _berlin_clock(when) -> str:
+    """'Mon 30 Nov 17:46 Berlin time'; in UTC if the time-zone data is missing."""
+    try:
+        from zoneinfo import ZoneInfo
+        local, zone = when.astimezone(ZoneInfo("Europe/Berlin")), "Berlin time"
+    except Exception:
+        from datetime import timezone
+        local, zone = when.astimezone(timezone.utc), "UTC"
+    return f"{_WEEKDAYS[local.weekday()]} {local.day} {_MONTHS[local.month - 1]} {local:%H:%M} {zone}"
+
+
+def _missed_run_warnings(history: list[dict], now=None) -> list[str]:
+    """A line for the warning banner when the newest run record is older than
+    the limit at the start of this run (`now`), and the same lines of the last
+    run again when that run sent no email. Nothing for an empty history (the
+    first run) or one without a readable time."""
+    from datetime import datetime, timezone
+    limit = _missed_run_hours()
+    if not limit or not history:
+        return []
+    newest = last = None
+    for h in history:
+        if not isinstance(h, dict):
+            continue
+        try:
+            ts = datetime.fromisoformat(str(h.get("ts", "")).replace("Z", "+00:00"))
+        except Exception:
+            continue
+        if ts.tzinfo is None:
+            ts = ts.replace(tzinfo=timezone.utc)
+        if last is None or ts > last:
+            newest, last = h, ts
+    if newest is None:
+        return []
+    lines = []
+    sent = newest.get("email_ok") is not False and any(
+        isinstance(newest.get(k), int) and newest.get(k) > 0 for k in ("digest", "near", "by_hand"))
+    earlier = newest.get("warnings")
+    if not sent and isinstance(earlier, list):
+        lines = [w for w in earlier if isinstance(w, str) and w.startswith(_MISSED_RUN_PREFIX)]
+    now = now or datetime.now(timezone.utc)
+    hours = (now - last).total_seconds() / 3600.0
+    if hours > limit:
+        lines.append(f"{_MISSED_RUN_PREFIX}The last run record was written on {_berlin_clock(last)}, "
+                     f"and this run started on {_berlin_clock(now)}, {int(round(hours))} hours later. "
+                     "The email runs are due at 10:00 and 17:00 Berlin time, so a run did not start, "
+                     "stopped before its end, or started very late.")
+    return list(dict.fromkeys(lines))
+
+
 # -- Absent-source registry ---------------------------------------------------
 # The median alarm above has a blind spot that let THREE sources die silently
 # in one week: it judges against the last _HISTORY_WINDOW runs, so a source
@@ -2672,6 +2761,8 @@ def _diversify(good: list[dict], cap: int) -> list[dict]:
 
 
 def node_scrape(state: dict) -> dict:
+    from datetime import datetime as _dt, timezone as _tz
+    run_started = _dt.now(_tz.utc)          # the missed-run line measures to here
     seen = load_seen()
     print(f"Previously seen jobs: {len(seen)}")
 
@@ -2712,7 +2803,14 @@ def node_scrape(state: dict) -> dict:
 
     from collections import Counter as _Counter
     src_counts = dict(_Counter(j.get("source", "?") for j in all_jobs))
-    health_warnings = _dead_source_warnings(_load_run_history(), src_counts)
+    history = _load_run_history()
+    # A missed email run comes first: the banner shows five lines (2026-12-01).
+    try:
+        health_warnings = _missed_run_warnings(history, run_started)
+    except Exception as e:
+        print(f"[Missed run] could not read the run history ({type(e).__name__})")
+        health_warnings = []
+    health_warnings += _dead_source_warnings(history, src_counts)
     # Registry pass: catches sources dead for longer than the history
     # window can see (the failure mode the median check misses).
     # A JobSpy lane that returned nothing is said the same day (2026-11-13):
