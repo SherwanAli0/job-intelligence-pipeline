@@ -244,6 +244,12 @@ class TestExperienceWordsAboutOthers:
         "Er ist ein Teamplayer mit mehrjähriger Erfahrung.",
         "What matters is a track record with several years of experience.",
         "Für unser Team wichtig: mehrjährige Erfahrung mit Python.",
+        "Sie ist ein erfahrener Unternehmensberater mit mehrjähriger Erfahrung.",
+        "Er ist ein Betriebswirt mit mehrjähriger Berufserfahrung.",
+        "Er ist ein Experte für Unternehmen mit langjähriger Erfahrung.",
+        "She is a business analyst with several years of experience.",
+        "He is a team player with several years of experience.",
+        "This person is a group leader with several years of experience.",
     ])
     def test_a_requirement_still_drops(self, sentence):
         j = _student(sentence)
