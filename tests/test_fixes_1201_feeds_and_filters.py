@@ -249,3 +249,63 @@ class TestExperienceWordsAboutOthers:
         j = _student(COLLEAGUES)
         assert not main._no_experience_overload(j)
         assert "langjährige kolleg:innen" in j["_drop_note"]
+
+
+# -- 3. a score retry passes the age rule -----------------------------------------
+def _days_ago(days: float) -> str:
+    return (datetime.now(timezone.utc) - timedelta(days=days)).isoformat(timespec="seconds")
+
+
+def _wanted(id_, **kw):
+    j = {"id": id_, "title": "Working Student Data Science", "company": f"Acme {id_}",
+         "location": "Bonn, North Rhine-Westphalia, Germany", "source": "linkedin",
+         "url": f"https://www.linkedin.com/jobs/view/{id_}", "posted_at": _days_ago(10),
+         "description": ENGLISH * 3}
+    j.update(kw)
+    return j
+
+
+@pytest.fixture
+def run_filter(monkeypatch, tmp_path):
+    """node_filter with the retry files in a temporary folder."""
+    monkeypatch.setattr(main, "_SCORE_RETRY_FILE", tmp_path / "score_retry.json")
+    monkeypatch.setattr(main, "_BODY_RETRY_FILE", tmp_path / "body_retry.json")
+    monkeypatch.setattr(main, "load_digested", lambda: {})
+    monkeypatch.setattr(main, "_ever_shown_keys", lambda: set())
+    monkeypatch.setattr(main, "_fill_missing_bodies", lambda js: [])
+    monkeypatch.setattr(main, "_skill_radar", lambda js: None)
+    monkeypatch.setattr(config, "is_catchup", lambda today=None: False)
+
+    def run(jobs, score_retry=None, body_retry=None):
+        if score_retry is not None:
+            (tmp_path / "score_retry.json").write_text(json.dumps(score_retry), encoding="utf-8")
+        if body_retry is not None:
+            (tmp_path / "body_retry.json").write_text(json.dumps(body_retry), encoding="utf-8")
+        out = main.node_filter({"seen": {}, "all_jobs": jobs})
+        return {j["id"] for j in out["new_jobs"]}, {r["id"]: r for r in main._RUN_AUDIT}
+
+    return run
+
+
+class TestScoreRetriesPassTheAgeRule:
+    def test_the_reader_returns_the_ids_of_the_retry_file(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(main, "_SCORE_RETRY_FILE", tmp_path / "score_retry.json")
+        assert main._score_retry_ids() == set()                       # no file yet
+        (tmp_path / "score_retry.json").write_text('{"a": 1, "b": 2}', encoding="utf-8")
+        assert main._score_retry_ids() == {"a", "b"}
+        (tmp_path / "score_retry.json").write_text("{not json", encoding="utf-8")
+        assert main._score_retry_ids() == set()
+
+    def test_a_job_whose_scoring_failed_is_not_dropped_as_too_old(self, run_filter):
+        kept, audit = run_filter([_wanted("retried"), _wanted("stale")], score_retry={"retried": 1})
+        assert audit["stale"]["filter"] == "Freshness filter"
+        assert "retried" in kept and "retried" not in audit
+
+    def test_a_body_retry_still_passes_as_before(self, run_filter):
+        kept, audit = run_filter([_wanted("body")], score_retry={}, body_retry={"body": 1})
+        assert "body" in kept
+
+    def test_the_old_rule_can_be_switched_back(self, run_filter, monkeypatch):
+        monkeypatch.setenv("JOBHUNTER_SCORE_RETRY_EXEMPT", "off")
+        kept, audit = run_filter([_wanted("retried")], score_retry={"retried": 1})
+        assert audit["retried"]["filter"] == "Freshness filter"

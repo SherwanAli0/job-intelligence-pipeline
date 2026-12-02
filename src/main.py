@@ -1486,9 +1486,10 @@ def _body_retry_update(unresolved_ids: list[str]) -> set[str]:
 # Jobs the model returned no score for (API outage, malformed response) used to
 # be scored 0 and marked seen like any other, so they were never looked at
 # again. They now stay unseen for a bounded number of runs, same pattern as
-# the body retry above. A retried job still goes through every filter, the
-# freshness filter included. Only meaningful for real runs: node_persist is
-# the only caller and only reaches it when the digest was delivered.
+# the body retry above. A retried job still goes through every filter except
+# the freshness filter (since 2026-12-02, _score_retry_ids). Only meaningful
+# for real runs: node_persist is the only caller and only reaches it when the
+# digest was delivered.
 _SCORE_RETRY_FILE = Path("score_retry.json")
 _SCORE_RETRY_MAX = 3             # total attempts, including the first
 
@@ -1496,6 +1497,22 @@ _SCORE_RETRY_MAX = 3             # total attempts, including the first
 def _score_retry_update(failed_ids: list[str]) -> set[str]:
     return _retry_update(failed_ids, _SCORE_RETRY_FILE, _SCORE_RETRY_MAX,
                          "Score retry", "unscored jobs")
+
+
+def _score_retry_ids() -> set[str]:
+    """Ids carried over because the model gave them no score. node_filter
+    lets them past the age check, as it does the body retries: each one
+    passed every filter, the age check included, in the run that tried to
+    score it, and an ad that was a day old when it was found is past the
+    48-hour limit by the next morning, before the retry can help (2026-12-02).
+    JOBHUNTER_SCORE_RETRY_EXEMPT=off puts them through the age check again."""
+    if os.environ.get("JOBHUNTER_SCORE_RETRY_EXEMPT", "on").strip().lower() == "off":
+        return set()
+    try:
+        raw = storage.read_text(str(_SCORE_RETRY_FILE))
+        return set(json.loads(raw)) if raw else set()
+    except Exception:
+        return set()
 
 
 # -- Tech-relevance gate (free) -----------------------------------------------
@@ -2953,8 +2970,8 @@ def node_filter(state: dict) -> dict:
                              and _url_hash(j) not in ever_urls,
                              "Already-digested filter (company+title)")
     # Stale postings never reach the digest; the whole point is applying fast.
-    # Ads carried over for a body retry were fresh when first found.
-    retrying = _body_retry_ids()
+    # Ads carried over for a body or score retry were fresh when first found.
+    retrying = _body_retry_ids() | _score_retry_ids()
     # An ad that is new on a board read before is new, whatever date it prints.
     _, over_the_limit = _mark_new_on_read_boards(new_jobs, retrying)
     new_jobs = _apply_filter(new_jobs, lambda j: j["id"] in retrying or _fresh_or_noted(j),
