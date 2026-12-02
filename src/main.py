@@ -701,10 +701,11 @@ def _one_job(a: _Ident, b: _Ident) -> bool:
     return bool(set(_exact_keys(a)) & set(_exact_keys(b))) or _language_copies(a, b)
 
 
-def _group_copies(jobs: list[dict], identity: bool = True) -> list[list[dict]]:
+def _group_copies(jobs: list[dict], identity: bool = True, ready=None) -> list[list[dict]]:
     """The copies of each job, in input order; groups in the order of their
     first copy. Rows with neither company nor title are left out, as the
-    loose-key merge always did."""
+    loose-key merge always did. `ready(job)`: may this row be joined by more
+    than the loose key (None: every row may)."""
     if not identity:
         by_key: dict[str, list] = {}
         for j in jobs:
@@ -722,6 +723,7 @@ def _group_copies(jobs: list[dict], identity: bool = True) -> list[list[dict]]:
             ids.append(ident)
     parent = list(range(len(rows)))
     members = {i: [i] for i in range(len(rows))}
+    ok = [ready is None or bool(ready(j)) for j in rows]
 
     def find(i):
         while parent[i] != i:
@@ -735,8 +737,12 @@ def _group_copies(jobs: list[dict], identity: bool = True) -> list[list[dict]]:
             parent[rb] = ra
             members[ra].extend(members.pop(rb))
 
-    def same_employer_throughout(ra, rb):
-        return all(_same_employer(ids[p], ids[q]) for p in members[ra] for q in members[rb])
+    def may_join(ra, rb):
+        """Every copy on each side is ready and names the same employer: the
+        loose key joins "German Aerospace Center" and "German Research Center"
+        ads of one title, and DLR's own copy must not follow into that pair."""
+        return (all(ok[p] for p in members[ra] + members[rb])
+                and all(_same_employer(ids[p], ids[q]) for p in members[ra] for q in members[rb]))
 
     # The loose key joins what it always joined.
     first: dict = {}
@@ -745,9 +751,7 @@ def _group_copies(jobs: list[dict], identity: bool = True) -> list[list[dict]]:
             join(first[ident.loose], i)
         else:
             first[ident.loose] = i
-    # Employer and title, when every copy on each side names the same
-    # employer: the loose key joins "German Aerospace Center" and "German
-    # Research Center" ads of one title, and DLR's own copy must not follow.
+    # Employer and title (tier 1 beyond the loose key).
     holders: dict = {}
     for i, ident in enumerate(ids):
         for key in _exact_keys(ident):
@@ -759,7 +763,7 @@ def _group_copies(jobs: list[dict], identity: bool = True) -> list[list[dict]]:
                 ra, rb = find(k), find(i)
                 if ra == rb:
                     break
-                if same_employer_throughout(ra, rb):
+                if may_join(ra, rb):
                     join(ra, rb)
                     break
     # Tier 2 compares copies of one employer at one place only.
@@ -780,10 +784,9 @@ def _group_copies(jobs: list[dict], identity: bool = True) -> list[list[dict]]:
                 ra, rb = find(a), find(b)
                 if ra == rb or not _language_copies(ids[a], ids[b]):
                     continue
-                # Every copy on either side names the employer and every copy
-                # with the words to tell agrees, so versions never chain two
-                # different jobs.
-                if same_employer_throughout(ra, rb) and all(
+                # Every copy with the words to tell agrees as well, so versions
+                # never chain two different jobs.
+                if may_join(ra, rb) and all(
                         _one_job(ids[p], ids[q]) for p in members[ra] if tells(p)
                         for q in members[rb] if tells(q)):
                     join(ra, rb)
@@ -803,6 +806,18 @@ def _ad_language(j: dict) -> str:
     if j.get("_stub") or len(re.findall(r"[a-zäöüß]+", body)) < _BODY_MIN_WORDS:
         return ""
     return "en" if _reads_as_english(body) else "de"
+
+
+def _text_judged(j: dict) -> bool:
+    """May this copy be joined before the filters by more than the loose key?
+    Only when its text can be judged, or when it is known by title only (it
+    never wins against a copy with text). The copy kept must pass the language
+    filter wherever the other would: a German ad kept against an English copy
+    that is still a stub is dropped for a full-time role while the stub is
+    marked seen with it, and a stub kept against an ad with text is lost when
+    its page cannot be fetched. Such copies stay two rows until the last merge
+    in node_rank, after both were read and scored."""
+    return bool(j.get("_by_hand")) or _ad_language(j) != ""
 
 
 def _copy_note(j: dict) -> dict:
@@ -885,7 +900,7 @@ def _dedup_cross_source(jobs: list[dict]) -> list[dict]:
     """
     identity = _same_job_on()
     try:
-        groups = _group_copies(jobs, identity)
+        groups = _group_copies(jobs, identity, ready=_text_judged)
     except Exception as e:                    # a run is never lost to the identity: the loose key as before
         print(f"[One row per job] merge before the filters fell back to the loose key: {type(e).__name__}")
         identity = False

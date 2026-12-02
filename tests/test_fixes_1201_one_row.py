@@ -115,13 +115,30 @@ class TestCopiesOfOneJobBecomeOneRow:
         assert kept["id"] == "a"                           # English, and the employer's own board
         assert kept["_merged_ids"] == ["b", "c", "d"]
 
-    def test_an_english_stub_never_beats_a_german_ad_with_text(self):
-        """If the stub's page cannot be fetched, the job would be lost."""
+    def test_a_copy_still_without_text_waits_for_the_last_merge(self, no_kits):
+        """Kept, the stub is lost when its page cannot be fetched; dropped, the
+        German ad can fail the language rule the English ad would pass. Both
+        are read and scored, and become one row in node_rank."""
         de = _job("Werkstudent Data Engineering (m/w/d)", "ORBIS SE", "Saarbrücken, Germany", "indeed", "de", DE)
         stub = _job("Working Student - Data Engineering", "ORBIS SE", "Saarbrücken, Germany", "linkedin", "en",
                     "Data engineering role.")
-        (kept,) = main._dedup_cross_source([stub, de])
-        assert kept["id"] == "de"
+        assert len(main._dedup_cross_source([dict(stub), dict(de)])) == 2
+        assert len(main._dedup_cross_source([dict(stub, _stub=True, description=EN), dict(de)])) == 2
+        read = dict(stub, description=EN)
+        (row,) = main.node_rank({"scored": [_scored(de, 50, _german_ad=True), _scored(read, 72)]})["top"]
+        assert row["id"] == "en" and row["_merged_ids"] == ["de"]
+
+    def test_a_row_known_by_title_only_joins_a_copy_with_text(self):
+        """DLR's site refuses its pages; its copy on LinkedIn can be read."""
+        by_hand = _job(DLR_EN, "DLR", "Sankt Augustin, Germany", "DLR", "own", "", _by_hand=True)
+        li = _job(DLR_EN, DLR_LI, SANKT_AUGUSTIN_LI, "linkedin", "li", EN)
+        (kept,) = main._dedup_cross_source([by_hand, li])
+        assert kept["id"] == "li" and kept["_merged_ids"] == ["own"]
+
+    def test_the_loose_key_joins_a_stub_as_before(self):
+        a = _job("Working Student Data (f/m/d)", "X", "Köln", "linkedin", "a", "Data role.")
+        b = _job("Working Student Data (m/w/d)", "X GmbH", "Köln", "Greenhouse", "b", DE)
+        assert len(main._dedup_cross_source([a, b])) == 1
 
     @pytest.mark.parametrize("a,b", [
         ("Werkstudent:in Data Engineering", "Working Student Data Engineering"),
