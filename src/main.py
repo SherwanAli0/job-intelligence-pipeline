@@ -1944,6 +1944,13 @@ def _archive_scored(scored: list[dict], skip_ids=()) -> None:
                 # model_score: what the model returned; None when a rule decided.
                 "score": j.get("score", 0),
                 "model_score": None if by_rule else j.get("_model_score", j.get("score", 0)),
+                "cap": j.get("cap"),                # hard cap the model named, None if none (2026-12-01)
+                # What the cap was about and the model's score without it; True
+                # when the scorer did not apply it (a place in Germany, or German
+                # with no German demand in the ad). 2026-12-02.
+                "cap_kind": j.get("cap_kind"),
+                "uncapped_score": j.get("uncapped_score"),
+                "cap_refused": bool(j.get("cap_refused")),
                 "category": j.get("disqualified_category") or "",
                 "model": "" if by_rule else HAIKU_MODEL,
                 "reason": str(j.get("reason", ""))[:1000],
@@ -2968,10 +2975,11 @@ def node_score(state: dict) -> dict:
     scored = score_jobs(state["new_jobs"])
 
     # What the model itself returned, before the stale-posting penalty below
-    # changes it: _archive_scored keeps both numbers.
+    # changes it: _archive_scored keeps both numbers. A score the scorer held
+    # to the cap the model named keeps the model's own number (2026-12-01).
     for j in scored:
         if not j.get("disqualified_category"):
-            j["_model_score"] = j.get("score", 0)
+            j["_model_score"] = j.get("_score_before_cap", j.get("score", 0))
 
     ghosts = _apply_ghost_penalty(scored)
     if ghosts:
@@ -2999,7 +3007,38 @@ def node_score(state: dict) -> dict:
                                          else "new on a board read before"}
                                         if j.get("_new_on_board") else {})))
 
-    return {"scored": scored, "dq_counts": dq_counts}
+    out = {"scored": scored, "dq_counts": dq_counts}
+    # A job the model gave no score must not disappear quietly (2026-12-01: 16
+    # were saved as judged and never looked at again). node_persist keeps it
+    # unseen for _SCORE_RETRY_MAX runs. The digest says so, first among the
+    # warnings (it shows five), and names with their links the jobs on their
+    # last attempt, which are not tried again.
+    from scorer import SCORER_FAILED_PREFIX
+    unscored = [j for j in scored if str(j.get("reason", "")).startswith(SCORER_FAILED_PREFIX)]
+    if unscored:
+        try:
+            raw = storage.read_text(str(_SCORE_RETRY_FILE))
+            tries = {str(k): int(v or 0) for k, v in dict(json.loads(raw)).items()} if raw else {}
+        except Exception:
+            tries = {}
+        last = [j for j in unscored if tries.get(str(j.get("id")), 0) + 1 >= _SCORE_RETRY_MAX]
+        again = len(unscored) - len(last)
+        lines = []
+        if again:
+            lines.append(f"{again} job{'' if again == 1 else 's'} got no score from the model in this "
+                         f"run. {'It stays' if again == 1 else 'They stay'} unseen, so the next run tries "
+                         f"{'it' if again == 1 else 'them'} again if the source still lists "
+                         f"{'it' if again == 1 else 'them'}.")
+        if last:
+            lines.append(f"{len(last)} job{'' if len(last) == 1 else 's'} got no score from the model in "
+                         f"{_SCORE_RETRY_MAX} runs and {'is' if len(last) == 1 else 'are'} not tried "
+                         f"again. Please look at {'it' if len(last) == 1 else 'them'} by hand: "
+                         + "; ".join(f"{(j.get('title') or '?')[:80]} at {(j.get('company') or '?')[:40]} "
+                                     f"{j.get('url') or ''}".strip() for j in last))
+        for w in lines:
+            print(f"WARNING: {w}")
+        out["health_warnings"] = lines + list(state.get("health_warnings") or [])
+    return out
 
 
 def node_evidence(state: dict) -> dict:
@@ -3091,7 +3130,13 @@ def node_notify(state: dict) -> dict:
     if state.get("dry_run"):
         print("\n[DRY RUN] Skipping email + Notion. Pipeline complete.")
         return {"email_ok": True}
-    if top or near or by_hand:
+    # Jobs the model gave no score send the digest even without matches: its
+    # warning is the only place that names them (2026-12-01; with the model
+    # down for three runs they would otherwise be given up unseen).
+    from scorer import SCORER_FAILED_PREFIX
+    unscored = any(str(j.get("reason", "")).startswith(SCORER_FAILED_PREFIX)
+                   for j in state.get("scored") or [])
+    if top or near or by_hand or unscored:
         ok = send_email(top + near, warnings=state.get("health_warnings"),
                         notes=state.get("run_notes"), by_hand=by_hand)
         if top:
@@ -3194,6 +3239,11 @@ def node_persist(state: dict) -> dict:
             "scrapers": dict(sorted(_scraper_timings().items(), key=lambda x: -x[1])[:10]),
             "llm_cost_usd": round(llm_cost, 4),
             "batch_means": getattr(_sc, "SCORE_BATCH_MEANS", []),
+            # What went wrong or was corrected while scoring (scorer.SCORE_CHECKS,
+            # 2026-12-01): jobs left without a score, jobs an answer left out,
+            # answers cut off, extra requests, scores lowered to the model's own
+            # cap, and caps named only in words or outside the prompt's caps.
+            "scoring": dict(getattr(_sc, "SCORE_CHECKS", {})),
             "tokens": {k: v for k, v in token_usage.items() if k != "by_model"},
         })
 
