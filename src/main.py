@@ -619,12 +619,12 @@ def _exp_words_not_asked(text: str, start: int, end: int) -> bool:
         return False
 
 
-def _drop_noted(j: dict, text: str, start: int, end: int) -> bool:
+def _drop_noted(j: dict, text: str, start: int, end: int, before: int = 60, after: int = 40) -> bool:
     """Remember the words a text rule tripped on and return False, the verdict
     of the filter. node_filter writes the note into the audit line of the
     drop, so the next misread sentence can be found in the log (the C&A one
     could only be reconstructed by running the filters again on the ad)."""
-    j["_drop_note"] = " ".join(text[max(0, start - 60):end + 40].split())
+    j["_drop_note"] = " ".join(text[max(0, start - before):end + after].split())
     return False
 
 
@@ -960,8 +960,11 @@ def _no_masters_required(j: dict) -> bool:
             # A Bachelor alternative in the same breath? Not required.
             if _RE_BACHELOR_ALT.search(window) and not _RE_BACHELOR_NOT_ENOUGH.search(window):
                 continue
-            # Real Master/PhD requirement found → drop
-            return False
+            # Real Master/PhD requirement found → drop. The 120 characters
+            # around the degree go to the audit line (2026-12-02): these drops
+            # left no words, and four Munich Re internships dropped in the week
+            # of 25 November could not be judged afterwards.
+            return _drop_noted(j, text, m.start(), m.end(), after=60)
 
     return True
 
@@ -1047,7 +1050,7 @@ def _is_english_friendly(j: dict) -> bool:
     judged: the ad stays out until its real body has been fetched.
     """
     if j.get("_stub"):
-        return False
+        return _english_drop(j, None)
     body = (j.get("description") or "").lower()
     if _reads_as_english(body):
         return True
@@ -1057,7 +1060,75 @@ def _is_english_friendly(j: dict) -> bool:
             and not _requires_fluent_german(body)):
         j["_german_ad"] = True
         return True
+    return _english_drop(j, body)
+
+
+# -- Why the English filter dropped an ad (2026-12-02) --------------------------
+# These drops left no words in the audit line: 164 wanted-looking ads in the
+# week of 25 November 2026, and nobody could judge a single one afterwards.
+# The note names the German demand with its level, or the measured share of
+# German words. It is written after the verdict and never changes it.
+_CEFR = {1: "A1", 2: "A2", 3: "B1", 4: "B2", 5: "C1", 6: "C2"}
+
+
+def _english_drop(j: dict, body: str | None) -> bool:
+    """Leave the reason for an English-filter drop and return False, the verdict."""
+    try:
+        note = _english_drop_note(j, body)
+        if note:
+            j["_drop_note"] = note
+    except Exception:
+        pass
     return False
+
+
+def _english_drop_note(j: dict, body: str | None) -> str:
+    if body is None:
+        return "stub: the ad's own text was not fetched"
+    n = len(re.findall(r"[a-zäöüß]+", body))
+    if n < 25:
+        return f"too short to judge: {n} words"
+    share = f"German words {_german_share(body):.0%} of {n} words"
+    if (j.get("_form") in ("student", "internship", "part-time")
+            and os.environ.get("JOBHUNTER_GERMAN_ADS", "student").strip().lower() != "off"):
+        return f"{_german_demand_words(body) or 'German demanded (wording not found again)'}; {share}"
+    return f"{share}; English ads stay under {_GERMAN_BODY_THRESHOLD / 2:.0%}"
+
+
+def _german_demand_words(body: str) -> str:
+    """The German demand that made _requires_fluent_german true, with its level:
+    the level the ad states (evidence.required_level), else the first phrase of
+    the scorer's list that applies, read the way that function reads it.
+    Empty when it cannot be found again."""
+    try:
+        import evidence
+        import scorer
+        own = scorer._candidate_german_rank()
+        rank, wording = evidence.required_level(body, "german")
+        if rank > own and wording:
+            return f'German {_CEFR.get(rank, "above B1")} demanded: "{wording}"'
+        for phrase in getattr(scorer, "_GERMAN_FLUENCY_PHRASES", ()):
+            at = body.find(phrase)
+            if at == -1 or (phrase in getattr(scorer, "_GERMAN_B2_PHRASES", ()) and own >= 4):
+                continue
+            near = body[max(0, at - 50):at + len(phrase) + 50]
+            if any(s in near for s in getattr(scorer, "_GERMAN_SOFTENING", ())):
+                continue
+            if evidence.german_or_english(body, at, at + len(phrase)):
+                continue
+            level = evidence._demand_level_in(phrase)
+            lo, hi = max(0, at - 30), min(len(body), at + len(phrase) + 30)
+            cut = body.find(" ", lo, at)                    # whole words only
+            lo = cut + 1 if lo and cut != -1 else lo
+            cut = body.rfind(" ", at + len(phrase), hi)
+            hi = cut if hi < len(body) and cut != -1 else hi
+            quote = " ".join(body[lo:hi].split())
+            if level and level[0] in _CEFR:
+                return f'German {_CEFR[level[0]]} demanded: "{quote}"'
+            return f'German demanded, no level stated: "{quote}"'
+    except Exception:
+        pass
+    return ""
 
 
 # -- Werkstudent mode: student roles only, commutable from Bonn or DE-remote --

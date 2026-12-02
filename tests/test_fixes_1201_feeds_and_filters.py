@@ -309,3 +309,105 @@ class TestScoreRetriesPassTheAgeRule:
         monkeypatch.setenv("JOBHUNTER_SCORE_RETRY_EXEMPT", "off")
         kept, audit = run_filter([_wanted("retried")], score_retry={"retried": 1})
         assert audit["retried"]["filter"] == "Freshness filter"
+
+
+# -- 4. English-filter and Master's-filter drops say why ---------------------------
+GERMAN_AD = ("Wir sind ein mittelständisches Unternehmen aus Köln und suchen für unser Team eine "
+             "Verstärkung im Bereich Datenanalyse. Du unterstützt die Kolleginnen und Kollegen bei der "
+             "Auswertung von Daten, der Erstellung von Berichten und der Weiterentwicklung unserer "
+             "Dashboards mit Power BI und Python. Du bist an einer Hochschule eingeschrieben und hast "
+             "Freude an der Arbeit mit Zahlen. ")
+
+
+class TestEnglishFilterDropsSayWhy:
+    def test_a_german_full_time_ad_names_its_share_of_german_words(self):
+        j = {"title": "Datenanalyst (m/w/d)", "_form": "full-time", "description": GERMAN_AD}
+        assert main._is_english_friendly(j) is False
+        note = j["_drop_note"]
+        assert note.startswith("German words ") and "%" in note and "under 4%" in note
+
+    def test_a_student_ad_that_demands_german_names_the_demand_and_its_level(self):
+        j = {"title": "Werkstudent Datenanalyse (m/w/d)", "_form": "student",
+             "description": GERMAN_AD + "Sehr gute Deutschkenntnisse in Wort und Schrift setzen wir voraus."}
+        assert main._is_english_friendly(j) is False
+        note = j["_drop_note"]
+        assert note.startswith("German C1 demanded: ") and "sehr gute deutschkenntnisse" in note
+        assert "German words " in note and len(note) <= 200
+
+    def test_a_demand_found_only_by_the_phrase_list_is_named_too(self):
+        # the phrase list catches this one; the level reading finds no level in it
+        j = {"title": "Werkstudent Datenanalyse (m/w/d)", "_form": "student",
+             "description": GERMAN_AD + "Deutsch- und Englischkenntnisse sind erforderlich."}
+        assert main._is_english_friendly(j) is False
+        note = j["_drop_note"]
+        assert note.startswith("German demanded, no level stated: ")
+        assert "deutsch- und englischkenntnisse sind erforderlich" in note
+
+    def test_a_short_text_says_so(self):
+        j = {"title": "Werkstudent Data", "_form": "student", "description": "Werkstudent Data in Köln."}
+        assert main._is_english_friendly(j) is False
+        assert j["_drop_note"].startswith("too short to judge: ")
+
+    def test_a_row_without_its_ad_text_says_so(self):
+        j = {"title": "Data Analyst", "_stub": True, "description": "Industry: IT. Function: Data."}
+        assert main._is_english_friendly(j) is False
+        assert "not fetched" in j["_drop_note"]
+
+    @pytest.mark.parametrize("j", [
+        {"title": "Working Student Data", "_form": "student", "description": ENGLISH * 2},
+        {"title": "Werkstudent Datenanalyse", "_form": "student", "description": GERMAN_AD},
+    ])
+    def test_kept_ads_carry_no_note(self, j):
+        assert main._is_english_friendly(j) is True
+        assert "_drop_note" not in j
+
+    def test_the_note_never_changes_the_verdict(self, monkeypatch):
+        def broken(*a, **kw):
+            raise RuntimeError("note failed")
+        monkeypatch.setattr(main, "_english_drop_note", broken)
+        j = {"title": "Datenanalyst (m/w/d)", "_form": "full-time", "description": GERMAN_AD}
+        assert main._is_english_friendly(j) is False
+        assert "_drop_note" not in j
+
+    def test_the_audit_line_carries_the_note(self, run_filter):
+        german = _wanted("german", posted_at=_days_ago(0.2), title="Data Analyst (m/w/d)",
+                         description=GERMAN_AD * 2)
+        kept, audit = run_filter([german])
+        assert audit["german"]["filter"] == "English filter"
+        assert audit["german"]["why"].startswith("German words ")
+
+
+MASTERS_AD = (ENGLISH + "Your profile: a completed Master's degree in Computer Science, Statistics or a "
+              "related field is required for this position. " + ENGLISH)
+
+
+class TestMastersFilterDropsSayWhy:
+    def test_the_note_holds_the_words_around_the_degree(self):
+        j = {"title": "Data Scientist (m/w/d)", "_form": "full-time", "description": MASTERS_AD}
+        assert main._no_masters_required(j) is False
+        note = j["_drop_note"]
+        assert "a completed master's degree in computer science" in note
+        assert 110 <= len(note) <= 150
+
+    def test_an_internship_that_wants_a_finished_degree(self):
+        j = {"title": "AI Engineer Intern (Full Stack Developer)", "_form": "internship",
+             "description": ENGLISH + "You have completed your Master's degree in computer science. " + ENGLISH}
+        assert main._no_masters_required(j) is False
+        assert "completed your master's degree" in j["_drop_note"]
+
+    @pytest.mark.parametrize("description", [
+        ENGLISH + "You are enrolled in a Master's degree programme in data science. " + ENGLISH,
+        ENGLISH + "A Bachelor's or Master's degree in computer science. " + ENGLISH,
+        ENGLISH * 2,
+    ])
+    def test_kept_ads_carry_no_note(self, description):
+        j = {"title": "Data Scientist (m/w/d)", "_form": "full-time", "description": description}
+        assert main._no_masters_required(j) is True
+        assert "_drop_note" not in j
+
+    def test_the_audit_line_carries_the_note(self, run_filter):
+        masters = _wanted("masters", posted_at=_days_ago(0.2), description=MASTERS_AD,
+                          title="Junior Data Scientist")
+        kept, audit = run_filter([masters])
+        assert audit["masters"]["filter"] == "MastersFilter"
+        assert "master's degree" in audit["masters"]["why"]
