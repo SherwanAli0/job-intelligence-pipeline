@@ -859,6 +859,107 @@ def required_level(text: str, lang: str = "german") -> tuple[int, str]:
     return best["rank"], best["quote"]
 
 
+# German is said to be not needed only when the softener stands with the
+# mention itself, joined by nothing but these words: "Deutschkenntnisse sind
+# von Vorteil", "German language skills are a plus". _demand_is_soft also
+# reads a softener in front of the mention, and in a description flattened to
+# one line that is often the end of the item before it: "Kenntnisse in SQL
+# sind von Vorteil Sehr gute Deutschkenntnisse ...". A tag that tells the
+# reader German is not required must not rest on that (2026-12-01).
+_NOT_NEEDED_LINK = (r"sind|ist|waren?|ware|would|could|will|be|is|are|a|an|ein|eine|einen|also|auch|zwar|"
+                    r"jedoch|durchaus|sehr|great|big|huge|nice|definitely|considered|as|als|language|skills?|"
+                    r"knowledge|kenntnisse|sprachkenntnisse|gern|gerne|absolutely|grundsatzlich|[abc][12]")
+_RE_NOT_NEEDED_BEHIND = re.compile(r"^\W*(?:(?:" + _NOT_NEEDED_LINK + r")\W+){0,4}(?:" + _SOFT + r")")
+# A denial right in front: "keine Deutschkenntnisse", "no German", "you don't
+# need fluent German". Narrower than _RE_NEGATED: "Bewerbungen ohne
+# Deutschkenntnisse können wir nicht berücksichtigen" and "nicht nur Deutsch,
+# sondern auch Englisch" demand German.
+_RE_DENIED_BEFORE = re.compile(
+    r"(?:\b(?:kein\w*|no|not|nicht)(?!\s+(?:nur|only|just)\b)|n['’]t)\s+(?:[\w\-]+\s+){0,3}$")
+_RE_WORD_REST = re.compile(r"\w*")
+
+
+def _not_needed_end(t: str, m) -> int:
+    """Where the words saying that the German named at m is not needed end;
+    -1 when they do not say so. Stricter than _demand_is_soft: German offered
+    as an alternative to English, denied right in front ("keine
+    Deutschkenntnisse"), or followed by its own softener. Not a heading such as
+    "Nice to have" above it: the page text breaks a bold "idealerweise" onto a
+    line of its own, and a Deloitte ad demanding "Deutsch und Englisch sehr
+    gut" read as soft."""
+    alternative = _RE_ALT_ENGLISH_AFTER.match(t[m.end():m.end() + 60])
+    if alternative:                           # "Deutsch- oder Englischkenntnisse"
+        return _RE_WORD_REST.match(t, m.end() + alternative.end()).end()
+    if german_or_english(t, m.start(), m.end()):
+        return m.end()                        # "Englisch- oder Deutschkenntnisse"
+    floor = max(0, m.start() - 90)
+    breaks = [b.end() for b in _RE_HARD_BREAK.finditer(t, floor, m.start())]
+    if _RE_DENIED_BEFORE.search(t[max([floor] + breaks):m.start()]):
+        return m.end()
+    rest = t[m.end():m.end() + 120]
+    stop = _RE_HARD_BREAK.search(rest)
+    rest = rest[:stop.start()] if stop else rest
+    skipped = 0
+    while True:                               # skip the languages named with it
+        nxt = _RE_COORD_LANG.match(rest[skipped:])
+        if not nxt:
+            break
+        skipped += nxt.end()
+    soft = _RE_NOT_NEEDED_BEHIND.match(rest[skipped:])
+    return m.end() + skipped + soft.end() if soft else -1
+
+
+# The words in front of the mention that belong to it, for the quote: a level,
+# a denial, a language offered with it ("sehr gute Englisch- oder
+# Deutschkenntnisse", "keine Deutschkenntnisse"). In a description flattened to
+# one line the item before runs straight into it ("... ist erforderlich
+# Sprachen: gute Englisch- oder Deutschkenntnisse"), and its words must not
+# open a quote that says German is not needed.
+_RE_QUOTE_LEAD = re.compile(
+    r"(?:\b(?:" + _DEMAND_LEVEL_ALT + r"|[abc][12]|kein\w*|no|not|nicht|zusatzlich\w*|additional|"
+    + _DEMAND_ALT + r"|und|oder|and|or|sowie|kenntnisse\w*|sprachkenntnisse\w*|in|der|of|knowledge|"
+    r"command|skills?)\b[\s,/-]*){0,6}$")
+
+
+def german_not_required(text: str) -> str:
+    """The wording, when an ad says German is not needed or only a plus: every
+    mention of German as a language says so (_not_needed_end) and the
+    German-level gate reads no demand (required_level). "" otherwise, also
+    when German is not mentioned.
+
+    The digest tags German-language ads with this (2026-12-01): the owner skips
+    German ads, and one of the best of that week said "Deutschkenntnisse sind
+    von Vorteil, aber keine Voraussetzung"."""
+    low = str(text or "").lower()
+    if "deutsch" not in low and "german" not in low:
+        return ""
+    t = _demand_text(text)
+    quote = ""
+    for m in _RE_DEMAND_MENTION.finditer(t):
+        if _DEMAND_FORMS[m.group(1)] != "german":
+            continue
+        if m.group(1) == "german" and not _RE_SKILL_AFTER.match(t[m.end():m.end() + 30]):
+            continue                          # the nationality or a name: "German Aerospace Center"
+        end = _not_needed_end(t, m)
+        if end < 0:
+            return ""                         # German named as a demand, or not clearly not
+        if not quote:                         # the words that say so, for the email
+            lead = _RE_QUOTE_LEAD.search(t, max(0, m.start() - 60), m.start())
+            start = lead.start() if lead else m.start()
+            # On to the end of the sentence when it is near ("..., aber keine
+            # Voraussetzung."), else only the words that say so: a flattened
+            # list runs on into the next item.
+            stop = _RE_HARD_BREAK.search(t, end, end + 60)
+            if stop:
+                end = stop.start()
+            elif len(t) - end <= 25:
+                end = len(t)
+            quote = re.sub(r"\s+", " ", t[start:end]).strip(" ,:-(/")
+    if quote and required_level(text, "german")[0] == 0:
+        return quote
+    return ""
+
+
 def _clean_line(line: str) -> str:
     line = _RE_BULLET.sub("", line).strip(" \t-*:;,.")
     line = re.sub(r"\s+", " ", line)
