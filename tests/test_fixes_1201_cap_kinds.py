@@ -139,7 +139,9 @@ class TestTheGermanCheck:
         for text in ("Fluent English (C1 level) required. Python and SQL.",
                      "English: C1 level. German: B1.",
                      "C1 level in English, German is a plus",
-                     "Languages: English Level C1, German is a plus"):
+                     "Languages: English Level C1, German is a plus",
+                     "German at C1 level is a plus",
+                     "German (C1 level) preferred"):
             assert not scorer._requires_fluent_german(text.lower(), text), text
 
     def test_minimum_b1_is_a_demand_for_a_candidate_below_b1(self, monkeypatch):

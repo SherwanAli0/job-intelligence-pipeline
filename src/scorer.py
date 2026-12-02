@@ -790,7 +790,8 @@ def _phrase_hit_stands(d_low: str, text, start: int, end: int, phrase: str, cand
         demands = evidence.language_demands(near)
         if any(d["lang"] == "german" and not d["soft"] and d["rank"] > candidate for d in demands):
             return True
-        return not any(d["lang"] != "german" and d["label"] == level for d in demands)
+        # The reader gives the level to a language: English's, or German's as a plus.
+        return not any(d["label"] == level for d in demands)
     soft = _RE_SOFT_RIGHT_BEHIND.match(src, end)
     if soft and (soft.group("next") is None or src[soft.start("soft")].islower()):
         return False
