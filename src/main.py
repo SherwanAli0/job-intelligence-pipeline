@@ -884,8 +884,14 @@ def _dedup_cross_source(jobs: list[dict]) -> list[dict]:
     text: a 500-character Adzuna snippet no longer beats a full LinkedIn ad.
     """
     identity = _same_job_on()
+    try:
+        groups = _group_copies(jobs, identity)
+    except Exception as e:                    # a run is never lost to the identity: the loose key as before
+        print(f"[One row per job] merge before the filters fell back to the loose key: {type(e).__name__}")
+        identity = False
+        groups = _group_copies(jobs, False)
     out = []
-    for group in _group_copies(jobs, identity):
+    for group in groups:
         kept = group[0]
         for j in group[1:]:
             if _better_copy(j, kept, identity):
@@ -936,8 +942,13 @@ def _one_row_per_job(good: list[dict]) -> list[dict]:
     copies. The others are marked seen and emailed with it (node_persist)."""
     if not _same_job_on() or len(good) < 2:
         return good
+    try:
+        groups = _group_copies(good)
+    except Exception as e:                    # a repeated row, never a lost email
+        print(f"[One row per job] last merge skipped: {type(e).__name__}")
+        return good
     out = []
-    for group in _group_copies(good):
+    for group in groups:
         if len(group) == 1:
             out.append(group[0])
             continue
@@ -2782,9 +2793,7 @@ def _emailed_identity(keys, records):
             if key[0] != "L":
                 exact.setdefault(key, f"{t[:60]} @ {c[:40]}")
     for rec in records:
-        job = {"company": rec.get("company") or "", "title": rec.get("title") or "",
-               "location": rec.get("location") or "", "source": rec.get("source") or "",
-               "posted_at": rec.get("posted_at") or ""}
+        job = {f: str(rec.get(f) or "") for f in ("company", "title", "location", "source", "posted_at")}
         ident = _ident(job, _iso_day(rec.get("shown_at")))
         label = f"{job['title'][:60]} @ {job['company'][:40]}, emailed {str(rec.get('shown_at') or '')[:10]}"
         for key in _exact_keys(ident):
@@ -3618,7 +3627,20 @@ def node_filter(state: dict) -> dict:
     ever_urls = _ever_shown_url_hashes()
     # The same job under another name, in another language or at another site
     # (2026-12-01): the identity of _dedup_cross_source, on top of the keys.
-    emailed_as = _emailed_identity(blocked, _ever_shown_records()) if _same_job_on() else None
+    # The log is read first: a storage outage still stops the run, as above.
+    emailed_as = None
+    if _same_job_on():
+        records = _ever_shown_records()
+        try:
+            emailed_as = _emailed_identity(blocked, records)
+        except Exception as e:                # the keys above still block
+            print(f"[Emailed memory] same-job test off for this run: {type(e).__name__}")
+
+    def _same_job_emailed(j: dict) -> str:
+        try:
+            return emailed_as(j) if emailed_as else ""
+        except Exception:
+            return ""
 
     def _not_emailed(j: dict) -> bool:
         if (_digest_key(j) in blocked or _loose_key(j) in blocked_loose
@@ -3633,7 +3655,7 @@ def node_filter(state: dict) -> dict:
                     or _url_hash(e) in ever_urls):
                 j["_drop_note"] = f"emailed before as its copy from {e.get('source') or '?'}"
                 return False
-        match = emailed_as(j) if emailed_as else ""
+        match = _same_job_emailed(j)
         if match:
             j["_drop_note"] = f"same job as {match}"
         return not match

@@ -456,6 +456,44 @@ class TestTheEmailRowSaysWhereElseTheJobStands:
         assert "Same job" not in html and "short excerpt" not in html and "GERMAN NOT REQUIRED" not in html
 
 
+# -- an error in the identity costs a repeated row, never a run ------------------------------------
+def _broken(*a, **k):
+    raise ValueError("broken")
+
+
+class TestAnErrorFallsBackToTheKeys:
+    def test_the_merge_before_the_filters_falls_back_to_the_loose_key(self, monkeypatch, capsys):
+        monkeypatch.setattr(main, "_ident", _broken)
+        a = _job("Working Student Data (f/m/d)", "X", "Köln", "linkedin", "a")
+        b = _job("Working Student Data (m/w/d)", "X GmbH", "Köln", "Greenhouse", "b")
+        c = _job("Werkstudent Data", "X", "Köln", "indeed", "c")
+        out = main._dedup_cross_source([a, b, c])
+        assert sorted(j["id"] for j in out) == ["b", "c"]
+        assert "fell back to the loose key" in capsys.readouterr().out
+
+    def test_the_last_merge_is_skipped(self, monkeypatch, no_kits):
+        monkeypatch.setattr(main, "_ident", _broken)
+        rows = [_scored(_job("Working Student Data", "X", "Köln", "linkedin", "a"), 80),
+                _scored(_job("Werkstudent Data", "X", "Köln", "indeed", "b"), 70)]
+        assert len(main.node_rank({"scored": rows})["top"]) == 2
+
+    def test_the_emailed_filter_keeps_its_keys(self, monkeypatch):
+        monkeypatch.setattr(main, "_emailed_identity", _broken)
+        emailed = _job("Working Student Data", "X GmbH", "Köln, Germany", "Greenhouse", "old")
+        same = _job("Working Student Data", "X GmbH", "Köln, Germany", "Greenhouse", "a")
+        other = _job("Working Student Data Platform", "X GmbH", "Köln, Germany", "indeed", "b")
+        assert set(_blocked(monkeypatch, _emailed_log((emailed, _ago(days=3))), [same, other])) == {"a"}
+
+    def test_a_storage_outage_still_stops_the_run(self, monkeypatch):
+        """An empty memory would resend everything: the filter raises, as before."""
+        def down(name):
+            raise main.storage.StorageUnavailable("down")
+        monkeypatch.setattr(main.storage, "read_text", down)
+        monkeypatch.setattr(main, "load_digested", lambda: {})
+        with pytest.raises(main.storage.StorageUnavailable):
+            main.node_filter({"seen": {}, "all_jobs": [_job("Working Student Data", "X", "Köln", "linkedin", "a")]})
+
+
 # -- the switch -----------------------------------------------------------------------------------
 class TestTheSwitchRestoresTheLooseKey:
     def test_off(self, monkeypatch, no_kits):
