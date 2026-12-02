@@ -28,7 +28,7 @@ MAX_HOURS = 168      # the widest window a search is ever asked for
 FORGET_DAYS = 30     # a search that is no longer asked leaves the file
 
 _lock = threading.Lock()
-_marks: dict[str, dict] = {}       # key -> {"covered": iso, "asked": iso}
+_marks: dict[str, dict] = {}       # key -> {"covered": iso, "asked": iso}, some: "from", "pass"
 _outcomes: dict[str, dict] = {}    # this run only
 _run_start: datetime | None = None
 
@@ -152,6 +152,48 @@ def window_hours_from(key: str, default_hours: int, now: datetime | None = None)
     return _window_since(resume_from(key), default_hours, now)
 
 
+# A search that a read could not finish and that may go on where it stopped
+# (the LinkedIn keyword searches, 2026-12-01) keeps that point with its mark,
+# in "pass": how many results were read ("read"), the start of the run that
+# began this reading ("began") and the oldest time its window reached
+# ("since"). The next read goes on from there, for the same stretch plus the
+# hours since, instead of from the first page again: started again, such a
+# search took the same first pages in every read that was too short to finish
+# it, and never got further. Read to its end that way it counts as read up to
+# "began", not up to the run that finished it: what was published in between
+# and ranked above the point it went on from was not read, and the next
+# reading covers it.
+def _open_pass(mark: dict) -> tuple[int, datetime, datetime] | None:
+    held = mark.get("pass")
+    if not isinstance(held, dict):
+        return None
+    read, began, since = held.get("read"), _parse(held.get("began")), _parse(held.get("since"))
+    if not isinstance(read, int) or isinstance(read, bool) or read <= 0 or began is None or since is None:
+        return None
+    covered = _parse(mark.get("covered"))
+    if since >= began or (covered is not None and began < covered):
+        return None                     # no reading that is still open
+    return read, began, since
+
+
+def open_pass(key: str, now: datetime | None = None) -> tuple[int, float, int] | None:
+    """The reading of `key` an earlier delivered run left unfinished: (results
+    read, hours since it began, hours from the oldest time of its window to
+    now, rounded up). None if there is none or what is stored cannot be used."""
+    with _lock:
+        mark = dict(_marks.get(key) or {})
+    held = _open_pass(mark)
+    if held is None:
+        return None
+    read, began, since = held
+    now = _aware(now) or run_start()
+    age = (now - began).total_seconds() / 3600.0
+    back = (now - since).total_seconds() / 3600.0
+    if not (math.isfinite(age) and math.isfinite(back)) or age < 0 or back <= 0:
+        return None
+    return read, round(age, 2), int(math.ceil(back))
+
+
 def _hours(value, fallback: int = 24) -> int:
     """A number of hours as an int from 1 to MAX_HOURS, whatever came in."""
     try:
@@ -165,7 +207,11 @@ def record(key: str, complete: bool, asked_hours: int, why: str = "", **numbers)
     """Outcome of one search in this run. `complete` means: read as far as planned.
     `restart` (True or False, given only for a search that keeps "from"): True
     when the read gave up what it could not reach, so the next read starts from
-    this run's start."""
+    this run's start.
+    `continued` (given only for a search that keeps "pass"): True when this run
+    went on with a reading an earlier run left unfinished. `pass_read` and
+    `pass_hours`, given when this run read some of it but not to its end: the
+    results read so far and the hours this run asked for."""
     with _lock:
         _outcomes[key] = {"complete": bool(complete), "hours": _hours(asked_hours),
                           "why": str(why)[:60], **numbers}
@@ -223,8 +269,12 @@ def _save() -> None:
         for key, row in _outcomes.items():
             mark = _marks.setdefault(key, {})
             begun = _resume_from(mark, start) if "restart" in row else None
+            held = _open_pass(mark) if row.get("continued") else None
+            if held is not None and held[1] > start:
+                held = None                 # begun after this run started: not a reading this run went on with
             if row["complete"]:
-                mark["covered"] = stamp
+                # Finished a reading an earlier run began: read up to that start.
+                mark["covered"] = held[1].isoformat(timespec="seconds") if held is not None else stamp
             elif _parse(mark.get("covered")) is None:
                 # First try, not finished: the stretch it could not cover
                 # starts where its window started.
@@ -237,6 +287,18 @@ def _save() -> None:
                     begun = begun or _parse(mark.get("covered"))
                     if begun is not None:
                         mark["from"] = begun.isoformat(timespec="seconds")
+            if "continued" in row:
+                read = row.get("pass_read")
+                if row["complete"]:
+                    mark.pop("pass", None)
+                elif isinstance(read, int) and not isinstance(read, bool) and read > 0:
+                    if held is not None:
+                        began, since = held[1], held[2]
+                    else:                   # a new reading, begun in this run
+                        began, since = start, start - timedelta(hours=_hours(row.get("pass_hours")))
+                    mark["pass"] = {"read": read, "began": began.isoformat(timespec="seconds"),
+                                    "since": since.isoformat(timespec="seconds")}
+                # Nothing of it read in this run: an unfinished reading stays as it was.
             mark["asked"] = stamp
             if row["complete"]:
                 for name in KEPT_NUMBERS:

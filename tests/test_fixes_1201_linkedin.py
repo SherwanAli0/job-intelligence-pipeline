@@ -6,17 +6,21 @@ longer finished: their window grew with every read (6, 10, 15, 23, 26 hours), ea
 read took the same top cards again (1 December 10:00: 400 cards, 25 kept, all 25
 already seen), and five reads in a row finished none of the 114 searches.
 
-Now the keyword searches keep half of the answered requests of every read, and a
-list that a read could only read in part is asked in the next read for the hours
-since that read, not for a stretch that grows. JOBHUNTER_LINKEDIN_SHARE=off
-restores the order and the windows of before.
+Now the keyword searches keep half of the answered requests of every read, a
+keyword search that a read cuts short goes on in the next read where it stopped
+instead of from its first page again, and a list that a read could only read in
+part is asked in the next read for the hours since that read, not for a stretch
+that grows. JOBHUNTER_LINKEDIN_SHARE=off restores the order and the windows of
+before.
 """
 import json
+from collections import Counter
 from datetime import timedelta
 
 import pytest
 from hypothesis import given, settings, strategies as st
 
+import config
 import li_inbox
 import main
 import scrapers
@@ -166,6 +170,21 @@ class TestTheOrder:
             ("Werkstudent", NRW, 0), ("Search A", "Germany", 0), ("Search A", "Germany", 0),
             ("Werkstudent", NRW, 10)]
 
+    @pytest.mark.parametrize("on,order", [
+        (True, ["Werkstudent", "Werkstudent", "Praktikum", "Werkstudent", "Praktikum"]),
+        (False, ["Werkstudent", "Praktikum", "Werkstudent", "Praktikum", "Werkstudent"]),   # as before
+    ])
+    def test_a_refused_request_of_a_list_is_asked_again_for_that_list(self, lane, monkeypatch, on, order):
+        fake = FakeLinkedIn()
+        for words in LISTS:
+            fake.set(words, NRW, 50)
+        fake.answers[1] = (429, "")
+        l = lane(fake=fake, pools=(), nrw_only=LISTS)
+        _switch(monkeypatch, on)
+        l.run()
+        assert [c[0] for c in fake.calls[:5]] == order
+        assert [c[2] for c in fake.calls[:2]] == [0, 0]
+
     def test_the_switch_brings_back_lists_first(self, lane, monkeypatch):
         fake = FakeLinkedIn()
         fake.set("Werkstudent", NRW, 25)
@@ -303,9 +322,10 @@ class TestAListThatCannotBeFinished:
         l.run(now=NOW + timedelta(hours=8), save=True)
         assert _list_hours(fake) == {8 + sweep.SLACK_HOURS}
 
-    def test_a_keyword_search_keeps_its_stretch_as_before(self, lane, monkeypatch, tmp_path):
-        # Its deepest pages find the most, so a keyword search cut short is
-        # asked again for everything since it was last read to its end.
+    def test_a_keyword_search_keeps_its_stretch_and_goes_on_where_it_stopped(self, lane, monkeypatch, tmp_path):
+        # Its deepest pages find the most, so a keyword search cut short gives
+        # nothing up: the next read goes on with the same stretch (its window's
+        # oldest time stays where it was) from the page before where it stopped.
         fake = FakeLinkedIn()
         fake.set("Search A", "Germany", 400)
         l = lane(fake=fake, pools=(), queries=("Search A",))
@@ -314,7 +334,8 @@ class TestAListThatCannotBeFinished:
         l.run(now=NOW, save=True)
         assert "from" not in _saved(tmp_path)["linkedin|q|search a"]
         l.run(now=NOW + timedelta(hours=5))
-        assert {c[3] for c in fake.calls} == {24 + 5 + sweep.SLACK_HOURS}
+        assert {c[3] for c in fake.calls} == {24 + 5}
+        assert fake.starts("Search A")[0] == 110 - scrapers._LI_PAGE_SIZE
 
 
 # -- the first read after the change, with the marks file of before -------------------
@@ -585,3 +606,343 @@ class TestTheMarks:
         sweep._marks["k"] = mark
         hours = sweep.window_hours_from("k", default, now=NOW)
         assert isinstance(hours, int) and 1 <= hours <= sweep.MAX_HOURS
+
+
+# -- every read moves the keyword searches on -------------------------------------------------
+# Since 24 November every keyword search that got a turn needed its twenty pages, and
+# half of a read with 37% of its requests refused is about fifteen of them.
+LONG = 400                                      # at the depth of 200: twenty requests
+
+
+def _reads(l, fake, count, gap=timedelta(hours=3, minutes=30)):
+    """`count` reads `gap` apart, each with 37.5% of its requests refused and saved like
+    a delivered run: (calls, report, pauses and waits) of each."""
+    out = []
+    for n in range(count):
+        fake.answers.clear()
+        _refuse_three_in_eight(fake)
+        l.run(now=NOW + n * gap, save=True)
+        out.append((list(fake.calls), dict(scrapers.LINKEDIN_REPORT), list(l.sleeps)))
+    return out
+
+
+class TestEveryReadMovesTheKeywordSearchesOn:
+    @staticmethod
+    def _lane(lane, monkeypatch, on=True):
+        fake = FakeLinkedIn()
+        for words in LISTS:
+            fake.set(words, NRW, 300)
+        for words in QUERIES:
+            fake.set(words, "Germany", LONG)
+        l = lane(fake=fake, pools=(), nrw_only=LISTS, queries=QUERIES)
+        _live_settings(monkeypatch)
+        monkeypatch.setattr(scrapers, "_LI_SECONDS", 1440)     # 50 requests, 31 answered
+        _switch(monkeypatch, on)
+        return l, fake
+
+    def test_each_read_goes_on_where_the_one_before_stopped(self, lane, monkeypatch):
+        reads = _reads(*self._lane(lane, monkeypatch), 6)
+        keyword = [r["parts"]["keyword"] for _, r, _ in reads]
+        assert [k["answered"] for k in keyword] == [15] * 6
+        assert sum(k["done"] for k in keyword) >= 4             # 21 requests a search with the page again
+        assert all(k["continued"] == 1 for k in keyword[1:])
+        # no page answered twice but the one before the point where a read went on
+        asked = Counter((c[0], c[2]) for calls, _, _ in reads for n, c in enumerate(calls, 1)
+                        if c[0] in QUERIES and n % 8 not in (2, 5, 7))
+        assert set(asked.values()) == {1, 2}
+        assert sum(n - 1 for n in asked.values()) == sum(k["continued"] for k in keyword)
+        # the lists keep their half
+        assert all(abs(r["parts"]["lists"]["answered"] - r["parts"]["keyword"]["answered"]) <= 1
+                   for _, r, _ in reads)
+
+    def test_started_again_from_the_first_page_the_same_reads_finish_nothing(self, lane, monkeypatch):
+        # The share alone, as built first: every read took the first fifteen pages
+        # of the same search again.
+        l, fake = self._lane(lane, monkeypatch)
+        monkeypatch.setattr(scrapers, "_LI_RESUME_HOURS", -1)
+        reads = _reads(l, fake, 6)
+        assert sum(r["parts"]["keyword"]["done"] for _, r, _ in reads) == 0
+        assert {c[:3] for calls, _, _ in reads for n, c in enumerate(calls, 1)
+                if c[0] in QUERIES and n % 8 not in (2, 5, 7)} == {
+            (QUERIES[0], "Germany", start) for start in range(0, 150, 10)}
+
+    def test_the_lists_ask_for_the_hours_since_the_read_before_every_time(self, lane, monkeypatch):
+        reads = _reads(*self._lane(lane, monkeypatch), 6)
+        assert [{c[3] for c in calls if c[0] in LISTS} for calls, _, _ in reads] == \
+            [{24}] + [{4 + sweep.SLACK_HOURS}] * 5
+        assert all(r["pools"][name]["read"] >= 70 for _, r, _ in reads for name in r["pools"])
+
+    def test_with_the_switch_off_the_lists_take_every_read_and_their_window_grows(self, lane, monkeypatch):
+        reads = _reads(*self._lane(lane, monkeypatch, on=False), 4)
+        assert not [c for calls, _, _ in reads for c in calls if c[0] in QUERIES]
+        assert [{c[3] for c in calls if c[0] in LISTS} for calls, _, _ in reads] == [{24}, {30}, {33}, {37}]
+
+    def test_the_pauses_and_the_waits_are_those_of_the_lists_first(self, lane, monkeypatch):
+        reads = _reads(*self._lane(lane, monkeypatch), 3)
+        l, fake = self._lane(lane, monkeypatch, on=False)
+        _refuse_three_in_eight(fake)
+        l.run(now=NOW)                                          # not saved: the marks stay as they are
+        assert all(sleeps == l.sleeps for _, _, sleeps in reads)
+        assert min(l.sleeps) == scrapers._LI_PACE == 3.0 and set(l.sleeps) & {60, 120, 240} == {60}
+
+
+# -- how a keyword search goes on ---------------------------------------------------------------
+class TestAKeywordSearchGoesOn:
+    @staticmethod
+    def _lane(lane, monkeypatch, queries=("Search A",)):
+        fake = FakeLinkedIn()
+        for words in queries:
+            fake.set(words, "Germany", LONG)
+        l = lane(fake=fake, pools=(), queries=queries)
+        monkeypatch.setattr(scrapers, "_LI_DEPTH", 200)
+        monkeypatch.setattr(scrapers, "_LI_SECONDS", 40)       # 4 s a request: eleven pages
+        return l, fake
+
+    def test_one_page_before_where_it_stopped_for_the_same_stretch(self, lane, monkeypatch, tmp_path, capsys):
+        l, fake = self._lane(lane, monkeypatch)
+        l.run(now=NOW, save=True)
+        assert fake.starts("Search A") == list(range(0, 110, 10))
+        mark = _saved(tmp_path)["linkedin|q|search a"]
+        assert mark["pass"] == {"read": 110, "began": _iso(NOW), "since": _iso(NOW - timedelta(hours=24))}
+        assert mark["covered"] == _iso(NOW - timedelta(hours=24))   # not read to its end
+        capsys.readouterr()
+        l.run(now=NOW + timedelta(hours=5), save=True)
+        assert fake.starts("Search A") == list(range(100, 200, 10))   # to the depth of 200
+        assert {c[3] for c in fake.calls} == {24 + 5}                # from 24 hours before NOW
+        keyword = scrapers.LINKEDIN_REPORT["parts"]["keyword"]
+        assert (keyword["continued"], keyword["done"]) == (1, 1)
+        assert "1 went on where an earlier read stopped" in capsys.readouterr().out
+        mark = _saved(tmp_path)["linkedin|q|search a"]
+        # read up to the start of the read that began it: what came since is read next time
+        assert mark["covered"] == _iso(NOW) and "pass" not in mark
+        l.run(now=NOW + timedelta(hours=9))
+        assert fake.starts("Search A")[0] == 0 and {c[3] for c in fake.calls} == {9 + sweep.SLACK_HOURS}
+
+    def test_a_reading_begun_too_long_ago_starts_again_from_the_first_page(self, lane, monkeypatch):
+        l, fake = self._lane(lane, monkeypatch)
+        l.run(now=NOW, save=True)
+        l.run(now=NOW + timedelta(hours=scrapers._LI_RESUME_HOURS + 1))
+        assert fake.starts("Search A")[0] == 0
+        assert {c[3] for c in fake.calls} == {24 + 17 + sweep.SLACK_HOURS}
+        assert scrapers.LINKEDIN_REPORT["parts"]["keyword"]["continued"] == 0
+
+    def test_a_read_that_reads_none_of_it_leaves_the_point_where_it_was(self, lane, monkeypatch, tmp_path):
+        l, fake = self._lane(lane, monkeypatch)
+        l.run(now=NOW, save=True)
+        before = _saved(tmp_path)["linkedin|q|search a"]["pass"]
+        fake.refuse_from = 1
+        l.run(now=NOW + timedelta(hours=3), save=True)
+        assert _saved(tmp_path)["linkedin|q|search a"]["pass"] == before
+        fake.refuse_from = None
+        l.run(now=NOW + timedelta(hours=6))
+        assert fake.starts("Search A")[0] == 100                # not a page further back
+
+    def test_a_search_that_goes_on_comes_first(self, lane, monkeypatch, tmp_path):
+        _write_marks(tmp_path, {
+            "linkedin|q|search a": {"covered": _iso(NOW - timedelta(hours=30)), "asked": _iso(NOW - timedelta(hours=4)),
+                                    "pass": {"read": 60, "began": _iso(NOW - timedelta(hours=4)),
+                                             "since": _iso(NOW - timedelta(hours=52))}},
+            "linkedin|q|search b": {"covered": _iso(NOW - timedelta(hours=40)), "asked": _iso(NOW - timedelta(hours=4))}})
+        l, fake = self._lane(lane, monkeypatch, queries=("Search B", "Search A"))
+        monkeypatch.setattr(scrapers, "_LI_SECONDS", 2400)
+        l.run(now=NOW)
+        assert fake.calls[0] == ("Search A", "Germany", 50, 52)
+        assert [c[0] for c in fake.calls].index("Search B") == 15     # after 50 to 190
+        assert {c[3] for c in fake.calls if c[0] == "Search B"} == {40 + sweep.SLACK_HOURS}
+
+    def test_with_the_switch_off_it_starts_from_the_first_page_as_before(self, lane, monkeypatch, tmp_path):
+        l, fake = self._lane(lane, monkeypatch)
+        monkeypatch.setenv("JOBHUNTER_LINKEDIN_SHARE", "off")
+        l.run(now=NOW, save=True)
+        l.run(now=NOW + timedelta(hours=5), save=True)
+        assert fake.starts("Search A")[0] == 0 and {c[3] for c in fake.calls} == {24 + 5 + sweep.SLACK_HOURS}
+        # the point is kept all the same, so a read with the switch on goes on from it
+        assert _saved(tmp_path)["linkedin|q|search a"]["pass"]["read"] == 110
+        monkeypatch.delenv("JOBHUNTER_LINKEDIN_SHARE")
+        l.run(now=NOW + timedelta(hours=8))
+        assert fake.starts("Search A")[0] == 100
+
+    @pytest.mark.parametrize("read,since,depth", [
+        (10, 24, 200),           # one page read: going on would start at the first page anyway
+        (110, 170, 200),         # a window wider than a week
+        (110, 24, 50),           # a depth lowered since
+    ])
+    def test_nothing_to_go_on_with_starts_from_the_first_page(self, lane, monkeypatch, tmp_path, read, since, depth):
+        _write_marks(tmp_path, {"linkedin|q|search a": {
+            "covered": _iso(NOW - timedelta(hours=since)), "asked": _iso(NOW - timedelta(hours=3)),
+            "pass": {"read": read, "began": _iso(NOW - timedelta(hours=3)),
+                     "since": _iso(NOW - timedelta(hours=since))}}})
+        l, fake = self._lane(lane, monkeypatch)
+        monkeypatch.setattr(scrapers, "_LI_DEPTH", depth)
+        l.run(now=NOW)
+        assert fake.starts("Search A")[0] == 0
+        assert scrapers.LINKEDIN_REPORT["parts"]["keyword"]["continued"] == 0
+
+    def test_not_on_a_catch_up_day(self, lane, monkeypatch):
+        l, fake = self._lane(lane, monkeypatch)
+        l.run(now=NOW, save=True)
+        monkeypatch.setattr(config, "is_catchup", lambda today=None: True)
+        l.run(now=NOW + timedelta(hours=3))
+        assert fake.starts("Search A")[0] == 0 and {c[3] for c in fake.calls} == {168}
+
+    def test_an_old_marks_file_has_nothing_to_go_on_with(self, lane, monkeypatch, tmp_path):
+        _write_marks(tmp_path, {"linkedin|q|search a": {"covered": _iso(NOW - timedelta(hours=300)),
+                                                        "asked": _iso(NOW - timedelta(hours=3, minutes=30))}})
+        l, fake = self._lane(lane, monkeypatch)
+        l.run(now=NOW)
+        assert fake.starts("Search A")[0] == 0 and {c[3] for c in fake.calls} == {48}
+
+    def test_a_linkedin_only_read_goes_on_with_what_an_email_run_began(self, lane, monkeypatch, tmp_path):
+        later = NOW + timedelta(hours=3, minutes=30)
+        monkeypatch.setattr(li_inbox, "_now", lambda: later)
+        monkeypatch.setattr(main, "_LINKEDIN_READS_FILE", str(tmp_path / "linkedin_reads.jsonl"))
+        monkeypatch.setattr(main, "load_seen", lambda: {})
+        l, fake = self._lane(lane, monkeypatch)
+        l.run(now=NOW, save=True)                               # the email run: eleven pages
+        monkeypatch.setattr(sweep, "_now", lambda: later)
+        fake.calls.clear()
+        assert main.read_linkedin_only()["kept"] is not None
+        assert fake.starts("Search A") == list(range(100, 200, 10))
+        assert _saved(tmp_path)["linkedin|q|search a"]["covered"] == _iso(NOW)
+        (line,) = (tmp_path / "linkedin_reads.jsonl").read_text(encoding="utf-8").splitlines()
+        assert json.loads(line)["lane"]["parts"]["keyword"]["continued"] == 1
+
+
+class TestTheMarksOfAReadingThatGoesOn:
+    @staticmethod
+    def _begun(tmp_path):
+        sweep.record("k", False, 24, "time", continued=False, pass_read=110, pass_hours=24)
+        sweep.save()
+        return _saved(tmp_path)["k"]
+
+    def test_a_reading_begun_in_this_run(self, tmp_path):
+        assert self._begun(tmp_path)["pass"] == {"read": 110, "began": _iso(NOW),
+                                                 "since": _iso(NOW - timedelta(hours=24))}
+        sweep.begin(NOW + timedelta(hours=5))
+        assert sweep.open_pass("k") == (110, 5.0, 29)
+
+    def test_going_on_moves_only_the_point(self, tmp_path):
+        self._begun(tmp_path)
+        sweep.begin(NOW + timedelta(hours=5))
+        sweep.record("k", False, 29, "refused", continued=True, pass_read=160, pass_hours=29)
+        sweep.save()
+        assert _saved(tmp_path)["k"]["pass"] == {"read": 160, "began": _iso(NOW),
+                                                 "since": _iso(NOW - timedelta(hours=24))}
+
+    def test_finished_it_counts_as_read_up_to_the_start_of_the_reading(self, tmp_path):
+        self._begun(tmp_path)
+        sweep.begin(NOW + timedelta(hours=5))
+        sweep.record("k", True, 29, "depth", continued=True)
+        sweep.save()
+        mark = _saved(tmp_path)["k"]
+        assert (mark["covered"], mark["asked"]) == (_iso(NOW), _iso(NOW + timedelta(hours=5)))
+        assert "pass" not in mark
+
+    def test_finished_from_the_first_page_it_counts_from_this_run(self, tmp_path):
+        self._begun(tmp_path)
+        sweep.begin(NOW + timedelta(hours=20))
+        sweep.record("k", True, 46, "depth", continued=False)
+        sweep.save()
+        mark = _saved(tmp_path)["k"]
+        assert mark["covered"] == _iso(NOW + timedelta(hours=20)) and "pass" not in mark
+
+    def test_a_run_that_read_none_of_it_leaves_it(self, tmp_path):
+        before = self._begun(tmp_path)["pass"]
+        sweep.begin(NOW + timedelta(hours=5))
+        sweep.record("k", False, 29, "refused", continued=True)
+        sweep.save()
+        assert _saved(tmp_path)["k"]["pass"] == before
+
+    def test_a_reading_older_than_the_last_complete_read_is_not_open(self, tmp_path):
+        _write_marks(tmp_path, {"k": {"covered": _iso(NOW - timedelta(hours=2)), "asked": _iso(NOW - timedelta(hours=2)),
+                                      "pass": {"read": 50, "began": _iso(NOW - timedelta(hours=5)),
+                                               "since": _iso(NOW - timedelta(hours=9))}}})
+        sweep.begin(NOW)
+        assert sweep.open_pass("k") is None
+
+    def test_other_searches_keep_no_such_point(self, tmp_path):
+        sweep.record("board|personio|acme", False, 24, "time", read=40)
+        sweep.record("linkedin|nrw|werkstudent", False, 24, "time", read=120, restart=True)
+        sweep.save()
+        saved = _saved(tmp_path)
+        assert "pass" not in saved["board|personio|acme"] and "pass" not in saved["linkedin|nrw|werkstudent"]
+
+    @settings(max_examples=300, deadline=None)
+    @given(st.one_of(st.none(), st.integers(), st.text(max_size=20), st.lists(st.integers(), max_size=3),
+                     st.dictionaries(st.sampled_from(["read", "began", "since"]),
+                                     st.one_of(st.none(), st.booleans(), st.integers(min_value=-5, max_value=10 ** 6),
+                                               st.text(max_size=25), st.datetimes().map(lambda d: d.isoformat())))),
+           st.one_of(st.none(), st.text(max_size=25), st.datetimes().map(lambda d: d.isoformat())))
+    def test_any_stored_value_is_used_or_left_and_never_breaks_a_run(self, held, covered):
+        sweep._marks.clear()
+        sweep._marks["k"] = {"covered": covered, "pass": held}
+        got = sweep.open_pass("k", now=NOW)
+        assert got is None or (got[0] > 0 and got[1] >= 0 and got[2] >= 1)
+        sweep.record("k", False, 24, "time", continued=True, pass_read=30, pass_hours=24)
+        sweep._save()                                           # the inner save: no exception either
+        assert sweep._marks["k"]["pass"]["read"] == 30
+
+
+# -- what the report and the warning say about it ------------------------------------------------
+class TestWhatTheyAreTold:
+    def test_the_warning_counts_the_searches_that_went_on(self, lane, monkeypatch, tmp_path):
+        _write_marks(tmp_path, {"linkedin|q|search a": {
+            "covered": _iso(NOW - timedelta(hours=60)), "asked": _iso(NOW - timedelta(hours=3)),
+            "pass": {"read": 60, "began": _iso(NOW - timedelta(hours=3)), "since": _iso(NOW - timedelta(hours=51))}}})
+        fake = FakeLinkedIn()
+        fake.set("Search A", "Germany", LONG)
+        l = lane(fake=fake, pools=(), queries=("Search A",))
+        monkeypatch.setattr(scrapers, "_LI_DEPTH", 200)
+        monkeypatch.setattr(scrapers, "_LI_SECONDS", 12)       # four pages: not to its end
+        l.run(now=NOW)
+        assert fake.calls[0] == ("Search A", "Germany", 50, 51)
+        (warning,) = scrapers.linkedin_lane_warnings()
+        assert "1 searches (0 of them full lists) have not been read as far as planned for more than 48 hours" \
+               " (longest: 60 h)" in warning
+        assert ("keyword searches 4 of 4 answered requests: 1 of 1 got a turn (1 where an earlier read had "
+                "stopped), 0 were read to their end") in warning
+
+    def test_a_list_cut_short_says_when_it_was_last_read_to_its_end(self, lane, monkeypatch, tmp_path):
+        # Read in part by the LinkedIn-only reads in between as well, a list keeps
+        # its last complete read: the email says how long ago that was.
+        _write_marks(tmp_path, {"linkedin|nrw|werkstudent": {
+            "covered": _iso(NOW - timedelta(hours=30)), "from": _iso(NOW - timedelta(hours=4)),
+            "asked": _iso(NOW - timedelta(hours=4))}})
+        fake = FakeLinkedIn()
+        fake.set("Werkstudent", NRW, 600)
+        l = lane(fake=fake, pools=(), nrw_only=("Werkstudent",))
+        monkeypatch.setattr(scrapers, "_LI_SECONDS", 100)
+        l.run(now=NOW)
+        assert {c[3] for c in fake.calls} == {4 + sweep.SLACK_HOURS}
+        (warning,) = scrapers.linkedin_lane_warnings()
+        assert ("'nrw|werkstudent' 260 postings of 6 hours read (the time for LinkedIn was up; last read to its "
+                "end 30 hours before this run)") in warning
+
+    def test_a_lane_whose_result_was_taken_early_gives_nothing_up_and_does_not_say_so(self, lane, monkeypatch,
+                                                                                       tmp_path):
+        fake = FakeLinkedIn()
+        fake.set("Werkstudent", NRW, 600)
+        l = lane(fake=fake, pools=(), nrw_only=("Werkstudent",), queries=("Search A",))
+        monkeypatch.setattr(scrapers, "_LI_SECONDS", 100)
+        scrapers._salvage_background("scrape_linkedin")         # the run takes what there is
+        l.run(now=NOW)
+        assert scrapers.LINKEDIN_REPORT["recorded"] is False
+        assert scrapers.LINKEDIN_REPORT["pools"]["nrw|werkstudent"]["read"] >= scrapers._LI_LIST_RESTART_CARDS
+        assert not [w for w in scrapers.linkedin_lane_warnings() if "not asked again" in w]
+        assert "only for the hours since this run" not in scrapers.linkedin_lane_note()
+        assert sweep.outcomes() == {}
+
+    def test_the_list_cards_left_out_are_counted_as_with_the_lists_first(self, lane, monkeypatch):
+        left_out = []
+        for on in (False, True):
+            fake = FakeLinkedIn()
+            shared = [(870000001 + i, f"Werkstudent Marketing {i}") for i in range(4)]
+            fake.set("Werkstudent", NRW, [(870000100 + i, f"Werkstudent Data {i}") for i in range(12)] + shared)
+            fake.set("Search A", "Germany", shared + [(870000200 + i, f"Data job {i}") for i in range(6)])
+            l = lane(fake=fake, pools=(), nrw_only=("Werkstudent",), queries=("Search A",))
+            monkeypatch.setattr(scrapers, "TITLE_IS_TECH", lambda title: "marketing" not in title.lower())
+            _switch(monkeypatch, on)
+            jobs = l.run()
+            left_out.append(scrapers.LINKEDIN_REPORT["pool_cards_left_out"])
+            assert len(jobs) == 12 + 4 + 6
+        assert left_out == [4, 4]

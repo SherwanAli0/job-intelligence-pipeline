@@ -4475,9 +4475,11 @@ def scrape_linkedin_guest() -> list[dict]:
 # since then, and such searches go first within their stage.
 # Since 1 December 2026 the lists (stages 1 and 3) and the keyword searches
 # (stages 2 and 4) take turns, the keyword searches with at least half of the
-# answered requests (_LI_SEARCH_SHARE), and a list that a read could read only
-# in part starts afresh in the next read instead of keeping its place
-# (_LI_LIST_RESTART_CARDS). JOBHUNTER_LINKEDIN_SHARE=off restores the above.
+# answered requests (_LI_SEARCH_SHARE); a keyword search that a read cuts short
+# goes on in the next read where it stopped (_LI_RESUME_HOURS), and a list that
+# a read could read only in part starts afresh in the next read instead of
+# keeping its place (_LI_LIST_RESTART_CARDS). JOBHUNTER_LINKEDIN_SHARE=off
+# restores the above.
 _LI_PAGE_SIZE = 10            # cards per request
 _LI_RESULT_LIMIT = 1000       # LinkedIn serves nothing beyond the first 1,000 results
 # A list is stopped here, and counts as cut short. LinkedIn matches loosely:
@@ -4574,8 +4576,26 @@ _LI_POOL_FIRST_HOURS = 3
 # November). So while both parts have something open, the keyword searches get
 # at least this share of the answered requests: 19 of a median read, about one
 # keyword search to its full depth (_LI_DEPTH: 20 requests). The lists keep the
-# rest, enough for both of them at 06:30 and 10:00.
+# rest, enough for both of them at 06:30 and 10:00. What a read leaves of a
+# keyword search, the next read goes on with (_LI_RESUME_HOURS), so every
+# answered page of the share moves the keyword searches on.
 _LI_SEARCH_SHARE = 0.5
+# A keyword search that a read cut short goes on in the next read from where
+# it stopped (sweep.open_pass), one page before it, for the same stretch plus
+# the hours since. Started again from its first page, as until 1 December
+# 2026, it took the same pages in every read that could not finish it: from
+# 24 to 30 November 278 of 727 keyword pages (38%) went to reads that cut
+# their search short and were read again from the first page later
+# ("Werkstudent Data Science": 9, 19 and 9 pages, then all 20), and half of a
+# median read (19) is one page short of a search read to its depth. A reading
+# is gone on with only if it began at most this many hours before: two gaps
+# between reads, three reads in a row (17:00, 22:30, 06:30 is 13.5 hours);
+# after longer the order of the results has moved on too far.
+_LI_RESUME_HOURS = 16
+# The page before the point it stopped is read again: results that moved up
+# by up to a page since (a posting closed, a ranking that changed) are still
+# read. Without it they would fall between the two reads.
+_LI_RESUME_OVERLAP = _LI_PAGE_SIZE
 # A list that a read cut short after this many of its cards starts afresh in the
 # next read: it is asked only for the hours since that read, and what it did
 # not reach is given up (sweep.window_hours_from). Asked again for everything
@@ -4663,16 +4683,27 @@ def _li_order(plan: list[dict], share: float = 0.0):
     one (2026-12-01) the two parts take turns, so that while both have
     something open the keyword searches have at least that share of the
     answered requests; a refused request counts for neither and its part asks
-    again."""
+    again. A keyword search that goes on where an earlier read stopped comes
+    first, so what was read of it is not lost."""
     def still_open(stages):
         group = [s for s in plan if s["stage"] in stages and not s["status"]]
-        return sorted(group, key=lambda s: -s["unread"])    # cut short last time: first
+        # going on where an earlier read stopped, then the longest unread: first
+        return sorted(group, key=lambda s: (not s.get("continued"), -s["unread"]))
 
     def lists():
-        while still_open((1,)):
-            yield from still_open((1,))
-        while still_open((3,)):
-            yield from still_open((3,))
+        for stage in (1, 3):
+            while still_open((stage,)):
+                if share > 0:
+                    # The list with the fewest pages answered in this read, so a
+                    # refused request is asked again for the same list. Taken in
+                    # turn regardless, a refusal handed the turn to the other
+                    # list: with three requests in eight refused (a test), one
+                    # list got 40 cards a read and the other 120, and the first,
+                    # under _LI_LIST_RESTART_CARDS, kept a stretch that grew
+                    # with every read.
+                    yield min(still_open((stage,)), key=lambda s: s.get("pages", 0))
+                else:
+                    yield from still_open((stage,))
 
     def keyword():
         for s in still_open((2, 4)):
@@ -4695,6 +4726,22 @@ def _li_order(plan: list[dict], share: float = 0.0):
             del parts[pool]
             continue
         yield s
+
+
+def _li_going_on(s: dict) -> tuple[int, int] | None:
+    """(the result to ask from, the hours to ask for) when a keyword search
+    goes on with a reading an earlier read left unfinished (2026-12-01): one
+    page before where it stopped, the oldest time of that reading's window to
+    now. None: it starts from its first page."""
+    import sweep
+    held = sweep.open_pass(s["key"])
+    if held is None:
+        return None
+    read, age, hours = held
+    start = read - _LI_RESUME_OVERLAP
+    if age > _LI_RESUME_HOURS or not 0 < start < (s["depth"] or _LI_RESULT_LIMIT) or hours > sweep.MAX_HOURS:
+        return None
+    return start, hours
 
 
 def _li_tech_title(title: str) -> bool:
@@ -4764,6 +4811,7 @@ def scrape_linkedin(with_inbox: bool = True) -> list[dict]:
     share = _LI_SEARCH_SHARE if linkedin_share_on() else 0.0
     given_up: dict[str, int] = {}        # list -> hours since its last complete read no longer asked
     for s in plan:
+        start, going_on = 0, None
         if _cfg.is_catchup():
             hours = base
         elif s["pool"] and s["stage"] == 3 and sweep.covered_until(s["key"]) is None:
@@ -4785,10 +4833,15 @@ def scrape_linkedin(with_inbox: bool = True) -> list[dict]:
             # a search read to its end an hour before asked for two days again.
             usual = _query_hours_old(s["words"])
             hours = min(sweep.window_hours(s["key"], usual), max(usual, _cfg.max_filter_age_hours()))
+            if share:
+                # Cut short by an earlier read: on from there (_LI_RESUME_HOURS).
+                going_on = _li_going_on(s)
+                if going_on:
+                    start, hours = going_on
         # `unread` orders the searches, not `hours`: an internship search asks
         # for a week in every run and would always stand first.
-        s.update(hours=int(hours), unread=sweep.hours_unread(s["key"]), offset=0, ids=set(),
-                 errors=0, status="")
+        s.update(hours=int(hours), unread=sweep.hours_unread(s["key"]), offset=start, ids=set(),
+                 errors=0, status="", continued=bool(going_on))
 
     started = _li_clock()
     seen_urls: set[str] = {r["url"] for r in waiting}
@@ -4892,10 +4945,14 @@ def scrape_linkedin(with_inbox: bool = True) -> list[dict]:
             if c["url"] in seen_urls:
                 # Since the parts take turns (2026-12-01) a keyword search can
                 # meet a posting before the list does. With the lists first it
-                # came from the list and carried its name (main._board_standing).
+                # came from the list and carried its name (main._board_standing),
+                # or the list left it out for its title and said so.
                 held = made_here.get(c["url"]) if s["pool"] else None
-                if held is not None and "_board" not in held and _li_tech_title(c["title"]):
-                    held["_board"] = s["key"]
+                if held is not None and "_board" not in held:
+                    if _li_tech_title(c["title"]):
+                        held["_board"] = s["key"]
+                    else:
+                        counts["pool_other"] += 1
                 continue
             if s["pool"] and not _li_tech_title(c["title"]):
                 counts["pool_other"] += 1
@@ -4934,10 +4991,16 @@ def scrape_linkedin(with_inbox: bool = True) -> list[dict]:
     recorded = "scrape_linkedin" not in _ABANDONED
     if recorded:
         for s in plan:
-            # A list read this far gives up what it did not reach (sweep "from").
-            restart = {"restart": s["offset"] >= _LI_LIST_RESTART_CARDS} if s["pool"] else {}
-            sweep.record(s["key"], s["status"] in _LI_DONE, s["hours"], s["status"], read=s["offset"],
-                         **restart)
+            done = s["status"] in _LI_DONE
+            if s["pool"]:
+                # A list read this far gives up what it did not reach (sweep "from").
+                extra = {"restart": s["offset"] >= _LI_LIST_RESTART_CARDS}
+            else:
+                # How far a keyword search got, for the next read to go on (sweep "pass").
+                extra = {"continued": s["continued"]}
+                if s.get("pages") and not done:
+                    extra.update(pass_read=s["offset"], pass_hours=s["hours"])
+            sweep.record(s["key"], done, s["hours"], s["status"], read=s["offset"], **extra)
     reasons = Counter(s["status"] for s in cut)
     per_search = _li_search_yield(plan, found_by, row_known)
     # Requests, answers and cards per part, and how many searches of each got
@@ -4948,6 +5011,8 @@ def scrape_linkedin(with_inbox: bool = True) -> list[dict]:
         by_part[name] = {"searches": len(members), "turns": sum(1 for s in members if s.get("pages")),
                          "done": sum(1 for s in members if s["status"] in _LI_DONE),
                          **{k: parts[name][k] for k in ("requests", "refused", "answered", "cards")}}
+    # keyword searches that went on where an earlier read had stopped
+    by_part["keyword"]["continued"] = sum(1 for s in plan if s.get("continued") and s.get("pages"))
     LINKEDIN_REPORT.update({
         "searches": len(plan), "done": len(plan) - len(cut), "cut_short": len(cut), "halt": halt,
         "per_search": per_search,
@@ -4976,6 +5041,7 @@ def scrape_linkedin(with_inbox: bool = True) -> list[dict]:
     print(f"  [LinkedIn] by part: full lists {lp['answered']} answered requests ({lp['refused']} refused), "
           f"{lp['cards']} cards; keyword searches {kp['answered']} answered ({kp['refused']} refused), "
           f"{kp['cards']} cards, {kp['turns']} of {kp['searches']} got a turn, {kp['done']} read to their end"
+          + (f", {kp['continued']} went on where an earlier read stopped" if kp["continued"] else "")
           + (f" (at least {share:.0%} of the answered requests kept for them)" if share
              else " (lists first: JOBHUNTER_LINKEDIN_SHARE=off)"))
     if given_up:
@@ -5010,8 +5076,10 @@ def scrape_linkedin(with_inbox: bool = True) -> list[dict]:
 
 def _li_lists_read_in_part(r: dict) -> list[tuple[str, dict]]:
     """The lists this run cut short after reading enough of them to give up the
-    rest (_LI_LIST_RESTART_CARDS), when the share is on: (name, its pool entry)."""
-    if not r.get("search_share"):
+    rest (_LI_LIST_RESTART_CARDS), when the share is on: (name, its pool entry).
+    Only a run whose lane recorded its searches gives anything up: otherwise the
+    marks stay and the next read asks the same stretch again."""
+    if not r.get("search_share") or not r.get("recorded"):
         return []
     return [(name, p) for name, p in (r.get("pools") or {}).items()
             if p.get("status") not in _LI_DONE and (p.get("read") or 0) >= _LI_LIST_RESTART_CARDS]
@@ -5024,8 +5092,11 @@ def _li_keyword_turns(r: dict) -> str:
     if not r.get("search_share") or not kp:
         return ""
     answered = sum(p.get("answered", 0) for p in parts.values())
+    going_on = kp.get("continued") or 0
     return (f"the keyword searches {kp['answered']} of {answered} answered requests: {kp['turns']} of "
-            f"{kp['searches']} got a turn, {kp['done']} were read to their end")
+            f"{kp['searches']} got a turn"
+            + (f" ({going_on} where an earlier read had stopped)" if going_on else "")
+            + f", {kp['done']} were read to their end")
 
 
 def linkedin_lane_note() -> str:
@@ -5075,10 +5146,17 @@ def linkedin_lane_warnings(hours: int = 48) -> list[str]:
                    f"were not read.")
     in_part = _li_lists_read_in_part(LINKEDIN_REPORT)
     if in_part:
+        def last_end(name: str) -> str:
+            # The LinkedIn-only reads in between are counted too: read in
+            # part there, the list's last complete read stays where it was.
+            unread = sweep.hours_unread("linkedin|" + name)
+            return f"; last read to its end {unread:.0f} hours before this run" if unread else ""
+
         out.append("LinkedIn: full lists that could not be read to their end in this run: " + ", ".join(
-            f"'{name}' {p['read']} postings of {p['hours']} hours read ({_LI_WHY.get(p['status'], p['status'])})"
-            for name, p in in_part) + ". What was not reached is not asked again: the next read asks "
-            "only for the hours since this run.")
+            f"'{name}' {p['read']} postings of {p['hours']} hours read ({_LI_WHY.get(p['status'], p['status'])}"
+            f"{last_end(name)})" for name, p in in_part)
+            + ". What was not reached is not asked again: the next read asks only for the hours since this "
+            "run, so an ad in the rest is missed unless a keyword search finds it.")
     late = sweep.overdue(hours, "linkedin|")
     # Those lists are said above: they do not find later what they gave up.
     late = [(key, h) for key, h in late if key.split("|", 1)[1] not in dict(in_part)]
