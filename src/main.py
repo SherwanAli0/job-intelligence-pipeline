@@ -546,6 +546,78 @@ _EXP_SOFTENERS = (
     "desirable", "bonus", "would be great", "would be a plus",
 )
 
+# -- Words about the company, its staff or its customers (2026-12-02) ---------
+# "langjährig" and "mehrjährig" ask for experience only when the noun they go
+# with is an experience word ("mehrjährige Berufserfahrung", "langjährige
+# Praxis", "Berufserfahrung: mehrjährig"). Otherwise they describe others: in
+# the week of 25 November 2026 working-student ads were dropped for "viele
+# langjährige Kolleg:innen sind schon im Studium bei uns ..." and for
+# "langjähriges Netzwerk". With an experience word they still describe others
+# when the company or its own people have that experience: a working-student
+# ad near Bonn was dropped for "ein mittelständisches Unternehmen bei Bonn mit
+# langjähriger Erfahrung". That last test also covers "several years" and
+# "mehrere Jahre" ("Our customers have trusted us for several years").
+# JOBHUNTER_EXP_CONTEXT=off reads every such word as a requirement again.
+import filters as _filters
+
+_RE_EXP_ADJECTIVE = re.compile(r"(?:mehr|lang)j[äa]hrig", re.IGNORECASE)
+_RE_EXP_NOUN = re.compile(r"erfahrung|praxis|t[äa]tigkeit|expertise|kenntnis|know-?how|routine",
+                          re.IGNORECASE)
+_RE_EXP_TOKEN = re.compile(r"[a-zäöüß][a-zäöüß0-9:*_/-]*", re.IGNORECASE)
+_EXP_LINK_WORDS = frozenset({"und", "oder", "bzw", "sowie", "and", "or"})
+# Where the words that go with a mention end: the end of a sentence or list
+# item, a bracket, a heading's colon ("Kunden: Siemens"; "Kolleg:innen" is one
+# word), a dash set off by spaces ("Netzwerk – Zusammenarbeit").
+_RE_EXP_PHRASE_END = re.compile(r"[.;!?\n•|()\[\]]|:(?=\s)|\s[-–—]\s")
+_RE_EXP_SENTENCE_END = re.compile(r"[.;!?\n•|]|\s[-–—]\s")
+# The company describing itself: "Acme ist ein mittelständisches Unternehmen
+# bei Bonn mit ...", "Acme is a company with ..."
+_RE_EXP_IS_A_WITH = re.compile(r"\b(?:ist|is)\s+(?:ein\w*|an?)\s+[^.;!?\n•|]{0,60}?\b(?:mit|with)\s+$",
+                               re.IGNORECASE)
+# The company's own people: "unsere Kolleg:innen", "our customers"
+_RE_EXP_OWN_PEOPLE = re.compile(
+    r"\b(?:unser\w*|our)\s+(?:kolleg\w*(?::innen)?|mitarbeit\w*(?::innen)?|teammitglied\w*|team\s+members?"
+    r"|teams?|kund\w*(?::innen)?|partner\w*(?::innen)?|mandant\w*|klient\w*"
+    r"|colleagues?|employees?|staff|people|customers?|clients?|partners?)\b",
+    re.IGNORECASE)
+# Words for the applicant that filters.py's list leaves out ("Der/die
+# Kandidat:in ist ein Profi mit mehrjähriger Erfahrung").
+_RE_EXP_APPLICANT_MORE = re.compile(r"\b(?:kandidat\w*|pers[öo]nlichkeit\w*|verst[äa]rkung)\b", re.IGNORECASE)
+
+
+def _exp_words_not_asked(text: str, start: int, end: int) -> bool:
+    """True when the words at text[start:end] ("langjährige", "mehrere
+    Jahre", "several years", ...) describe the company, its staff or its
+    customers instead of asking something of the applicant. Anything it
+    cannot decide is read as a requirement, as before."""
+    if os.environ.get("JOBHUNTER_EXP_CONTEXT", "on").strip().lower() == "off":
+        return False
+    try:
+        lead_from = max(0, start - 120)
+        for m in _RE_EXP_SENTENCE_END.finditer(text, lead_from, start):
+            lead_from = m.end()
+        lead = text[lead_from:start]
+        if _RE_EXP_ADJECTIVE.match(text, start):
+            after = text[end:end + 80]
+            stop = _RE_EXP_PHRASE_END.search(after)
+            words = [w for w in _RE_EXP_TOKEN.findall(after[:stop.start()] if stop else after)
+                     if w.lower() not in _EXP_LINK_WORDS][:3]
+            if not words:               # the adjective ends its phrase: "Berufserfahrung: mehrjährig"
+                words = [w for w in _RE_EXP_TOKEN.findall(lead) if w.lower() not in _EXP_LINK_WORDS][-3:]
+            if not any(_RE_EXP_NOUN.search(w) for w in words):
+                return True             # colleagues, customers, a network, projects ...
+        tail = text[end:end + 60]
+        stop = _RE_EXP_SENTENCE_END.search(tail)
+        if _filters._RE_EXP_REQUIRED_AFTER.search(tail[:stop.start()] if stop else tail):
+            return False                # "... Erfahrung setzen wir voraus", "... required"
+        if not (_RE_EXP_OWN_PEOPLE.search(lead) or _RE_EXP_IS_A_WITH.search(lead)):
+            return False
+        # Their own people are not the applicant; anyone else in the clause is.
+        clause = _RE_EXP_OWN_PEOPLE.sub(" ", text[lead_from:end])
+        return not (_filters._RE_EXP_APPLICANT_VOICE.search(clause) or _RE_EXP_APPLICANT_MORE.search(clause))
+    except Exception:
+        return False
+
 
 def _drop_noted(j: dict, text: str, start: int, end: int) -> bool:
     """Remember the words a text rule tripped on and return False, the verdict
@@ -619,7 +691,8 @@ def _no_experience_overload(j: dict) -> bool:
     # mehrjährige Erfahrung" survives, and so does the employer speaking of
     # itself ("dank unserer langjährigen Erfahrung").
     for m in _RE_EXP_GERMAN_WORDS.finditer(desc):
-        if _softened(m.start(), m.end()) or _employer_history(desc, m.start(), m.end()):
+        if (_softened(m.start(), m.end()) or _employer_history(desc, m.start(), m.end())
+                or _exp_words_not_asked(desc, m.start(), m.end())):
             continue
         return _drop_noted(j, desc, m.start(), m.end())
 

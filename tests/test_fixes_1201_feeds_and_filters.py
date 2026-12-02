@@ -156,3 +156,96 @@ class TestIdsOfAdsSeenBeforeTheFix:
         old = _old_reading(FEED, "2840863")
         monkeypatch.setattr(scrapers, "KNOWN_JOB_IDS", {old["id"]})
         assert personio(_feed_response(FEED))["2840863"]["id"] == old["id"]
+
+
+# -- 2. the experience filter -----------------------------------------------------
+GERMAN = ("Du unterstützt unser Team bei der Planung von Projekten und der Digitalstrategie. "
+          "Du arbeitest mit Python und modernen Werkzeugen und bist an einer Hochschule eingeschrieben. ")
+ENGLISH = ("We are an international team and our working language is English. "
+           "In this role the student works with data, builds dashboards and supports the analytics team. ")
+COLLEAGUES = ("Nach dem Studium hast du bei uns beste Übernahmechancen. "
+              "Viele langjährige Kolleg:innen sind schon im Studium bei uns eingestiegen.")
+
+
+def _student(sentence: str, filler: str = GERMAN) -> dict:
+    return {"id": "x", "title": "Werkstudent:in KI-Projektmanagement und Digitalstrategie (M/W/D)",
+            "company": "Karl Gemünden", "location": "Ingelheim am Rhein", "source": "indeed",
+            "url": "https://de.indeed.com/viewjob?jk=e4b5a079e2d06bde",
+            "description": f"{filler}{sentence} {filler}"}
+
+
+class TestExperienceWordsAboutOthers:
+    def test_the_sentence_about_colleagues_is_no_requirement(self):
+        j = _student(COLLEAGUES)
+        assert main._no_experience_overload(j)
+        assert "_drop_note" not in j
+
+    @pytest.mark.parametrize("sentence", [
+        # the company, its staff, its customers, its partners (seen in the
+        # week of 25 November 2026, or the same kind of sentence)
+        "Profitiere von einem langjährigen Netzwerk – Zusammenarbeit mit Mittelständlern aus der Region.",
+        "Acme Deutschland ist ein mittelständisches Unternehmen bei Bonn mit langjähriger Erfahrung "
+        "im Bereich Systemintegration.",
+        "Wir pflegen langjährige Partnerschaften mit Hochschulen.",
+        "Ein Team aus langjährigen Mitarbeitenden freut sich auf dich.",
+        "Unser Team besteht aus erfahrenen und langjährigen Mitarbeiter:innen.",
+        "Langjährige Kunden wie Siemens und Bosch vertrauen uns.",
+        "Unsere langjährigen Kunden schätzen unsere Arbeit.",
+        "Wir sind ein langjähriges Familienunternehmen.",
+        "Wir bieten dir eine langjährige Perspektive in unserem Team.",
+        "Du arbeitest in mehrjährigen Projekten mit unseren Kunden.",
+        "Unsere Kolleg:innen mit langjähriger Erfahrung unterstützen dich beim Einstieg.",
+        "Unsere Kunden und unsere Kolleg:innen mit langjähriger Erfahrung begleiten dich.",
+        "Unser Kunde ist ein Unternehmen mit langjähriger Erfahrung im Maschinenbau.",
+        "Our customers have trusted us for several years.",
+        "Our team members have several years of experience in machine learning.",
+        "Acme is a company with several years of experience in AI.",
+    ])
+    def test_words_about_the_company_its_staff_or_its_customers_drop_nothing(self, sentence):
+        j = _student(sentence)
+        assert main._no_experience_overload(j), sentence
+        assert "_drop_note" not in j
+
+    @pytest.mark.parametrize("sentence", [
+        # the requirements of the same week, as they stood in the ads
+        "Du verfügst über langjährige Berufserfahrung in einer Unternehmensberatung.",
+        "Du hast eine Bankausbildung mit mehrjähriger Berufserfahrung im Finanzbereich.",
+        "Langjährige Führungserfahrung (mindestens 4 Jahre).",
+        "Mehrjährige Berufserfahrung in IT-Service- oder Industrieprojekten.",
+        "Ausbildung mit mehrjähriger qualifizierter Berufserfahrung.",
+        "You have several years of experience as a data engineer.",
+        "Several years of professional software engineering.",
+        "Multiple years of hands-on offensive security experience.",
+        # and other ways of asking for it
+        "Du bringst mehrjährige Berufserfahrung mit.",
+        "Mehrjährige einschlägige und praktische Berufserfahrung.",
+        "Sie haben mehrjährige, einschlägige Berufserfahrung.",
+        "Du hast mehrjährige Praxis in der Datenanalyse.",
+        "Mehrjährige Tätigkeit als Data Scientist.",
+        "Du verfügst über langjährige Expertise im Bereich Cloud.",
+        "Du hast mehrjähriges Know-how in SAP.",
+        "Berufserfahrung: mehrjährig.",
+        "Erfahrung (mehrjährig) in Python.",
+        "Mehrere Jahre Berufserfahrung im Bereich Data Science.",
+        "Wir suchen Verstärkung mit langjähriger Erfahrung.",
+        "Unser Team sucht Verstärkung mit langjähriger Erfahrung.",
+        "Unsere Kolleg:innen erwarten von dir mehrjährige Erfahrung.",
+        "Unsere Kunden setzen mehrjährige Erfahrung voraus.",
+        "Der ideale Kandidat ist ein Data Scientist mit mehrjähriger Erfahrung.",
+        "Der/die Kandidat:in ist ein Profi mit mehrjähriger Erfahrung.",
+        "Für unser Team suchen wir eine Persönlichkeit mit mehrjähriger Erfahrung.",
+        "Unsere Kunden profitieren von deiner mehrjährigen Erfahrung.",
+        "Our team members should bring several years of experience.",
+        "Our customers expect several years of experience.",
+        "The ideal candidate is a person with several years of experience.",
+    ])
+    def test_a_requirement_still_drops(self, sentence):
+        j = _student(sentence)
+        assert not main._no_experience_overload(j), sentence
+        assert j["_drop_note"]
+
+    def test_the_old_reading_can_be_switched_back(self, monkeypatch):
+        monkeypatch.setenv("JOBHUNTER_EXP_CONTEXT", "off")
+        j = _student(COLLEAGUES)
+        assert not main._no_experience_overload(j)
+        assert "langjährige kolleg:innen" in j["_drop_note"]
