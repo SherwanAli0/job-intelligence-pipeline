@@ -198,8 +198,15 @@ SCORE_BATCH_MEANS: list = []
 #   capped        scores lowered to the cap the model named in its answer
 #   cap_mismatch  reasons naming a cap below the score, with no cap field (kept)
 #   cap_ignored   cap fields outside the prompt's caps (not applied)
+# 2026-12-02 (_check_cap):
+#   cap_refused       caps not applied for their kind: a place in Germany, or
+#                     German with no German demand above his level in the ad
+#   cap_refused_kept  of those, the score stayed: the answer gave no higher
+#                     score without the cap
+#   cap_no_kind       caps applied although the answer named no kind of the list
 SCORE_CHECKS: dict = {"unscored": 0, "left_out": 0, "cut_off": 0, "asked_again": 0,
-                      "capped": 0, "cap_mismatch": 0, "cap_ignored": 0}
+                      "capped": 0, "cap_mismatch": 0, "cap_ignored": 0,
+                      "cap_refused": 0, "cap_refused_kept": 0, "cap_no_kind": 0}
 
 # Two-stage scoring (budget mode):
 #   Stage 2 - Haiku scores everything that survives the pre-screen (cheap bulk)
@@ -237,6 +244,16 @@ _BATCH_POLL_SECONDS = 20
 # discarding the whole batch.
 _BATCH_TIMEOUT_SECONDS = int(os.environ.get("BATCH_TIMEOUT_SECONDS", "5400"))  # 90 min
 
+# What a cap is about, as the answer names it in "cap_kind" (2026-12-02). In
+# the week to 1 December 2026 the model held a German city against 14 ads in
+# scope although the filters decide the place before it sees an ad. The code
+# reads the kind and does not apply two of them (_cap_refused_why): "place"
+# never, and "german" when the German check finds no demand above his level.
+# A role outside Germany is "work_authorization", which is applied.
+_CAP_KINDS = ("work_authorization", "employment_form", "german", "experience", "seniority", "degree",
+              "domain", "research", "stack", "off_target", "place", "other")
+_CAP_KIND_LIST = ", ".join(_CAP_KINDS)          # as the OUTPUT FORMAT of the prompt names them
+
 _SCORE_SCHEMA = {
     "type": "object",
     "properties": {
@@ -253,6 +270,11 @@ _SCORE_SCHEMA = {
                     # The lowest hard cap that applied, left out when none did
                     # (2026-12-01): _check_cap holds the score to it.
                     "cap": {"type": "integer"},
+                    # What that cap is about, and the score without it
+                    # (2026-12-02): _check_cap does not apply a place cap, nor
+                    # a German cap without a German demand, and uses this score.
+                    "cap_kind": {"type": "string", "enum": list(_CAP_KINDS)},
+                    "uncapped_score": {"type": "integer"},
                 },
                 "required": ["index", "score", "reason"],
                 "additionalProperties": False,
@@ -1095,7 +1117,7 @@ CAP AT 20 if ANY of these are true:
 - Role requires 5+ years professional experience. {F["candidate_name"]} has {F["professional_experience"]}.
 - Role title contains: Senior, Lead, Principal, Staff, Head of, Director, VP, Vice President, Manager, Architect (without "junior"/"associate" qualifier).
 - Role requires a COMPLETED Master's or PhD. {F["candidate_name"]} {F["degree_status"]} \u2014 ads asking for "enrolled Bachelor's or Master's students" are his exact situation and must NOT trigger this cap.
-- Role is in a domain {F["candidate_name"]} has {F["domain_exposure"]} to AND requires domain knowledge: energy markets / power trading, public sector / municipal, embedded systems / firmware / FPGA, hardware engineering, biomedical / clinical / pharma, manufacturing OT / SCADA / PLC, financial risk / actuarial.
+- Role is in a domain {F["candidate_name"]} has {F["domain_exposure"]} to AND requires domain knowledge: energy markets / power trading, public sector / municipal, embedded systems / firmware / FPGA, hardware engineering, biomedical / clinical / pharma, manufacturing OT / SCADA / PLC, financial risk / actuarial. Apply it only when the ad REQUIRES that domain knowledge (a must-have, not a plus); AI, ML or data work that only takes place in such a domain does not get this cap.
 
 CAP AT 35 if ANY of these are true:
 - Role requires 3-4 years professional experience.
@@ -1108,6 +1130,8 @@ CAP AT 50 if ANY of these are true:
 - Role requires 2 years professional experience.
 - Role is general DevOps / platform engineering / Kubernetes primary focus.
 - Role is general full-stack web dev with no data/AI component.
+
+For the experience caps: wording such as "erste Erfahrungen", "first experience", "initial experience" or "idealerweise" states no number of years and sets no experience cap.
 
 \u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550
 TARGET ROLE LADDER \u2014 four EQUAL tracks: AI · ML · Data Science · Data Analyst
@@ -1245,6 +1269,7 @@ Return ONLY a valid JSON array. No preamble, no markdown fences, no commentary.
 Each entry MUST have: {{"index": N, "score": 0-100, "reason": "ONE concrete sentence: identify the cap that applied OR the tier match, and the single biggest factor."}}
 
 When a hard cap applied (the HARD CAPS above, the off-target cap at 25 and the work-authorization limit of 15 included), ALSO include "cap": the LOWEST cap that applied, as a number: 15, 20, 25, 35 or 50. Leave "cap" out when no cap applied. If your reason names a cap, "cap" MUST be set, and "score" must not be above it.
+With "cap", ALSO include "cap_kind", what that cap is about, one of: {_CAP_KIND_LIST} ("work_authorization" for a place of work or a work permit outside Germany, "place" for a place in Germany); and "uncapped_score", the score the job would get without that cap (any other cap still holds).
 
 For any job you score >= 55, ALSO include two tailoring fields (omit them for lower scores):
 - "missing_keywords": array of 4-8 EXACT terms/skills/tools the job description requires that are absent or weak in the candidate's CV profile above (e.g. ["Airflow", "dbt", "Tableau", "stakeholder management"]). These are what he should add/emphasise before applying so his CV passes the ATS keyword filter for THIS job. Use the job's own wording.
@@ -1255,7 +1280,7 @@ Examples of good reasons:
 - "Tier 1 Werkstudent Data Science match, scikit-learn/XGBoost (+15), remote in Germany (+5) → 84"
 - "Tier 1 Werkstudent BI match, SQL + Power BI dashboarding (+15), Bonn (+8) → 85"
 - "Capped at 15: PhD position \u2014 wrong employment form"
-- "Capped at 15: on-site Werkstudent in Hamburg \u2014 not commutable from Bonn, no remote option"
+- "Tier 1 internship match, on-site in Hamburg is in scope (internships anywhere in Germany), PyTorch (+10) \u2192 90"
 - "Capped at 20: explicitly requires fluent German for DACH customer-facing role"
 - "Off-target: Werkstudent marketing, no data component → 30"
 
@@ -1332,16 +1357,88 @@ def _cap_named_in_words(reason: str):
     return min(named) if named else None
 
 
-def _check_cap(j: dict, score, reason: str, cap):
+def _cap_refusal_on() -> bool:
+    """JOBHUNTER_SCORE_CAP_REFUSE=off applies every cap the model names, as
+    before 2026-12-02; its kind and the score without it are still kept."""
+    return os.environ.get("JOBHUNTER_SCORE_CAP_REFUSE", "on").strip().lower() != "off"
+
+
+# Why a cap of a kind is not applied. It is also added to the reason when the
+# score was raised, so that a "Capped at 15" reason next to 78 in the digest
+# says why.
+_REFUSED_WHY = {
+    "place": "the filters decide the place",
+    "german": "the German check finds no demand above the candidate's level in the ad",
+}
+
+
+def _cap_refused_why(j: dict, kind) -> str:
+    """Why a cap of this kind is not applied to job j, or "" when it is
+    (2026-12-02). A place cap never is: on-site roles outside his area are
+    removed before the model sees an ad, and a role outside Germany is the
+    work_authorization kind. A German cap needs the German check
+    (_requires_fluent_german, right in 25 of 25 wanted-looking pre-screens in
+    the week to 1 December) to find a demand above his level in the title or
+    text: Porsche Financial Services got 20 for "Sehr gute Englischkenntnisse"."""
+    if not _cap_refusal_on():
+        return ""
+    if kind == "place":
+        return _REFUSED_WHY["place"]
+    if kind == "german":
+        ad = f"{j.get('title') or ''}\n{j.get('description') or ''}"
+        if not _requires_fluent_german(ad.lower(), ad):
+            return _REFUSED_WHY["german"]
+    return ""
+
+
+def _refuse_cap(j: dict, score, reason: str, cap, kind: str, uncapped, why: str, title: str):
+    """Leave a cap of a refused kind unapplied and return the score to keep:
+    the model's own, or the score it gave without the cap when that is higher
+    (at most 100). Whatever the answer leaves out (no cap, no score without
+    it) or gets wrong (a score without the cap below the score), the job is
+    never lowered. The model's numbers stay on the job for the archive."""
+    if _is_int(cap) and cap in _HARD_CAPS:
+        j["cap"] = cap
+    j["cap_refused"] = True
+    SCORE_CHECKS["cap_refused"] += 1
+    named = f"{kind} cap" + (f" {cap}" if _is_int(cap) else "")
+    without = min(uncapped, 100) if _is_int(uncapped) and uncapped >= 0 else None
+    if without is not None and (not _is_int(score) or without > score):
+        print(f"  [Scorer] {named} not applied ({why}): score {score} -> {without}: "
+              f"{title} | {reason[:120]}")
+        j["_score_before_cap"] = score      # the model's own number; main.node_score keeps it
+        return without
+    SCORE_CHECKS["cap_refused_kept"] += 1
+    print(f"  [Scorer] {named} not applied ({why}); the answer gives no higher score without it, "
+          f"so {str(score)[:12]} stays: {title} | {reason[:120]}")
+    return score
+
+
+def _check_cap(j: dict, score, reason: str, cap, kind=None, uncapped=None):
     """Hold a verdict to the cap the model named in its own answer, and return
     the score to keep (2026-12-01). Seven emailed jobs carried a score above
     the cap their own reason named ("Capped at 20: requires ... C1 German"
     with 45, "capped at 50" with 72), although the prompt says boosts never
     exceed a cap and penalties come after it. The cap is kept on the job for
-    the archive, and the model's own number in _score_before_cap."""
+    the archive, and the model's own number in _score_before_cap.
+
+    Since 2026-12-02 the answer also names what the cap is about (`kind`) and
+    the score without it (`uncapped`); both are kept on the job. A cap of a
+    kind the code does not apply (_cap_refused_why) goes to _refuse_cap. A cap
+    without a kind from the list is held as before and counted."""
     title = (j.get("title") or "")[:70]
+    kind = kind.strip().lower()[:30] if isinstance(kind, str) and kind.strip() else None
+    if kind:
+        j["cap_kind"] = kind
+    if _is_int(uncapped):
+        j["uncapped_score"] = uncapped
+    why = _cap_refused_why(j, kind)
+    if why:
+        return _refuse_cap(j, score, reason, cap, kind, uncapped, why, title)
     if _is_int(cap) and cap in _HARD_CAPS:
         j["cap"] = cap
+        if kind not in _CAP_KINDS:
+            SCORE_CHECKS["cap_no_kind"] += 1
         if _is_int(score) and score > cap and _cap_enforced():
             print(f"  [Scorer] score {score} lowered to {cap}, the cap the model named: "
                   f"{title} | {reason[:120]}")
@@ -1385,9 +1482,13 @@ def _apply_scores(batch: list[dict], raw: str) -> set:
             # A verdict without words is still a verdict. An empty reason is
             # what _finalize_scores reads as "no answer".
             reason = "(no reason given)"
-        j.pop("cap", None)                  # a new verdict replaces an earlier one whole
-        j.pop("_score_before_cap", None)
-        j["score"] = _check_cap(j, item.get("score", 0), reason, item.get("cap"))
+        for key in ("cap", "_score_before_cap", "cap_kind", "uncapped_score", "cap_refused"):
+            j.pop(key, None)                # a new verdict replaces an earlier one whole
+        j["score"] = _check_cap(j, item.get("score", 0), reason, item.get("cap"),
+                                item.get("cap_kind"), item.get("uncapped_score"))
+        if j.get("cap_refused") and "_score_before_cap" in j:
+            kind = "German" if j["cap_kind"] == "german" else j["cap_kind"]
+            reason += f" (The {kind} cap was not applied: {_REFUSED_WHY[j['cap_kind']]}.)"
         j["reason"] = reason
         # Optional tailoring fields (present for score >= 55). Kept only
         # when non-empty so a later pass can't blank out an earlier one.

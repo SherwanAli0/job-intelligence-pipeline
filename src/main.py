@@ -1945,6 +1945,12 @@ def _archive_scored(scored: list[dict], skip_ids=()) -> None:
                 "score": j.get("score", 0),
                 "model_score": None if by_rule else j.get("_model_score", j.get("score", 0)),
                 "cap": j.get("cap"),                # hard cap the model named, None if none (2026-12-01)
+                # What the cap was about and the model's score without it; True
+                # when the scorer did not apply it (a place in Germany, or German
+                # with no German demand in the ad). 2026-12-02.
+                "cap_kind": j.get("cap_kind"),
+                "uncapped_score": j.get("uncapped_score"),
+                "cap_refused": bool(j.get("cap_refused")),
                 "category": j.get("disqualified_category") or "",
                 "model": "" if by_rule else HAIKU_MODEL,
                 "reason": str(j.get("reason", ""))[:1000],

@@ -22,10 +22,16 @@ have hit it:
 
 All offline: fake model answers only, no request to the model or a job site.
 """
+import json
+import re
+from types import SimpleNamespace as NS
+
 import pytest
 
 import evidence
+import main
 import scorer
+import scrapers
 
 
 @pytest.fixture
@@ -39,6 +45,10 @@ def _switches_at_their_defaults(monkeypatch):
     for name in ("JOBHUNTER_GERMAN_PHRASES", "JOBHUNTER_DOMAIN_TITLE", "JOBHUNTER_SCORE_CAP_REFUSE",
                  "JOBHUNTER_SCORE_CAP", "JOBHUNTER_SCORE_REASK", "DISABLE_BATCH_API"):
         monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(scorer.time, "sleep", lambda *_: None)
+    monkeypatch.setattr(scorer, "_BATCH_POLL_SECONDS", 0)
+    for key in list(scorer.SCORE_CHECKS):
+        monkeypatch.setitem(scorer.SCORE_CHECKS, key, 0)
 
 
 def _ad_text(line: str) -> str:
@@ -214,3 +224,301 @@ class TestDomainWordsInATitleThatNamesAIWork:
         dq, _why, category = scorer._hard_disqualify(job(title="ML Engineer (FPGA)", location="Stuttgart, Germany",
                                                          description=self.PLAIN))
         assert dq and category == "wrong_domain"
+
+
+# -- 1. the kind of a cap, and caps the code does not apply --------------------------------
+def _ad(i=0, title=None, desc=None, location="Bonn"):
+    """A job exactly as the scrapers deliver it (score 0 and an empty reason preset)."""
+    return scrapers.job(title or f"Praktikum Data Science {i}", "Acme GmbH", location,
+                        f"https://example.org/job/{i}", "Greenhouse",
+                        desc or "Python, SQL and pandas. Enrolled student, English-speaking team.")
+
+
+def _answer(entries):
+    return NS(content=[NS(type="text", text=json.dumps({"scores": entries}))], stop_reason="end_turn",
+              usage=None)
+
+
+class _Model:
+    """messages.create gives every request the answer `reply(titles)`."""
+
+    def __init__(self, reply):
+        self.calls = []
+        outer = self
+
+        class _Messages:
+            @staticmethod
+            def create(**kw):
+                outer.calls.append(kw)
+                return reply(re.findall(r"^\[\d+\] Title: (.*)$", kw["messages"][0]["content"], re.M))
+
+        self.messages = _Messages()
+
+
+def _judge(monkeypatch, job=None, **entry):
+    """Score one job with one answer of the model; return the job."""
+    j = job or _ad()
+    model = _Model(lambda titles: _answer([dict({"index": 0}, **entry)]))
+    monkeypatch.setattr(scorer, "client", model)
+    scorer._score_batch([j])
+    assert len(model.calls) == 1
+    return j
+
+
+# The four ads of the week whose German city the model held against them, as the
+# new answer format would name it (the old answers had no kind).
+PLACE_CAPS = [
+    ("Praktikant Data & AI / Full Stack Development", "Mettlach", 15,
+     "Capped at 15: on-site internship in Mettlach, not commutable from Bonn"),
+    ("Project & Data Management Intern", "Bremen", 25, "Capped at 25: on-site in Bremen, far from Bonn"),
+    ("Praktikum Informatik - Computer Vision", "Damme", 15, "Capped at 15: Damme is not commutable"),
+    ("Werkstudent Virtuelles Labor für KI", "Sankt Augustin", 25,
+     "Capped at 25: Sankt Augustin is not in the NRW commutable belt"),
+]
+
+
+class TestTheKindOfACap:
+    def test_the_schema_offers_a_kind_from_a_fixed_list_and_a_score_without_the_cap(self):
+        item = scorer._SCORE_SCHEMA["properties"]["scores"]["items"]
+        assert item["properties"]["cap_kind"] == {"type": "string", "enum": list(scorer._CAP_KINDS)}
+        assert item["properties"]["uncapped_score"] == {"type": "integer"}
+        assert item["properties"]["cap"] == {"type": "integer"}            # as before
+        assert item["required"] == ["index", "score", "reason"]              # both new fields are optional
+        assert {"place", "german", "work_authorization", "domain", "experience", "other"} <= set(scorer._CAP_KINDS)
+
+    def test_the_output_format_asks_for_both_and_names_every_kind(self):
+        part = scorer._system_prompt("profile").split("OUTPUT FORMAT")[1]
+        assert '"cap_kind"' in part and '"uncapped_score"' in part
+        assert all(kind in part for kind in scorer._CAP_KINDS)
+        assert "outside Germany" in part and "a place in Germany" in part
+        # the earlier rules for "cap" are kept word for word
+        assert 'Leave "cap" out when no cap applied' in part
+        assert 'If your reason names a cap, "cap" MUST be set' in part
+
+    @pytest.mark.parametrize("title,location,cap,reason", PLACE_CAPS)
+    def test_a_place_cap_is_never_applied(self, monkeypatch, title, location, cap, reason):
+        j = _judge(monkeypatch, _ad(title=title, location=location),
+                   score=cap, reason=reason, cap=cap, cap_kind="place", uncapped_score=78)
+        assert j["score"] == 78
+        assert (j["cap"], j["cap_kind"], j["uncapped_score"], j["cap_refused"]) == (cap, "place", 78, True)
+        assert j["_score_before_cap"] == cap                     # the model's own number, for the archive
+        assert j["reason"].startswith(reason) and "place cap was not applied" in j["reason"]
+        assert scorer.SCORE_CHECKS["cap_refused"] == 1 and scorer.SCORE_CHECKS["capped"] == 0
+
+    def test_a_refused_cap_is_logged_with_the_job(self, monkeypatch, capsys):
+        _judge(monkeypatch, _ad(title="Praktikum Informatik - Computer Vision", location="Damme"),
+               score=15, reason="Capped at 15: Damme is not commutable", cap=15, cap_kind="place",
+               uncapped_score=80)
+        out = capsys.readouterr().out
+        assert "place cap 15 not applied" in out and "15 -> 80" in out
+        assert "Praktikum Informatik - Computer Vision" in out
+
+    def test_a_place_cap_below_the_score_does_not_lower_it(self, monkeypatch):
+        j = _judge(monkeypatch, score=60, reason="Tier 1, capped at 15 for Hamburg", cap=15,
+                   cap_kind="place", uncapped_score=60)
+        assert j["score"] == 60 and j["cap_refused"] is True
+        assert "_score_before_cap" not in j
+
+    @pytest.mark.parametrize("kind,cap", [
+        ("work_authorization", 15), ("employment_form", 15), ("experience", 20), ("seniority", 20),
+        ("degree", 20), ("domain", 20), ("off_target", 25), ("research", 35), ("stack", 35), ("other", 50),
+    ])
+    def test_every_other_kind_is_held_as_before(self, monkeypatch, kind, cap):
+        j = _judge(monkeypatch, score=cap + 10, reason=f"Capped at {cap}", cap=cap, cap_kind=kind,
+                   uncapped_score=cap + 30)
+        assert (j["score"], j["cap"], j["cap_kind"], j["uncapped_score"]) == (cap, cap, kind, cap + 30)
+        assert not j.get("cap_refused")
+        assert scorer.SCORE_CHECKS["capped"] == 1 and scorer.SCORE_CHECKS["cap_refused"] == 0
+
+    def test_a_role_abroad_is_held_as_work_authorization(self, monkeypatch):
+        j = _judge(monkeypatch, _ad(title="Data Science Intern", location="Zürich, Switzerland"),
+                   score=40, reason="Capped at 15: on-site in Zurich, outside Germany", cap=15,
+                   cap_kind="work_authorization", uncapped_score=80)
+        assert j["score"] == 15
+
+    def test_the_switch_applies_every_cap_again(self, monkeypatch):
+        monkeypatch.setenv("JOBHUNTER_SCORE_CAP_REFUSE", "off")
+        j = _judge(monkeypatch, score=45, reason="Capped at 15: Hamburg", cap=15, cap_kind="place",
+                   uncapped_score=80)
+        assert (j["score"], j["cap"], j["cap_kind"]) == (15, 15, "place")
+        assert not j.get("cap_refused") and scorer.SCORE_CHECKS["cap_refused"] == 0
+
+
+class TestIncompleteAndInconsistentAnswers:
+    """Whatever an answer leaves out, nothing crashes and no good job is lowered."""
+
+    def test_a_kind_without_a_cap_still_uses_the_score_without_it(self, monkeypatch):
+        j = _judge(monkeypatch, score=30, reason="Bremen is far", cap_kind="place", uncapped_score=74)
+        assert j["score"] == 74 and j["cap_refused"] is True and "cap" not in j
+
+    def test_a_kind_without_a_cap_or_a_score_without_it_keeps_the_score(self, monkeypatch):
+        j = _judge(monkeypatch, score=30, reason="Bremen is far", cap_kind="place")
+        assert j["score"] == 30 and j["cap_refused"] is True
+        assert scorer.SCORE_CHECKS["cap_refused"] == scorer.SCORE_CHECKS["cap_refused_kept"] == 1
+
+    def test_a_place_cap_without_a_score_without_it_keeps_the_models_score(self, monkeypatch):
+        j = _judge(monkeypatch, score=40, reason="Capped at 15: Hamburg", cap=15, cap_kind="place")
+        assert j["score"] == 40                                  # not lowered to the cap it gave
+        assert "_score_before_cap" not in j and "not applied" not in j["reason"]
+        assert scorer.SCORE_CHECKS["cap_refused_kept"] == 1
+
+    def test_a_score_without_the_cap_below_the_score_is_not_used(self, monkeypatch):
+        j = _judge(monkeypatch, score=45, reason="Capped at 50: Bremen", cap=50, cap_kind="place",
+                   uncapped_score=30)
+        assert j["score"] == 45 and j["uncapped_score"] == 30
+        assert scorer.SCORE_CHECKS["cap_refused_kept"] == 1
+
+    def test_a_cap_without_a_kind_is_held_as_before_and_counted(self, monkeypatch):
+        j = _judge(monkeypatch, score=45, reason="Capped at 20: C1 German", cap=20, uncapped_score=70)
+        assert (j["score"], j["cap"]) == (20, 20) and "cap_kind" not in j
+        assert scorer.SCORE_CHECKS["cap_no_kind"] == 1 and scorer.SCORE_CHECKS["capped"] == 1
+
+    def test_a_kind_outside_the_list_is_held_like_a_cap_without_a_kind(self, monkeypatch):
+        j = _judge(monkeypatch, score=45, reason="Capped at 20", cap=20, cap_kind="commute", uncapped_score=70)
+        assert j["score"] == 20 and not j.get("cap_refused")
+        assert scorer.SCORE_CHECKS["cap_no_kind"] == 1
+
+    def test_a_made_up_cap_value_of_the_place_kind_is_refused_too(self, monkeypatch):
+        j = _judge(monkeypatch, score=42, reason="Capped for Bremen", cap=42, cap_kind="place", uncapped_score=70)
+        assert j["score"] == 70 and "cap" not in j
+
+    @pytest.mark.parametrize("entry", [
+        {"score": 30, "cap": "15", "cap_kind": "place", "uncapped_score": "80"},
+        {"score": 30, "cap": None, "cap_kind": None, "uncapped_score": None},
+        {"score": 30, "cap": 15.0, "cap_kind": 7, "uncapped_score": 80.5},
+        {"score": 30, "cap": True, "cap_kind": ["place"], "uncapped_score": False},
+        {"score": 30, "cap_kind": "place", "uncapped_score": -5},
+    ])
+    def test_values_of_the_wrong_type_neither_crash_nor_lower_the_score(self, monkeypatch, entry):
+        j = _judge(monkeypatch, reason="Tier 2", **entry)
+        assert j["score"] == 30 and j["reason"].startswith("Tier 2")
+
+    def test_a_score_without_the_cap_above_100_counts_as_100(self, monkeypatch):
+        j = _judge(monkeypatch, score=15, reason="Capped at 15: Hamburg", cap=15, cap_kind="place",
+                   uncapped_score=130)
+        assert j["score"] == 100 and j["uncapped_score"] == 130
+
+    def test_a_new_verdict_replaces_the_cap_fields_of_an_earlier_one(self, monkeypatch):
+        j = _judge(monkeypatch, score=15, reason="Capped at 15: Hamburg", cap=15, cap_kind="place",
+                   uncapped_score=80)
+        monkeypatch.setattr(scorer, "client", _Model(lambda t: _answer([{"index": 0, "score": 66, "reason": "Tier 1"}])))
+        scorer._score_batch([j])
+        assert (j["score"], j["reason"]) == (66, "Tier 1")
+        assert not any(k in j for k in ("cap", "cap_kind", "uncapped_score", "cap_refused", "_score_before_cap"))
+
+
+# -- 2. a German cap needs a German demand in the ad -------------------------------------
+PORSCHE = ("Praktikum Quantitatives Risikomanagement (m/w/d). Du unterstützt statistische Analysen und "
+           "Machine-Learning-Modelle in R und Python. Dein Profil: Studium der Data Science, Statistik oder "
+           "Mathematik. Sehr gute Englischkenntnisse. Erfahrung in der Modellierung ist ein Plus. Hybrid.")
+
+
+class TestAGermanCapNeedsAGermanDemand:
+    def test_the_porsche_internship_keeps_its_score_without_the_cap(self, monkeypatch, b1):
+        j = _judge(monkeypatch, _ad(title="Praktikum Quantitatives Risikomanagement", desc=PORSCHE,
+                                    location="Bietigheim-Bissingen"),
+                   score=20, reason="Capped at 20: requires very good German (C1)", cap=20, cap_kind="german",
+                   uncapped_score=72)
+        assert j["score"] == 72 and j["cap_refused"] is True
+        assert "German cap was not applied" in j["reason"]
+
+    def test_a_german_cap_with_a_german_demand_in_the_ad_is_held(self, monkeypatch, b1):
+        j = _judge(monkeypatch, _ad(desc="Python and SQL. Fluent German is required for client work."),
+                   score=45, reason="Capped at 20: fluent German required", cap=20, cap_kind="german",
+                   uncapped_score=75)
+        assert j["score"] == 20 and not j.get("cap_refused")
+
+    def test_the_title_counts_as_part_of_the_ad(self, monkeypatch, b1):
+        j = _judge(monkeypatch, _ad(title="Werkstudent Data Analytics (fließend Deutsch)"),
+                   score=45, reason="Capped at 20: fluent German", cap=20, cap_kind="german", uncapped_score=75)
+        assert j["score"] == 20
+
+    def test_the_check_follows_the_candidates_level(self, monkeypatch):
+        monkeypatch.setitem(scorer.CANDIDATE_FACTS, "german_level", "C1")
+        j = _judge(monkeypatch, _ad(desc="Python and SQL. Fluent German is required."),
+                   score=20, reason="Capped at 20: fluent German", cap=20, cap_kind="german", uncapped_score=75)
+        assert j["score"] == 75
+
+
+class TestTheBatchRouteAndTheArchive:
+    def test_the_batch_route_refuses_a_place_cap_too(self, monkeypatch):
+        g0 = [_ad(i) for i in range(3)]
+        entries = [{"index": 0, "score": 15, "reason": "Capped at 15: Hamburg", "cap": 15, "cap_kind": "place",
+                    "uncapped_score": 81},
+                   {"index": 1, "score": 45, "reason": "Capped at 20: 5 years", "cap": 20, "cap_kind": "experience",
+                    "uncapped_score": 60},
+                   {"index": 2, "score": 70, "reason": "Tier 1"}]
+
+        class _Batches:
+            def create(self, requests):
+                self.requests = requests
+                return NS(id="b1", processing_status="in_progress")
+
+            def retrieve(self, batch_id):
+                return NS(id=batch_id, processing_status="ended")
+
+            def results(self, batch_id):
+                yield NS(custom_id="g0", result=NS(type="succeeded", message=_answer(entries)))
+
+        model = _Model(lambda t: _answer([]))
+        model.messages.batches = _Batches()
+        monkeypatch.setattr(scorer, "client", model)
+        assert scorer._score_groups_via_batch_api([(g0, scorer.HAIKU_MODEL, "p")]) is True
+        assert [j["score"] for j in g0] == [81, 20, 70]
+        assert model.calls == []
+
+    def test_the_saved_row_keeps_the_models_numbers_and_why(self, monkeypatch):
+        refused = _judge(monkeypatch, _ad(0, title="Praktikum Informatik - Computer Vision", location="Damme"),
+                         score=15, reason="Capped at 15: Damme is not commutable", cap=15, cap_kind="place",
+                         uncapped_score=80)
+        held = _judge(monkeypatch, _ad(1), score=45, reason="Capped at 20: 5 years", cap=20,
+                      cap_kind="experience", uncapped_score=70)
+        plain = dict(_ad(2), score=60, reason="Tier 1", disqualified_category="")
+        rule = dict(_ad(3), score=0, reason="[Pre-screened] Wrong domain", disqualified_category="wrong_domain")
+        monkeypatch.setattr(main, "score_jobs", lambda js: js)
+        monkeypatch.setattr(main, "_RUN_AUDIT", [])
+        main.node_score({"new_jobs": [refused, held, plain, rule]})
+        files = {}
+        monkeypatch.setattr(main.storage, "read_text", lambda name: files.get(name))
+        monkeypatch.setattr(main.storage, "write_text", lambda name, text: files.__setitem__(name, text))
+        main._archive_scored([refused, held, plain, rule])
+        (text,) = files.values()
+        rows = [json.loads(line) for line in text.splitlines()]
+        keys = ("score", "model_score", "cap", "cap_kind", "uncapped_score", "cap_refused")
+        assert [tuple(r[k] for k in keys) for r in rows] == [
+            (80, 15, 15, "place", 80, True),
+            (20, 45, 20, "experience", 70, False),
+            (60, 60, None, None, None, False),
+            (0, None, None, None, None, False),
+        ]
+
+    def test_the_counters_reach_the_run_statistics(self):
+        assert {"cap_refused", "cap_refused_kept", "cap_no_kind"} <= set(scorer.SCORE_CHECKS)
+
+
+# -- the prompt ------------------------------------------------------------------------------
+class TestThePrompt:
+    prompt = scorer._system_prompt("profile")
+
+    def test_no_example_holds_a_german_city_against_an_ad(self):
+        examples = self.prompt.split("Examples of good reasons:")[1]
+        assert "not commutable" not in self.prompt
+        assert "Capped at 15: on-site Werkstudent in Hamburg" not in self.prompt
+        assert "anywhere in Germany" in examples                 # the example that replaced it
+        for line in examples.splitlines():
+            if line.startswith('- "Capped'):
+                assert not re.search(r"Hamburg|Munich|Berlin|Bremen|Stuttgart|commut", line), line
+
+    def test_the_domain_cap_needs_the_ad_to_require_the_domain(self):
+        line = next(ln for ln in self.prompt.splitlines() if "a domain" in ln and "AND requires" in ln)
+        assert "REQUIRES" in line and "not a plus" in line
+        assert "AI, ML or data work that only takes place in such a domain does not get this cap" in self.prompt
+
+    def test_first_experience_states_no_number_of_years(self):
+        caps = self.prompt.split("CAP AT 50")[1].split("TARGET ROLE LADDER")[0]
+        for wording in ('"erste Erfahrungen"', '"first experience"', '"initial experience"', '"idealerweise"'):
+            assert wording in caps
+        assert "states no number of years" in caps
+
+    def test_the_caps_of_the_prompt_are_unchanged(self):
+        assert {int(n) for n in re.findall(r"CAP AT (\d+)", self.prompt)} == set(scorer._HARD_CAPS)
