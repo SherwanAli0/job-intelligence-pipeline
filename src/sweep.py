@@ -106,13 +106,50 @@ def hours_unread(key: str, now: datetime | None = None) -> float:
 def window_hours(key: str, default_hours: int, now: datetime | None = None) -> int:
     """Hours to ask `key` for: everything since it was last read to its end,
     plus slack. The normal window when the search has no mark yet."""
-    covered = covered_until(key)
-    if covered is None:
+    return _window_since(covered_until(key), default_hours, now)
+
+
+def _window_since(since: datetime | None, default_hours, now: datetime | None) -> int:
+    if since is None:
         return _hours(default_hours)
-    hours = ((_aware(now) or run_start()) - covered).total_seconds() / 3600.0
+    hours = ((_aware(now) or run_start()) - since).total_seconds() / 3600.0
     if not math.isfinite(hours) or hours <= 0:
         return max(1, SLACK_HOURS)
     return int(min(MAX_HOURS, max(1, math.ceil(hours) + SLACK_HOURS)))
+
+
+# A search that may give up what a read could not reach (the LinkedIn lists,
+# 2026-12-01) keeps a second time with its mark: "from", the time its next
+# read starts from. A list that a read could read only in part is asked next
+# time for the hours since that read, not since its last complete read: asked
+# for the longer stretch, it brought back the same first cards every read
+# (LinkedIn's order is not by date) and never got further. "covered" keeps its
+# meaning, so the age in the warning and main._board_standing do not change.
+def _resume_from(mark: dict, start: datetime) -> datetime | None:
+    covered = _parse(mark.get("covered"))
+    if "from" in mark:
+        begun = _parse(mark.get("from"))
+    else:
+        # A mark written before 2026-12-01. "asked" after "covered" means its
+        # last read cut it short, and the reads of 25 November to 1 December
+        # cut the lists short after 200 cards each: that read read it in part.
+        asked = _parse(mark.get("asked"))
+        begun = asked if covered is not None and asked is not None and covered < asked < start else None
+    times = [t for t in (covered, begun) if t is not None]
+    return max(times) if times else None
+
+
+def resume_from(key: str) -> datetime | None:
+    """The time the next read of `key` starts from: its last complete read, or
+    the start of a later read that read it in part and gave up the rest."""
+    with _lock:
+        mark = dict(_marks.get(key) or {})
+    return _resume_from(mark, run_start())
+
+
+def window_hours_from(key: str, default_hours: int, now: datetime | None = None) -> int:
+    """Like window_hours, counted from resume_from(key)."""
+    return _window_since(resume_from(key), default_hours, now)
 
 
 def _hours(value, fallback: int = 24) -> int:
@@ -125,7 +162,10 @@ def _hours(value, fallback: int = 24) -> int:
 
 
 def record(key: str, complete: bool, asked_hours: int, why: str = "", **numbers) -> None:
-    """Outcome of one search in this run. `complete` means: read as far as planned."""
+    """Outcome of one search in this run. `complete` means: read as far as planned.
+    `restart` (True or False, given only for a search that keeps "from"): True
+    when the read gave up what it could not reach, so the next read starts from
+    this run's start."""
     with _lock:
         _outcomes[key] = {"complete": bool(complete), "hours": _hours(asked_hours),
                           "why": str(why)[:60], **numbers}
@@ -182,12 +222,21 @@ def _save() -> None:
             return                      # no search reported: nothing has changed
         for key, row in _outcomes.items():
             mark = _marks.setdefault(key, {})
+            begun = _resume_from(mark, start) if "restart" in row else None
             if row["complete"]:
                 mark["covered"] = stamp
             elif _parse(mark.get("covered")) is None:
                 # First try, not finished: the stretch it could not cover
                 # starts where its window started.
                 mark["covered"] = (start - timedelta(hours=row["hours"])).isoformat(timespec="seconds")
+            if "restart" in row:
+                if row["complete"] or row["restart"]:
+                    mark["from"] = stamp
+                else:
+                    # Read too little to give anything up: it keeps its stretch.
+                    begun = begun or _parse(mark.get("covered"))
+                    if begun is not None:
+                        mark["from"] = begun.isoformat(timespec="seconds")
             mark["asked"] = stamp
             if row["complete"]:
                 for name in KEPT_NUMBERS:

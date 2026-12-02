@@ -33,6 +33,7 @@ def _clean_state(monkeypatch, tmp_path):
     monkeypatch.setattr(li_inbox, "INBOX_FILE", str(tmp_path / "linkedin_inbox.jsonl"))
     monkeypatch.setattr(config, "_SOURCE_HOURS_OVERRIDE", None)
     monkeypatch.delenv("JOBHUNTER_LINKEDIN_LANE", raising=False)
+    monkeypatch.delenv("JOBHUNTER_LINKEDIN_SHARE", raising=False)
     monkeypatch.delenv("JOBHUNTER_SOURCE_WINDOW", raising=False)
     sweep.begin(NOW)
     scrapers._ABANDONED.clear()
@@ -322,9 +323,12 @@ def lane(monkeypatch):
 
 # -- the order in which the requests are spent -----------------------------------
 class TestTheOrderOfTheSearches:
-    def test_nrw_lists_first_then_germany_lists_then_each_keyword_search_to_its_end(self, lane):
+    def test_nrw_lists_first_then_germany_lists_then_each_keyword_search_to_its_end(self, lane, monkeypatch):
         # Until 24 November 2026 every keyword search got its first page before
         # any got a second; LinkedIn's allowance ran out on the first pages.
+        # Since 1 December 2026 the lists and the keyword searches take turns
+        # (test_fixes_1201_linkedin.py); this order is what the switch restores.
+        monkeypatch.setenv("JOBHUNTER_LINKEDIN_SHARE", "off")
         l = lane(fake=FakeLinkedIn(default=12), nrw_only=("Junior",),
                  queries=("Werkstudent Data Science", "Junior Data Scientist Germany"))
         jobs = l.run()
