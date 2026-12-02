@@ -236,6 +236,11 @@ CAUTIOUS = [
     [("Werkstudent (m/w/d)", "Acme GmbH", "Köln, Germany"), ("Working Student (m/f/d)", "Acme GmbH", "Köln, Germany")],
     # "Mobile" at the end of a title is the apps, not the way of working.
     [("Software Engineer - Mobile", "Acme GmbH", "Köln, Germany"), ("Software Engineer", "Acme GmbH", "Köln, Germany")],
+    # A staffing agency advertises many clients' jobs under its own name.
+    [("Werkstudent Data Analytics (m/w/d) - Köln", "Randstad Deutschland", "Köln, Germany"),
+     ("Working Student Data Analytics (m/f/d) - München", "Randstad Deutschland", "München, Germany")],
+    [("IT Onsite Support (m/w/d) - Bonn", "Herrmann Personal", "Bonn, Germany"),
+     ("IT Onsite Support (m/w/d) - Köln", "Herrmann Personal", "Köln, Germany")],
 ]
 
 

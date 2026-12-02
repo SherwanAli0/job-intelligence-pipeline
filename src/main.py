@@ -323,10 +323,23 @@ _NOT_AN_ACRONYM = frozenset({
 # are two employers. (The loose key, which tier 1 still includes, keeps
 # "german" alone, so it joins nothing less than before.)
 _COUNTRY_FIRST_WORD = frozenset({"german", "european", "europäische", "europäisches", "international"})
+# A staffing agency or a job platform advertises its clients' jobs under its
+# own name (the week to 1 December had Randstad, Akkodis, Michael Page, Hays,
+# Brunel, Haystack): one title at two sites is often two clients. Only the
+# loose key joins their ads, as before.
+_RE_STAFFING_AGENCY = re.compile(
+    r"randstad|adecco|manpower|\bhays\b|robert\s*half|michael\s*page|page\s*personnel|akkodis|brunel|"
+    r"amadeus\s*fire|\bgulp\b|orizon|experis|\bmodis\b|grafton|kelly\s*services|trenkwalder|tempton|"
+    r"haystack|personal(?:dienst|service|vermittlung|beratung|berater|management|leasing|partner)|"
+    r"\bpersonal\b|zeitarbeit|arbeitnehmer(?:ü|ue)berlassung|recruit|staffing|headhunt",
+    re.IGNORECASE)
 
 
 def _company_ids(company: str, source: str = "") -> tuple[frozenset, frozenset]:
-    """(the leading-word names tier 1 knows an employer by, its acronyms)."""
+    """(the leading-word names tier 1 knows an employer by, its acronyms);
+    none for a staffing agency."""
+    if _RE_STAFFING_AGENCY.search(company or ""):
+        return frozenset(), frozenset()
     toks = re.findall(r"[a-z0-9äöüß]+", _normalize_company(company))
     names = set()
     if toks:
