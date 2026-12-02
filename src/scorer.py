@@ -196,7 +196,7 @@ SCORE_BATCH_MEANS: list = []
 #   cut_off       answers that stopped at SCORE_MAX_TOKENS
 #   asked_again   extra requests for halves of a group or for left-out jobs
 #   capped        scores lowered to the cap the model named in its answer
-#                 (since 2026-12-02 only when its reason says that cap applied)
+#                 (by default since 2026-12-02 only when its reason says that cap applied)
 #   cap_mismatch  reasons saying a cap applied below the score, with no cap field (kept)
 #   cap_ignored   cap fields outside the prompt's caps (not applied)
 # 2026-12-02 (_check_cap):
