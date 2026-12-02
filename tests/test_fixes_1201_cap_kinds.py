@@ -36,7 +36,8 @@ import scrapers
 
 @pytest.fixture
 def b1(monkeypatch):
-    """The owner's German level (the example profile of the tests says A2)."""
+    """A German level of B1, as the other German-check tests use (the example
+    profile of the tests says A2)."""
     monkeypatch.setitem(scorer.CANDIDATE_FACTS, "german_level", "B1 (B2 in progress)")
 
 

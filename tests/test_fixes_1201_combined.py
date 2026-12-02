@@ -387,8 +387,8 @@ class TestAShortWebRowKeptAsTheEnglishCopy:
 # -- the saved rows -------------------------------------------------------------------------------
 class TestTheSavedRowsKeepTheirOldFields:
     """Several fixes add fields to the saved rows. The fields that existed
-    before keep their names and types: the owner's database loader reads them
-    (scored and postings archives, the shown log, run_stats)."""
+    before keep their names and types, for whatever reads the saved files
+    (track.py, and any loader of the archives, the shown log and run_stats)."""
 
     def test_one_run_saves_every_file_with_old_and_new_fields(self, monkeypatch, files, no_kits):
         import metrics

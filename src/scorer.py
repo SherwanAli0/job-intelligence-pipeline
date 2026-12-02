@@ -200,7 +200,7 @@ SCORE_BATCH_MEANS: list = []
 #   cap_ignored   cap fields outside the prompt's caps (not applied)
 # 2026-12-02 (_check_cap):
 #   cap_refused       caps not applied for their kind: a place in Germany, or
-#                     German with no German demand above his level in the ad
+#                     German with no German demand above the candidate's level
 #   cap_refused_kept  of those, the score stayed: the answer gave no higher
 #                     score without the cap
 #   cap_no_kind       caps applied although the answer named no kind of the list
@@ -248,7 +248,7 @@ _BATCH_TIMEOUT_SECONDS = int(os.environ.get("BATCH_TIMEOUT_SECONDS", "5400"))  #
 # the week to 1 December 2026 the model held a German city against 14 ads in
 # scope although the filters decide the place before it sees an ad. The code
 # reads the kind and does not apply two of them (_cap_refused_why): "place"
-# never, and "german" when the German check finds no demand above his level.
+# never, and "german" when the German check finds no demand above the candidate's level.
 # A role outside Germany is "work_authorization", which is applied.
 _CAP_KINDS = ("work_authorization", "employment_form", "german", "experience", "seniority", "degree",
               "domain", "research", "stack", "off_target", "place", "other")
@@ -715,11 +715,11 @@ _GERMAN_B2_PHRASES = ("gute deutschkenntnisse",)
 # pre-screens were wrong, all through the phrase list:
 #   "Fluency in German desirable"                     (Compass Lexecon)
 #   "German native-level skills are highly welcome"   (E.CA Economics)
-#   "Very good German skills (minimum B1)"            (BMW; B1 is his level)
+#   "Very good German skills (minimum B1)"            (BMW; at most the candidate's level)
 #   "Fluent English required (minimum C1 level). German language skills are a
 #   plus"                                             (WMF, Groupe SEB; English's C1)
 # A hit now stands unless the words around it show that it is no demand above
-# his level. JOBHUNTER_GERMAN_PHRASES=old restores the phrase list as it was.
+# the candidate's level. JOBHUNTER_GERMAN_PHRASES=old restores the phrase list as it was.
 #
 # Phrases that name no language ("c1 level"): set aside when the level reader
 # gives that very level to another language ("Fluent English required (minimum
@@ -800,7 +800,7 @@ def _phrase_hit_stands(d_low: str, text, start: int, end: int, phrase: str, cand
     demands = [d for d in evidence.language_demands(near) if d["lang"] == "german"]
     if not demands or any(not d["soft"] and d["rank"] > candidate for d in demands):
         return True
-    # Every reading is a plus or at most his level. Without capital letters a
+    # Every reading is a plus or at most the candidate's level. Without capital letters a
     # "plus" may be the heading of the next item, so only the level counts then.
     return not spelled and any(d["soft"] for d in demands)
 
@@ -813,7 +813,7 @@ def _candidate_german_rank() -> int:
 
 
 # -- German demands in wordings the phrase list did not know (2026-12-02) --------
-# Real demands for German above his level in the week to 1 December 2026 that
+# Real demands for German above the candidate's level in the week to 1 December 2026 that
 # neither the phrase list nor the level reader could read. Since the same day a
 # German cap of the model is refused when this check finds no demand, so such
 # an ad would be scored as if German were not asked for:
@@ -874,7 +874,7 @@ def _phrase_spared(d_low: str, text, start: int, end: int, phrase: str, candidat
         return True                     # soft requirement - don't disqualify on this match
     if evidence.german_or_english(d_low, start, end):
         return True                     # "very good German or English": English is enough
-    # a plus, at most his level, or another language's level (2026-12-02)
+    # a plus, at most the candidate's level, or another language's level (2026-12-02)
     return _german_phrases_read_again() and not _phrase_hit_stands(d_low, text, start, end, phrase, candidate)
 
 
@@ -1458,11 +1458,11 @@ _REFUSED_WHY = {
 
 def _cap_refused_why(j: dict, kind) -> str:
     """Why a cap of this kind is not applied to job j, or "" when it is
-    (2026-12-02). A place cap never is: on-site roles outside his area are
+    (2026-12-02). A place cap never is: on-site roles outside the candidate's area are
     removed before the model sees an ad, and a role outside Germany is the
     work_authorization kind. A German cap needs the German check
     (_requires_fluent_german, right in 25 of 25 wanted-looking pre-screens in
-    the week to 1 December) to find a demand above his level in the title or
+    the week to 1 December) to find a demand above the candidate's level in the title or
     text: Porsche Financial Services got 20 for "Sehr gute Englischkenntnisse"."""
     if not _cap_refusal_on():
         return ""
