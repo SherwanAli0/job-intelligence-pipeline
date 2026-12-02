@@ -196,7 +196,8 @@ SCORE_BATCH_MEANS: list = []
 #   cut_off       answers that stopped at SCORE_MAX_TOKENS
 #   asked_again   extra requests for halves of a group or for left-out jobs
 #   capped        scores lowered to the cap the model named in its answer
-#   cap_mismatch  reasons naming a cap below the score, with no cap field (kept)
+#                 (since 2026-12-02 only when its reason says that cap applied)
+#   cap_mismatch  reasons saying a cap applied below the score, with no cap field (kept)
 #   cap_ignored   cap fields outside the prompt's caps (not applied)
 # 2026-12-02 (_check_cap):
 #   cap_refused       caps not applied for their kind: a place in Germany, or
@@ -204,9 +205,12 @@ SCORE_BATCH_MEANS: list = []
 #   cap_refused_kept  of those, the score stayed: the answer gave no higher
 #                     score without the cap
 #   cap_no_kind       caps applied although the answer named no kind of the list
+#   cap_unconfirmed   cap fields below the score whose reason does not say that
+#                     cap applied (kept)
 SCORE_CHECKS: dict = {"unscored": 0, "left_out": 0, "cut_off": 0, "asked_again": 0,
                       "capped": 0, "cap_mismatch": 0, "cap_ignored": 0,
-                      "cap_refused": 0, "cap_refused_kept": 0, "cap_no_kind": 0}
+                      "cap_refused": 0, "cap_refused_kept": 0, "cap_no_kind": 0,
+                      "cap_unconfirmed": 0}
 
 # Two-stage scoring (budget mode):
 #   Stage 2 - Haiku scores everything that survives the pre-screen (cheap bulk)
@@ -268,7 +272,8 @@ _SCORE_SCHEMA = {
                     "missing_keywords": {"type": "array", "items": {"type": "string"}},
                     "cv_hint": {"type": "string"},
                     # The lowest hard cap that applied, left out when none did
-                    # (2026-12-01): _check_cap holds the score to it.
+                    # (2026-12-01): _check_cap holds the score to it when the
+                    # reason says it applied too (2026-12-02).
                     "cap": {"type": "integer"},
                     # What that cap is about, and the score without it
                     # (2026-12-02): _check_cap does not apply a place cap, nor
@@ -1349,7 +1354,7 @@ OUTPUT FORMAT
 Return ONLY a valid JSON array. No preamble, no markdown fences, no commentary.
 Each entry MUST have: {{"index": N, "score": 0-100, "reason": "ONE concrete sentence: identify the cap that applied OR the tier match, and the single biggest factor."}}
 
-When a hard cap applied (the HARD CAPS above, the off-target cap at 25 and the work-authorization limit of 15 included), ALSO include "cap": the LOWEST cap that applied, as a number: 15, 20, 25, 35 or 50. Leave "cap" out when no cap applied. If your reason names a cap, "cap" MUST be set, and "score" must not be above it.
+When a hard cap applied (the HARD CAPS above, the off-target cap at 25 and the work-authorization limit of 15 included), ALSO include "cap": the LOWEST cap that applied, as a number: 15, 20, 25, 35 or 50. Leave "cap" out when no cap applied. If your reason names a cap, "cap" MUST be set, and "score" must not be above it. Set "cap" only for a cap that actually limited your score, never for one you considered and rejected.
 With "cap", ALSO include "cap_kind", what that cap is about, one of: {_CAP_KIND_LIST} ("work_authorization" for a place of work or a work permit outside Germany, "place" for a place in Germany); and "uncapped_score", the score the job would get without that cap (any other cap still holds).
 
 For any job you score >= 55, ALSO include two tailoring fields (omit them for lower scores):
@@ -1415,30 +1420,104 @@ def _build_prompt(batch: list[dict]) -> str:
 # A "cap" field with any other value is not applied: a cap the model made up
 # must not lower a job (2026-12-01).
 _HARD_CAPS = (15, 20, 25, 35, 50)
-# A cap named in the words of a reason: "Capped at 20", "domain cap 20
-# applies", "cap of 35", "the 50 cap". Only counted, never applied: a misread
-# such as "would be capped at 20 if ..." must not drop a good job.
-_RE_CAP_IN_WORDS = re.compile(r"\bcap(?:s|ped)?\s*(?:at|of|to|=|:)?\s*(\d{1,3})\b|\b(\d{1,3})[\s-]*cap\b",
-                              re.IGNORECASE)
+# A cap named in the words of a reason, with its number: "Capped at 20",
+# "capped to 35", "cap of 35", "CAP AT 50", "domain cap 20 applies", "cap
+# applies at 50", "the 50 cap", "capped at 0-15" (the top of the range). A
+# number of hours, years or percent is no cap ("capped at 20 hours"), and in
+# "Tier 2 cap 35" the cap is 35. Whether the words say the cap applied is
+# read around it (_cap_taken_back, 2026-12-02).
+_RE_CAP_IN_WORDS = re.compile(
+    r"\bcap(?:s|ped)?(?:\s+appl(?:ies|ied))?\s*(?:at|of|to|=|:)?\s*(?:0\s*(?:-|–|to)\s*)?(\d{1,3})\b"
+    r"(?!\s*(?:h\b|hrs?\b|hours?\b|stunden|std\b|per\s+week|/\s*w|%|percent|years?\b|yrs?\b|months?\b"
+    r"|weeks?\b|days?\b|eur|€))"
+    r"|\b(\d{1,3})[\s-]*cap\b(?!\s*(?:at|of|to|=|:)?\s*\d)",
+    re.IGNORECASE)
+# Words that take a cap named in a reason back (2026-12-02). In front of it, in
+# its own clause: "no 35 cap", "not capped at 20", "without the 50 cap", "would
+# be capped at 20", "likely capped at 50", "avoids the 35 cap". Right behind
+# it: "capped at 20 if ...", "cap 35 does not apply", "the 50 cap (2 years) is
+# not met". "Boosts cannot lift it past the 25 cap" holds the cap.
+_RE_CAP_DENIED_BEFORE = re.compile(
+    r"\b(?:no|not|never|nor|neither|without|would|could|should|might|may|if|unless|otherwise|likely|"
+    r"unlikely|possibly|potentially|perhaps|maybe|probably|avoid(?:s|ed|ing)?|instead|rather)\b"
+    r"|(?<!ca)n['’]t\b"
+    r"|\bcan(?:not|\s+not|['’]t)\b(?!\s+(?:lift|exceed|raise|push|bring|move|take|get|go)\b)",
+    re.IGNORECASE)
+_RE_CAP_DENIED_AFTER = re.compile(
+    r"^\W*(?:(?:only|just|also|then|here|still|is|was|were|be|been|does|do|did|has|have|had|applies|"
+    r"applied|apply)\s+){0,3}(?:if|unless|would|could|should|might|cannot|never|\w*n['’]t|n/a|"
+    r"avoided|waived|lifted|removed|rejected|ruled\s+out|considered|irrelevant|inapplicable|"
+    r"not\s+(?:\w+\s+)?(?:appl\w*|trigger\w*|met|hold\w*|relevant|binding|used|reached|hit))\b"
+    r"|\b(?:not|n['’]t|never)\s+(?:be\s+|been\s+)?(?:appl\w*|trigger\w*)\b",
+    re.IGNORECASE)
+# Behind a colon only these take a cap back: "the 50 cap: n/a".
+_RE_CAP_DENIED_AFTER_COLON = re.compile(
+    r"\s*:\s*(?:n/a|not\s+(?:appl\w*|trigger\w*|met|relevant)|does\s+not\s+apply|doesn['’]t\s+apply)\b",
+    re.IGNORECASE)
+# Where the clause of a named cap ends ("Capped at 50: no data component" says
+# why; the "no" there takes nothing back), and the brackets read on their own.
+_RE_CLAUSE_END = re.compile(r"[.;:!?\n→—–]|\s-\s")
+_RE_CLAUSE_TURN = re.compile(r"[()\[\]]|\b(?:but|however)\b", re.IGNORECASE)
+_RE_BRACKETED = re.compile(r"\([^()\[\]]*\)|\[[^()\[\]]*\]")
+_RE_FIRST_BRACKET = re.compile(r"\s*[(\[]([^()\[\]]*)[)\]]")
 
 
-def _cap_enforced() -> bool:
-    """JOBHUNTER_SCORE_CAP=off: a score above the cap the model named is not
-    lowered to it; the cap is still recorded. A refused cap (a place, or German
-    without a demand in the ad) still gives the score without it when that is
-    higher: JOBHUNTER_SCORE_CAP_REFUSE=off stops that (2026-12-02)."""
-    return os.environ.get("JOBHUNTER_SCORE_CAP", "on").strip().lower() != "off"
+def _cap_rule() -> str:
+    """How a cap the answer names in its "cap" field is held
+    (JOBHUNTER_SCORE_CAP, 2026-12-02):
+      agree  (the default, and any value other than the two below) a score
+             above the cap is lowered to it only when the reason also says in
+             words that this cap applied
+      field  the cap field alone lowers the score, as from 2026-12-01
+      off    the score is never lowered; the cap is still recorded
+    A refused cap (a place, or German without a demand in the ad) still gives
+    the score without it when that is higher, whatever the rule:
+    JOBHUNTER_SCORE_CAP_REFUSE=off stops that."""
+    value = os.environ.get("JOBHUNTER_SCORE_CAP", "agree").strip().lower()
+    return value if value in ("field", "off") else "agree"
 
 
 def _is_int(value) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
-def _cap_named_in_words(reason: str):
-    """The lowest cap a reason names in words, or None."""
-    named = [int(a or b) for a, b in _RE_CAP_IN_WORDS.findall(reason or "")]
-    named = [n for n in named if 0 < n < 100]
-    return min(named) if named else None
+def _cap_taken_back(before: str, after: str) -> bool:
+    """Whether the words around a cap named in a reason take it back
+    (2026-12-02), so that the reason does not say the cap applied. In doubt
+    a cap counts as taken back: the score then stays as the model gave it."""
+    # In front: the cap's own clause from the last bracket, "but" or "however"
+    # on ("Tier 3 (software without data, 60) capped at 50"), its last 8 words.
+    cut = max([0] + [m.end() for m in _RE_CLAUSE_END.finditer(before)]
+              + [m.end() for m in _RE_CLAUSE_TURN.finditer(before)])
+    if _RE_CAP_DENIED_BEFORE.search(" ".join(before[cut:].split()[-8:])):
+        return True
+    # Behind: a question mark, a denial behind a colon, a bracket right after
+    # the cap on its own ("the 50 cap (not triggered)"), the rest of the clause.
+    if after.lstrip().startswith("?") or _RE_CAP_DENIED_AFTER_COLON.match(after):
+        return True
+    first = _RE_FIRST_BRACKET.match(after)
+    if first:
+        if _RE_CAP_DENIED_AFTER.search(first.group(1)):
+            return True
+        after = after[first.end():]
+    after = _RE_CLAUSE_END.split(_RE_BRACKETED.sub(" ", after), maxsplit=1)[0]
+    after = re.split(r"[,()\[\]]", after, maxsplit=1)[0]     # "capped at 20, not 35" holds 20
+    return bool(_RE_CAP_DENIED_AFTER.search(after))
+
+
+def _caps_named_in_words(reason) -> frozenset:
+    """The prompt's caps a reason says in words applied (2026-12-02):
+    "Capped at 20: requires C1 German", "domain cap 20 applies", "CAP AT 50".
+    A cap the words take back is not among them ("would be capped at 20 if
+    ...", "no 35 cap", "the 50 cap does not apply"), nor a number that the
+    reason names once as applied and once taken back."""
+    text = reason if isinstance(reason, str) else ""
+    said, taken_back = set(), set()
+    for m in _RE_CAP_IN_WORDS.finditer(text):
+        n = int(m.group(1) or m.group(2))
+        if n in _HARD_CAPS:
+            (taken_back if _cap_taken_back(text[:m.start()], text[m.end():]) else said).add(n)
+    return frozenset(said - taken_back)
 
 
 def _cap_refusal_on() -> bool:
@@ -1508,9 +1587,19 @@ def _check_cap(j: dict, score, reason: str, cap, kind=None, uncapped=None):
 
     Since 2026-12-02 the answer also names what the cap is about (`kind`) and
     the score without it (`uncapped`); both are kept on the job. A cap of a
-    kind the code does not apply (_cap_refused_why) goes to _refuse_cap. A cap
-    without a kind from the list is held as before and counted."""
+    kind the code does not apply (_cap_refused_why) goes to _refuse_cap, which
+    never lowers a score. A cap without a kind from the list is held and counted.
+
+    The cap field alone is not enough (calibration run of 2026-12-02): the
+    model also fills it with a cap it considered and set aside, and two good
+    jobs were lowered from 72 to 35 and from 82 to 50 although their reasons
+    did not say that a cap applied. By default a score is lowered only when
+    the reason also says in words that this cap applied, with the same number
+    (_caps_named_in_words); a cap field without such words keeps the score and
+    is counted (cap_unconfirmed), words without a cap field too (cap_mismatch).
+    JOBHUNTER_SCORE_CAP chooses the rule (_cap_rule)."""
     title = (j.get("title") or "")[:70]
+    reason = reason if isinstance(reason, str) else ""
     kind = kind.strip().lower()[:30] if isinstance(kind, str) and kind.strip() else None
     if kind:
         j["cap_kind"] = kind
@@ -1523,21 +1612,29 @@ def _check_cap(j: dict, score, reason: str, cap, kind=None, uncapped=None):
         j["cap"] = cap
         if kind not in _CAP_KINDS:
             SCORE_CHECKS["cap_no_kind"] += 1
-        if _is_int(score) and score > cap and _cap_enforced():
-            print(f"  [Scorer] score {score} lowered to {cap}, the cap the model named: "
-                  f"{title} | {reason[:120]}")
+        rule = _cap_rule()
+        if rule == "off" or not (_is_int(score) and score > cap):
+            return score
+        said = _caps_named_in_words(reason)
+        if rule == "field" or cap in said:
+            print(f"  [Scorer] score {score} lowered to {cap}, the cap the model named"
+                  f"{' and its reason says applied' if cap in said else ''}: {title} | {reason[:120]}")
             j["_score_before_cap"] = score
             SCORE_CHECKS["capped"] += 1
             return cap
+        SCORE_CHECKS["cap_unconfirmed"] += 1
+        other = f"; it says {', '.join(str(n) for n in sorted(said))} applied" if said else ""
+        print(f"  [Scorer] the answer names cap {cap} below its score {score}, but its reason does not "
+              f"say that cap applied{other} (score kept): {title} | {reason[:120]}")
         return score
     if cap is not None:
         SCORE_CHECKS["cap_ignored"] += 1
         print(f"  [Scorer] cap {str(cap)[:12]} is not one of the prompt's caps, not applied: {title}")
-    named = _cap_named_in_words(reason)
-    if named is not None and _is_int(score) and score > named:
+    said = _caps_named_in_words(reason)
+    if said and _is_int(score) and score > min(said):
         SCORE_CHECKS["cap_mismatch"] += 1
-        print(f"  [Scorer] the reason names a cap of {named} but the score is {score} and the answer "
-              f"set no cap field (score kept): {title} | {reason[:120]}")
+        print(f"  [Scorer] the reason says a cap of {min(said)} applied but the score is {score} and the "
+              f"answer set no usable cap field (score kept): {title} | {reason[:120]}")
     return score
 
 

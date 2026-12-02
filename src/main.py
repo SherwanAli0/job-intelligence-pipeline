@@ -4511,7 +4511,8 @@ def node_persist(state: dict) -> dict:
             # What went wrong or was corrected while scoring (scorer.SCORE_CHECKS,
             # 2026-12-01): jobs left without a score, jobs an answer left out,
             # answers cut off, extra requests, scores lowered to the model's own
-            # cap, and caps named only in words or outside the prompt's caps.
+            # cap, and caps named only in the cap field (2026-12-02), only in
+            # words or outside the prompt's caps.
             "scoring": dict(getattr(_sc, "SCORE_CHECKS", {})),
             "tokens": {k: v for k, v in token_usage.items() if k != "by_model"},
         })

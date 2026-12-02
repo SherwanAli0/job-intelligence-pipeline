@@ -201,7 +201,7 @@ the repository.
 | [handler.py](src/handler.py) / [storage.py](src/storage.py) | AWS entrypoint, S3 state and the overlap claim guard |
 | [secrets_loader.py](src/secrets_loader.py) / [metrics.py](src/metrics.py) | SSM secrets into the environment; optional CloudWatch metrics |
 | [robots.py](src/robots.py) / [robots_audit.py](src/robots_audit.py) | robots.txt rules every scraper request is checked against, and the audit that lists what they do not allow |
-| [tests/](tests/) | 3,124 offline tests (`pytest --collect-only -q`, 2026-12-02), run on every push to `main` and every pull request |
+| [tests/](tests/) | 3,337 offline tests (`pytest --collect-only -q`, 2026-12-02), run on every push to `main` and every pull request |
 | [data/](data/) | The two state files the rollback workflow commits: a snapshot from July 2026, production state lives in S3 |
 | [examples/](examples/) | Fictional profile file that shows the schema of the private one |
 | [aws/](aws/) | Task, schedule and IAM definitions, and `run-now.ps1` for a manual run |
@@ -842,15 +842,22 @@ more than seven days before, and the wanted-looking ads found only on LinkedIn f
   ads a line saying German is not required, or that English is the working language, stood
   after character 1,500. This adds about 19,000 to 25,000 input tokens to a run, about a cent
   at batch prices.
-- **The model's own cap is held, and refused where the filters decide.** The answer may name
-  the cap it applied, what the cap is about and the score without it. A score above the named
-  cap is lowered to it: seven emailed jobs had scores above the cap their own reason named. A
-  cap for the place in Germany is never applied (the filters decide the place), and a cap for
-  German only when the German check finds a demand above the profile's level; then the score
-  without the cap is used, never a lower one, and the reason says so. The prompt's example
-  that capped an on-site Werkstudent in Hamburg is replaced by one that shows the internship
-  rule; a domain cap needs the domain as a requirement, and "erste Erfahrungen", "first
-  experience" or "idealerweise" state no number of years.
+- **The model's own cap is held when its reason says so, and refused where the filters
+  decide.** The answer may name the cap it applied, what the cap is about and the score without
+  it. A score above the named cap is lowered to it when the reason also says in words that this
+  cap applied ("Capped at 20: ...", "domain cap 20 applies"): seven emailed jobs had scores above
+  the cap their own reason named. The cap field alone is not enough: in the calibration run of
+  2 December the model also named caps it had considered and set aside, and two good jobs were
+  lowered from 72 to 35 and from 82 to 50. A cap field without such words, or such words
+  without the field, keep the model's score and are counted; words that take a cap back ("would
+  be capped at 20 if ...", "no 35 cap", "the cap does not apply") never count, and the prompt
+  asks for the field only when the cap limited the score. A cap for the place in Germany is
+  never applied (the filters decide the place), and a cap for German only when the German
+  check finds a demand above the profile's level; then the score without the cap is used,
+  never a lower one, and the reason says so. The prompt's example that capped an on-site
+  Werkstudent in Hamburg is replaced by one that shows the internship rule; a domain cap needs
+  the domain as a requirement, and "erste Erfahrungen", "first experience" or "idealerweise"
+  state no number of years.
 - **Unpaid.** "Unpaid" in a title, and "(Unpaid mandatory Internship)" with a word in between,
   now count; "unpaid leave" and "unpaid overtime" do not. Three of 951 judged ads change, all
   unpaid; one of them had been emailed with 62.
@@ -947,7 +954,7 @@ merged into it, so a readable copy of the job is one click away.
 | `JOBHUNTER_SCORE_REASK` | `off`: no second question in the run for jobs an answer left out and no halves (they are still retried by the next run) | on |
 | `JOBHUNTER_SCORE_MAX_TOKENS` | room for one answer, held to 1,000 to 16,000 | 4096 |
 | `JOBHUNTER_SNIPPET_CHARS` | characters of an ad the model sees, held to 500 to 20,000 (1500 is the old view) | 5000 |
-| `JOBHUNTER_SCORE_CAP` | `off`: a score above the cap the model named is not lowered (the cap is still recorded) | on |
+| `JOBHUNTER_SCORE_CAP` | when a score above the cap the model named is lowered: `agree` only when its reason says that cap applied; `field` on the cap field alone (the rule of 1 December); `off` never (the cap is still recorded) | agree |
 | `JOBHUNTER_SCORE_CAP_REFUSE` | `off`: caps for the place and for German without a demand are applied again | on |
 | `JOBHUNTER_UNPAID_RULE` | `narrow`: the unpaid check reads the ad text in the old word orders only | wide |
 | `JOBHUNTER_GERMAN_PHRASES` | `old`: a phrase-list hit decides alone, as before 2 December; the new wordings are left out too | read |
@@ -970,9 +977,12 @@ What the fixes cannot do:
 
 - **The model's answers.** An answer whose indexes are shifted gives jobs each other's
   verdicts, and nothing shows it. Whether the model fills the cap, its kind and the score
-  without it reliably is not known: a wrong cap lowers a job, and the score without a cap
-  comes from the model and may leave out another cap that still holds. The counters in
-  `run_stats.jsonl` (`scoring`) show both.
+  without it reliably is not known: a wrong cap still lowers a job when the reason names the
+  same wrong cap, a right cap leaves a job too high when the reason does not say it applied,
+  and the score without a cap comes from the model and may leave out another cap that still
+  holds. The reason is read in English wordings only, and in doubt the model's score stays.
+  The counters in `run_stats.jsonl` (`scoring`, among them `cap_unconfirmed` and
+  `cap_mismatch`) show these cases.
 - **LinkedIn from one address.** What a list cut short did not reach is not asked again:
   roughly 16 ads a day that only the lists would bring, an estimate. Each of the 112 keyword
   searches gets its turn about every 25 days and covers at most 48 hours and its first 200
@@ -995,7 +1005,7 @@ What the fixes cannot do:
   by hand, most of them not wanted. A removed board that comes back is not checked by
   anything. The missed-run limit has to follow the schedule.
 
-Measured in tests: 642 new tests in eight files, each first run against the code before its
+Measured in tests: 855 new tests in nine files, each first run against the code before its
 change: [tests/test_fixes_1201_scoring.py](tests/test_fixes_1201_scoring.py) (73, 59 failed
 there), [tests/test_fixes_1201_cap_kinds.py](tests/test_fixes_1201_cap_kinds.py) (94, 56),
 [tests/test_fixes_1201_linkedin.py](tests/test_fixes_1201_linkedin.py) (76, 61),
@@ -1003,13 +1013,14 @@ there), [tests/test_fixes_1201_cap_kinds.py](tests/test_fixes_1201_cap_kinds.py)
 [tests/test_fixes_1201_rows_and_boards.py](tests/test_fixes_1201_rows_and_boards.py) (103, 91),
 [tests/test_fixes_1201_feeds_and_filters.py](tests/test_fixes_1201_feeds_and_filters.py) (86,
 33), [tests/test_fixes_1201_combined.py](tests/test_fixes_1201_combined.py) (26, 10 on the
-branches merged without the last changes) and
-[tests/test_fixes_1201_german_wordings.py](tests/test_fixes_1201_german_wordings.py) (44, 16).
+branches merged without the last changes),
+[tests/test_fixes_1201_german_wordings.py](tests/test_fixes_1201_german_wordings.py) (44, 16)
+and [tests/test_fixes_1201_cap_agreement.py](tests/test_fixes_1201_cap_agreement.py) (213, 187).
 The tests that passed there guard what must not change. Six existing tests in five files
 were changed on purpose, each for a rule above. The figures from real ads come from the
 saved state of the week, read again offline; no test asks the model or a job site. Not
-measured: a production run with these changes, and the calibration run the prompt edits and
-the longer ad text need before they ship.
+measured: a production run with these changes, and a calibration run of the final prompt
+and cap rule (the run of 2 December came before the cap rule above).
 
 ## Evidence retrieval (RAG)
 
@@ -1077,7 +1088,7 @@ not been re-measured.
 
 | Figure | Value | Measured | Source |
 |---|---|---|---|
-| Offline tests | 3,124 collected, run in CI on every push | 2026-12-02 | `pytest --collect-only -q`, Python 3.11, `constraints.txt` |
+| Offline tests | 3,337 collected, run in CI on every push | 2026-12-02 | `pytest --collect-only -q`, Python 3.11, `constraints.txt` |
 | Configured company boards | 317 distinct slugs + 43 Workday tenants | 2026-12-02 | [config.py](src/config.py) |
 | Postings scraped per run | 8,589 to 9,019 before dedup, 7,415 to 7,776 after | 2026-07-19 and 07-20 (4 runs) | [run_stats.jsonl](data/run_stats.jsonl) |
 | Posting IDs in seen-state | 26,501 | 2026-07-20 snapshot | [seen_jobs.json](data/seen_jobs.json) |
