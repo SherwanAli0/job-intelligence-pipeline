@@ -3221,7 +3221,7 @@ def _archive_scored(scored: list[dict], skip_ids=()) -> None:
                 "uncapped_score": j.get("uncapped_score"),
                 "cap_refused": bool(j.get("cap_refused")),
                 "category": j.get("disqualified_category") or "",
-                "model": "" if by_rule else HAIKU_MODEL,
+                "model": "" if by_rule else (j.get("_scored_by") or HAIKU_MODEL),   # the fallback's, after a refusal (2026-12-04)
                 "reason": str(j.get("reason", ""))[:1000],
                 "shown_chars": SNIPPET_CHARS,       # how much of the text the model saw
                 "evidence": bool(j.get("evidence")),
