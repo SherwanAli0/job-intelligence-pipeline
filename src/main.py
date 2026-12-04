@@ -261,9 +261,10 @@ def _loose_from_key(k: str) -> str:
 #      the same title words in the same order once filler words go and German
 #      title words are put into English ("Praktikum im Bereich Customer
 #      Analytics & Insights", "Internship Customer Analytics & Insights"); or a
-#      German and an English title with the same words in any order, or, when
-#      the German title is mostly words put into English, one word in five
-#      apart ("autonomen" against "automated").
+#      German and an English title with the same words in any order, every
+#      word with its counterpart ("autonomen Fahren" against "automated
+#      driving" through a short phrase list; since 2026-12-04 no word may
+#      differ).
 # A wrong merge hides a job for good, a missed one repeats a row, so every
 # condition errs towards two rows: two different jobs of one employer ("AI
 # Security and Compliance Intern" and "Data Analytics and HSE Engagement
@@ -699,15 +700,40 @@ def _language_copies(a: _Ident, b: _Ident) -> bool:
         return False
     if a.tokens == b.tokens:
         return True
-    # One word in five apart, only where the German title is mostly words put
-    # into English: DLR's "autonomen Fahren" is "automated driving" in its
-    # English ad. One German word in an English title is no language version:
-    # MSX International's "Data and AI Expert Aftersales - Automotive" and
-    # "Data and AI Expert Vertrieb - Automotive" are two jobs.
-    de = a if a.lang == "de" else b
-    shared = len(a.tokens & b.tokens)
-    return (de.share >= 0.5 and shared >= 4
-            and 5 * shared >= 4 * max(len(a.tokens), len(b.tokens)))
+    # Otherwise every word of one title must have its counterpart in the
+    # other, through the word list above (2026-12-04). Until then one word in
+    # five could differ, and two jobs of one employer became one row:
+    # "Werkstudent Datenanalyse und KI Entwicklung im Vertrieb" and "Working
+    # Student Data Analysis and AI Development in Marketing" (the check of 4
+    # December 2026; the Vertrieb ad was marked seen with no verdict). The
+    # word that differs is mostly the one that names the department, the
+    # field, the product, the technology or the place, so no word may differ:
+    # when in doubt, two rows. DLR's "autonomen Fahren" against "automated
+    # driving" is a counterpart of its own (_EN_COUNTERPART_PHRASES).
+    return _counterpart_tokens(a.seq) == _counterpart_tokens(b.seq)
+
+
+# Established English words that the one-to-one word list cannot give: the
+# English ad of a job can use another word than the translation of the German
+# ad's word. DLR advertised "Virtuelles Labor für KI im autonomen Fahren" as
+# "Virtual laboratory for AI in automated driving" (30 November 2026). Kept as
+# phrases, so "Automated Systems" and "Autonome Systeme" stay two jobs.
+_EN_COUNTERPART_PHRASES = {("automated", "driving"): ("autonomous", "driving")}
+
+
+def _counterpart_tokens(seq: tuple) -> frozenset:
+    """The title's English words with each counterpart phrase said one way."""
+    out, i = [], 0
+    while i < len(seq):
+        for phrase, same in _EN_COUNTERPART_PHRASES.items():
+            if tuple(seq[i:i + len(phrase)]) == phrase:
+                out.extend(same)
+                i += len(phrase)
+                break
+        else:
+            out.append(seq[i])
+            i += 1
+    return frozenset(out)
 
 
 def _one_job(a: _Ident, b: _Ident) -> bool:
@@ -839,6 +865,20 @@ def _copy_note(j: dict) -> dict:
             "source": j.get("source") or "", "location": j.get("location") or ""}
 
 
+def _merged_note(j: dict) -> dict:
+    """What the audit row of a merged copy names (2026-12-04)."""
+    return {"id": j.get("id") or "", "title": (j.get("title") or "")[:160],
+            "company": (j.get("company") or "")[:80], "location": (j.get("location") or "")[:80],
+            "source": j.get("source") or "", "url": j.get("url") or ""}
+
+
+def _merged_audit_row(copy: dict, kept: dict, step: str, **extra) -> dict:
+    """The audit row of a copy merged into `kept`: which copy it went with."""
+    return _audit_row(copy, "merged", why=step, into_id=kept.get("id", ""),
+                      into_title=(kept.get("title") or "")[:160], into_source=kept.get("source", ""),
+                      into_url=kept.get("url", ""), **extra)
+
+
 def _merge_copies(kept: dict, group: list[dict], identity: bool = True) -> None:
     """Record every copy of the job on the kept one."""
     # Every source the job was seen on survives on the kept copy
@@ -852,6 +892,16 @@ def _merge_copies(kept: dict, group: list[dict], identity: bool = True) -> None:
     # a later day it looked like a job the pipeline had never read.
     merged = {i for c in group for i in (c.get("_merged_ids") or [])} | {c.get("id") for c in group}
     kept["_merged_ids"] = sorted(i for i in merged if i and i != kept.get("id"))
+    # Each merged copy as it was read, for its audit row (2026-12-04): it is
+    # marked seen with the kept one, and without a row of its own a wrong
+    # merge left no trace (node_filter and _one_row_per_job write the rows).
+    rows, have = [], {kept.get("id")}
+    for c in group:
+        for r in list(c.get("_merged_from") or []) + ([] if c is kept else [_merged_note(c)]):
+            if r.get("id") and r["id"] not in have:
+                have.add(r["id"])
+                rows.append(r)
+    kept["_merged_from"] = rows
     if not identity:
         return
     # Each other copy's link, source, place and company+title key (2026-12-01):
@@ -984,6 +1034,10 @@ def _one_row_per_job(good: list[dict]) -> list[dict]:
         top_copy = max(group, key=lambda c: c.get("score", 0))
         best = top_copy.get("score", 0)
         _merge_copies(kept, group)
+        for c in group:                       # each folded copy names the row shown (2026-12-04)
+            if c is not kept:
+                _RUN_AUDIT.append(_merged_audit_row(c, kept, "merged into one email row",
+                                                    score=c.get("score", 0)))
         if best > kept.get("score", 0):
             kept["_own_score"] = kept.get("score", 0)
             kept["score"] = best
@@ -4060,6 +4114,13 @@ def _by_hand_kept(rows: list[dict]) -> list[dict]:
 def node_filter(state: dict) -> dict:
     _RUN_AUDIT.clear()
     seen, all_jobs = state["seen"], state["all_jobs"]
+    # A copy merged into another before the filters (_dedup_cross_source) is
+    # marked seen with it by node_persist: its row names the copy it went with
+    # (2026-12-04). A copy seen in an earlier run left its trace then.
+    for j in all_jobs:
+        for c in j.get("_merged_from") or []:
+            if c.get("id") and c["id"] not in seen:
+                _RUN_AUDIT.append(_merged_audit_row(c, j, "merged before the filters"))
     new_jobs = [j for j in all_jobs if j["id"] not in seen]
     print(f"New (unseen) jobs: {len(new_jobs)}")
 
