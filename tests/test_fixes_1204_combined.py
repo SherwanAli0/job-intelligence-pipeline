@@ -1,0 +1,560 @@
+"""The changes of 4 December 2026 together, where they meet.
+
+1. Web-search rows (source ClaudeWebSearch) go through the same-job identity, the
+   emailed filter and the list to check by hand like the rows of any other
+   source. A row let through because the same role was emailed for another town
+   says so in the list to check by hand as well.
+2. A web-search row the model gave no score keeps its row and is judged again in
+   the next run, also when the search does not find it again, and a row brought
+   back that way does not count as the source delivering.
+3. A refusal and its fallback model meet the rule for scores that are no whole
+   number, the second question for left-out jobs and the halves; a job that both
+   models leave without a score keeps its row for the next run.
+4. The cost of a run: the scoring and the web search are added once, each at its
+   own prices, and the web search never counts tokens in the scoring's figures.
+5. Every warning and note in one email: the jobs without a score come first, five
+   warnings are shown and the rest counted (all of them are in the run
+   statistics), and all five grey notes are shown.
+6. The slow sources and the LinkedIn lane: a LinkedIn-only read leaves the slow
+   sources' marks alone, a run that leaves every slow source out still reads
+   LinkedIn, and only a delivered run moves either kind of mark.
+
+No test asks the model, the web search or a job site: storage is held in memory
+or in a temporary folder, the model is a fake, and connections are refused.
+"""
+import copy
+import json
+import os
+import re
+import socket
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace as NS
+
+import pytest
+
+import application_kit
+import config
+import main
+import notifier
+import scorer
+import scrapers
+import source_cadence
+import sweep
+import web_search
+
+H55 = "claude-haiku-5-5"
+H45 = "claude-haiku-4-5-20251001"
+S55 = "claude-sonnet-5-5"
+UTC = timezone.utc
+WEB = "ClaudeWebSearch"
+BONN = "Bonn, North Rhine-Westphalia, Germany"
+EN = ("You will build data pipelines and machine learning models with Python and SQL in an "
+      "international team. We offer flexible hours, mentoring and the chance to work on real "
+      "products with experienced colleagues who support you from the first day on. ")
+
+
+def _ago(**delta):
+    return (datetime.now(UTC) - timedelta(**delta)).isoformat(timespec="seconds")
+
+
+def _job(title, company="Acme GmbH", location=BONN, source="Personio", id="x", description=EN * 3, **kw):
+    j = {"id": id, "title": title, "company": company, "location": location, "source": source,
+         "url": f"https://example.org/job/{id}", "description": description, "posted_at": _ago(hours=5),
+         "score": 0, "reason": ""}
+    j.update(kw)
+    return j
+
+
+def _web(title, company="Acme Analytics GmbH", location=BONN, id="w1", by_hand=False, **kw):
+    """A row as web_search._row builds it: the page text, or the model's summary
+    and the mark for the list to check by hand when the page gave no ad text."""
+    url = f"https://careers.acme-analytics.de/jobs/{id}-werkstudent-data-science"
+    row = _job(title, company, location, WEB, id, description=EN * 3, url=url, **kw)
+    if by_hand:
+        row.update(description="Working student role in data science; Python; English.", _by_hand=True)
+    return row
+
+
+@pytest.fixture(autouse=True)
+def _offline(monkeypatch):
+    """Every test: its own run audit, no connection out, no pause."""
+    monkeypatch.setattr(main, "_RUN_AUDIT", [])
+
+    def refuse(*args, **kwargs):
+        raise OSError("tests make no connections")
+    monkeypatch.setattr(socket.socket, "connect", refuse)
+    monkeypatch.setattr(scorer.time, "sleep", lambda *_: None)
+    for key in list(scorer.SCORE_CHECKS):
+        monkeypatch.setitem(scorer.SCORE_CHECKS, key, 0)
+    for name in ("JOBHUNTER_SAME_JOB", "JOBHUNTER_OTHER_SITE", "JOBHUNTER_SCORE_RETRY_ROWS",
+                 "JOBHUNTER_SCORE_RETRY_EXEMPT", "JOBHUNTER_SCORE_REASK", "DISABLE_BATCH_API",
+                 "JOBHUNTER_WEB_PAGE_FILTER", "JOBHUNTER_WEB_MIN_CHARS", "JOBHUNTER_ROW_TAGS"):
+        monkeypatch.delenv(name, raising=False)
+
+
+# -- fakes --------------------------------------------------------------------------------------------
+def _titles(kw) -> list[str]:
+    return re.findall(r"^\[\d+\] Title: (.*)$", kw["messages"][0]["content"], re.M)
+
+
+def _refusal(category="frontier_llm"):
+    return NS(content=[], stop_reason="refusal", usage=None,
+              stop_details=NS(type="refusal", category=category, explanation=None))
+
+
+def _verdicts(entries):
+    return NS(content=[NS(type="thinking", thinking="", signature="c2ln"),
+                       NS(type="text", text=json.dumps({"scores": entries}))],
+              stop_reason="end_turn", usage=None)
+
+
+class Model:
+    """messages.create for the scorer. `reply(model, titles, n)` gives a list of
+    (title, score) pairs to answer with (score None: left out), or "refusal"."""
+
+    def __init__(self, reply):
+        self.calls = []
+        outer = self
+
+        class _Messages:
+            @staticmethod
+            def create(**kw):
+                outer.calls.append(kw)
+                titles = _titles(kw)
+                got = reply(kw["model"], titles, len(outer.calls))
+                if got == "refusal":
+                    return _refusal()
+                score_of = dict(got)
+                return _verdicts([{"index": i, "score": score_of[t], "reason": "Tier 1 match"}
+                                  for i, t in enumerate(titles) if score_of.get(t) is not None])
+        self.messages = _Messages()
+
+    def models(self):
+        return [c["model"] for c in self.calls]
+
+
+def _everyone(score=70, but=()):
+    return lambda model, titles, n: [(t, None if t in but else score) for t in titles]
+
+
+@pytest.fixture
+def world(monkeypatch):
+    """The real graph and nodes; every state file in memory, a fake model, no network.
+    The scoring model is set by each test (scorer.HAIKU_MODEL), not taken from the default."""
+    import graph
+    import liveness
+    import metrics
+    store = {}
+
+    def key(name):
+        return os.path.basename(str(name))
+
+    monkeypatch.setattr(main.storage, "read_text", lambda name: store.get(key(name)))
+    monkeypatch.setattr(main.storage, "write_text", lambda name, text: store.__setitem__(key(name), text))
+    monkeypatch.setattr(main.storage, "append_line",
+                        lambda name, line: store.__setitem__(key(name), store.get(key(name), "") + line + "\n"))
+    monkeypatch.setattr(main, "_fill_missing_bodies", lambda jobs: [])
+    monkeypatch.setattr(main, "_skill_radar", lambda jobs: None)
+    monkeypatch.setattr(main, "add_to_notion", lambda top: None)
+    monkeypatch.setattr(config, "is_catchup", lambda today=None: False)
+    monkeypatch.setattr(application_kit, "enrich_with_kits", lambda top, persist=True: None)
+    monkeypatch.setattr(liveness, "drop_closed", lambda jobs: (list(jobs), []))
+    monkeypatch.setattr(metrics, "publish", lambda **kw: None)
+    monkeypatch.setattr(sweep, "save", lambda: None)
+    monkeypatch.setattr(sweep, "begin", lambda: None)
+    monkeypatch.setattr(sweep, "overdue", lambda *a, **k: [])
+    monkeypatch.setattr(scrapers, "workday_warnings", lambda: [])
+    monkeypatch.setattr(scrapers, "jobspy_lane_warnings", lambda: [])
+    monkeypatch.setattr(scrapers, "WATCHLIST_STATUS", {})
+    monkeypatch.setattr(scorer, "HAIKU_MODEL", H55)
+    monkeypatch.setattr(scorer, "SCORER_FALLBACK_MODEL", H45)
+    emails = []
+
+    def send(jobs, warnings=None, notes=None, by_hand=None):
+        emails.append({"jobs": [j["id"] for j in jobs], "warnings": list(warnings or []),
+                       "notes": list(notes or []), "by_hand": [j["id"] for j in by_hand or []],
+                       "html": notifier._build_html(jobs, warnings, notes, by_hand)})
+        return True
+    monkeypatch.setattr(main, "send_email", send)
+
+    def run(rows, reply, during_scrape=None):
+        def scrape_all():
+            if during_scrape:
+                during_scrape()
+            return copy.deepcopy(rows)
+        monkeypatch.setattr(main, "scrape_all", scrape_all)
+        model = Model(reply)
+        monkeypatch.setattr(scorer, "client", model)
+        before = len(emails)
+        graph.build_graph({"scrape": main.node_scrape, "filter": main.node_filter, "score": main.node_score,
+                           "rank": main.node_rank, "notify": main.node_notify,
+                           "persist": main.node_persist}).invoke({"dry_run": False}, {"recursion_limit": 25})
+        run.model = model
+        return emails[-1] if len(emails) > before else None
+
+    run.store = store
+    run.seen = lambda: json.loads(store.get("seen_jobs.json") or "{}")
+    run.stats = lambda: [json.loads(line) for line in (store.get("run_stats.jsonl") or "").splitlines() if line]
+    run.audit = lambda: [json.loads(line) for k, v in store.items() if k.startswith("audit_")
+                         for line in v.splitlines() if line]
+    return run
+
+
+# -- 1. web-search rows like the rows of any other source -------------------------------------------
+MUNICH_AD = _job("Werkstudent Data Science (m/w/d)", "Acme Analytics GmbH", "München, Germany", "Personio",
+                 "muc", posted_at=_ago(days=20))
+EMAILED_AT = "2026-11-20T10:00:00+00:00"
+
+
+@pytest.fixture
+def emailed_filter(monkeypatch):
+    """node_filter offline over an emailed log. Returns (output, rows let through by id, drop notes by id)."""
+    monkeypatch.setattr(main, "_fill_missing_bodies", lambda jobs: [])
+    monkeypatch.setattr(main, "_skill_radar", lambda jobs: None)
+    monkeypatch.setattr(config, "is_catchup", lambda today=None: False)
+
+    def run(records, jobs):
+        log = "".join(json.dumps(r) + "\n" for r in records)
+        monkeypatch.setattr(main.storage, "read_text",
+                            lambda name: log if str(name).endswith("shown_jobs.jsonl") else None)
+        monkeypatch.setattr(main, "load_digested", lambda: {})
+        jobs = [dict(j) for j in jobs]
+        out = main.node_filter({"seen": {}, "all_jobs": jobs})
+        drops = {r["id"]: r.get("why", "") for r in main._RUN_AUDIT if r.get("filter") == "Already-digested filter"}
+        return out, {j["id"]: j for j in jobs if j["id"] not in drops}, drops
+    return run
+
+
+class TestWebSearchRowsLikeAnyOtherSource:
+    def test_a_web_row_of_a_role_emailed_for_the_same_town_is_blocked(self, emailed_filter):
+        row = _web("Werkstudent Data Science (m/w/d)", location="München, Germany", id="w-muc")
+        out, through, drops = emailed_filter([main._shown_record(MUNICH_AD, "top", EMAILED_AT)], [row])
+        assert "w-muc" in drops and "w-muc" not in through
+
+    def test_a_web_row_for_another_town_goes_on_with_the_earlier_site(self, emailed_filter):
+        row = _web("Werkstudent Data Science (m/w/d)", id="w-bonn")
+        out, through, drops = emailed_filter([main._shown_record(MUNICH_AD, "top", EMAILED_AT)], [row])
+        assert "w-bonn" in through and through["w-bonn"]["_other_site"][0]["towns"] == "München"
+        assert [j["id"] for j in out["new_jobs"]] == ["w-bonn"]
+
+    def test_a_row_to_check_by_hand_for_another_town_says_where_the_role_was_emailed(self, emailed_filter):
+        row = _web("Werkstudent Data Science (m/w/d)", id="w-hand", by_hand=True)
+        out, through, drops = emailed_filter([main._shown_record(MUNICH_AD, "top", EMAILED_AT)], [row])
+        assert [j["id"] for j in out["by_hand"]] == ["w-hand"] and out["new_jobs"] == []
+        html = notifier._build_html([], None, None, out["by_hand"])
+        assert "To check by hand" in html
+        assert "Same role emailed before for another site: München (20 Nov 2026)" in html
+
+    def test_a_row_to_check_by_hand_without_an_earlier_site_has_no_such_note(self, emailed_filter):
+        row = _web("Werkstudent Data Science (m/w/d)", id="w-new", by_hand=True)
+        out, _, _ = emailed_filter([], [row])
+        assert [j["id"] for j in out["by_hand"]] == ["w-new"]
+        assert "Same role emailed before" not in notifier._build_html([], None, None, out["by_hand"])
+
+    def test_a_web_copy_to_check_by_hand_gives_way_to_the_readable_copy_and_leaves_an_audit_row(self, world):
+        board = _job("Working Student Data Engineering (m/f/d)", "Acme Analytics GmbH", BONN, "Greenhouse", "gh-1")
+        copy_ = _web("Working Student Data Engineering (m/f/d)", id="w-copy", by_hand=True)
+        mail = world([board, copy_], _everyone(72))
+        assert mail["jobs"] == ["gh-1"] and mail["by_hand"] == []
+        merged = [r for r in world.audit() if r.get("stage") == "merged"]
+        assert [(r["id"], r["source"], r["into_id"]) for r in merged] == [("w-copy", WEB, "gh-1")]
+        assert {"gh-1", "w-copy"} <= set(world.seen())
+
+
+# -- 2. a web-search row without a score ----------------------------------------------------------
+WEB_ROW = _web("Working Student Data Engineering (m/f/d)", "Delta Analytics GmbH", id="w-unscored")
+OTHERS = [_job(f"Working Student Machine Learning {n} (m/f/d)", f"Other {n} GmbH", BONN, "indeed", f"o{n}")
+          for n in range(3)]
+
+
+class TestAWebSearchRowWithoutAScore:
+    def test_it_keeps_its_row_and_is_judged_when_the_search_does_not_find_it_again(self, world):
+        first = world([WEB_ROW, OTHERS[0]], _everyone(70, but=(WEB_ROW["title"],)))
+        assert first["jobs"] == ["o0"] and "w-unscored" not in world.seen()
+        (kept,) = json.loads(world.store["score_retry_jobs.json"]).values()
+        assert kept["source"] == WEB and kept["url"] == WEB_ROW["url"] and "_by_hand" not in kept
+        second = world([OTHERS[1]], _everyone(70))           # this run's searches found other ads
+        assert sorted(second["jobs"]) == ["o1", "w-unscored"]
+        assert "w-unscored" in world.seen()
+        assert json.loads(world.store["score_retry.json"]) == {}
+
+    def test_a_row_brought_back_does_not_count_as_the_source_delivering(self, world):
+        world([WEB_ROW, OTHERS[0]], _everyone(70, but=(WEB_ROW["title"],)))
+        world([OTHERS[1]], _everyone(70))
+        first, second = world.stats()
+        assert first["sources"] == {WEB: 1, "indeed": 1}
+        assert second["sources"] == {"indeed": 1}            # the kept row is judged, not counted
+
+    def test_a_row_to_check_by_hand_is_never_kept_for_a_score(self, world):
+        row = _web("Working Student Data Engineering (m/f/d)", "Delta Analytics GmbH", id="w-hand", by_hand=True)
+        mail = world([row, OTHERS[0]], _everyone(70))
+        assert mail["by_hand"] == ["w-hand"] and "w-hand" in world.seen()
+        assert json.loads(world.store.get("score_retry_jobs.json") or "{}") == {}
+
+
+# -- 3. a refusal, the fallback model and the other answer rules -------------------------------------
+def _ad(i, title=None):
+    return scrapers.job(title or f"Werkstudent Data Science {i}", "Acme GmbH", "Bonn",
+                        f"https://example.org/job/{i}", "Greenhouse",
+                        "Python, SQL and pandas. Enrolled student, 15-20 hours a week, English-speaking team.")
+
+
+class TestARefusalMeetsTheOtherAnswerRules:
+    @pytest.fixture(autouse=True)
+    def _fallback(self, monkeypatch):
+        monkeypatch.setattr(scorer, "SCORER_FALLBACK_MODEL", H45)
+
+    def test_a_fallback_answer_with_a_score_that_is_no_whole_number_goes_back_to_the_scoring_model(self, monkeypatch):
+        jobs = [_ad(i) for i in range(3)]
+        odd = jobs[2]["title"]
+
+        def reply(model, titles, n):
+            if model == H55:
+                return "refusal"
+            # the first answer of the fallback gives the third job 72.5
+            return [(t, 72.5 if (t == odd and n == 2) else 66) for t in titles]
+        model = Model(reply)
+        monkeypatch.setattr(scorer, "client", model)
+        scorer._score_group(jobs, H55, "profile")
+        assert model.models() == [H55, H45, H55, H45]
+        assert [j["score"] for j in jobs] == [66, 66, 66]
+        assert {j["_scored_by"] for j in jobs} == {H45}
+        checks = scorer.SCORE_CHECKS
+        assert (checks["refused"], checks["fallback"], checks["left_out"], checks["asked_again"]) == (2, 2, 1, 2)
+
+    def test_the_fallback_requests_count_against_the_runs_limit_of_extra_requests(self, monkeypatch):
+        monkeypatch.setattr(scorer, "_EXTRA_ASKS_MAX", 1)
+        jobs = [_ad(i) for i in range(4)]
+        model = Model(lambda model, titles, n: "refusal" if model == H55 else [(t, None) for t in titles])
+        monkeypatch.setattr(scorer, "client", model)
+        scored = scorer._score_batch(jobs, model=H55, cv_profile="profile")
+        assert len(model.calls) == 3                     # two in the group, one more in the run's limit
+        assert all(j["reason"].startswith(scorer.SCORER_FAILED_PREFIX) for j in scored)
+
+    def test_a_job_both_models_leave_without_a_score_keeps_its_row_for_the_next_run(self, world):
+        hard = _job("Working Student LLM Pretraining (m/f/d)", "Kappa AI GmbH", BONN, "indeed", "hard")
+
+        def first(model, titles, n):
+            if hard["title"] in titles:
+                return "refusal" if model == H55 else [(t, None if t == hard["title"] else 70) for t in titles]
+            return [(t, 70) for t in titles]
+        mail = world([hard, OTHERS[0]], first)
+        assert mail["jobs"] == ["o0"] and "hard" not in world.seen()
+        assert any("got no score" in w for w in mail["warnings"])
+        assert "hard" in json.loads(world.store["score_retry_jobs.json"])
+        assert H45 in world.model.models()               # the fallback was asked before giving up
+        second = world([OTHERS[1]], _everyone(70))
+        assert sorted(second["jobs"]) == ["hard", "o1"]
+
+
+# -- 4. the cost of a run ---------------------------------------------------------------------------
+@pytest.fixture
+def usage(monkeypatch):
+    monkeypatch.setattr(scorer, "TOKEN_USAGE", {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0,
+                                                "cache_write_1h": 0, "by_model": {}, "batched": False})
+    return lambda **kw: NS(**dict({"input_tokens": 0, "output_tokens": 0, "cache_read_input_tokens": 0,
+                                   "cache_creation_input_tokens": 0}, **kw))
+
+
+def _persist(monkeypatch, tmp_path, state):
+    """node_persist with every side effect held. Returns (run-stats line, metrics values)."""
+    monkeypatch.setattr(main, "_BODY_RETRY_FILE", tmp_path / "body_retry.json")
+    monkeypatch.setattr(main, "_SCORE_RETRY_FILE", tmp_path / "score_retry.json")
+    for name in ("save_seen", "save_digested", "_record_shown", "_archive_postings", "_write_audit",
+                 "_update_source_registry"):
+        monkeypatch.setattr(main, name, lambda *a, **k: None)
+    monkeypatch.setattr(main, "_archive_scored", lambda scored, skip_ids=(): None)
+    monkeypatch.setattr(main, "load_digested", lambda: {})
+    lines, published = [], []
+    monkeypatch.setattr(main, "_record_run_stats", lambda line: lines.append(line))
+    import metrics
+    monkeypatch.setattr(metrics, "publish", lambda **kw: published.append(kw))
+    monkeypatch.setattr(sweep, "save", lambda: None)
+    monkeypatch.setattr(source_cadence, "save", lambda marks: True)
+    main.node_persist(dict({"dry_run": False, "seen": {}, "email_ok": True, "all_jobs": [], "scored": []},
+                           **state))
+    return lines[0], published[0]
+
+
+class TestTheCostOfARun:
+    def test_the_scoring_and_the_web_search_are_added_once(self, monkeypatch, tmp_path, usage):
+        scorer._record_usage(H55, usage(input_tokens=40_000, output_tokens=6_000))
+        assert scorer.estimated_cost_usd() == pytest.approx(0.007)
+        line, published = _persist(monkeypatch, tmp_path, {"web_search": {"active": True, "cost_run_usd": 0.37}})
+        assert line["llm_cost_usd"] == pytest.approx(0.377)
+        assert published["llm_cost_usd"] == pytest.approx(0.377)
+        assert line["web_search"]["cost_run_usd"] == 0.37
+        assert line["tokens"]["input"] == 40_000 and line["tokens"]["output"] == 6_000
+
+    def test_a_run_without_web_search_costs_the_scoring_alone(self, monkeypatch, tmp_path, usage):
+        scorer._record_usage(H45, usage(input_tokens=10_000, output_tokens=2_000))
+        line, _ = _persist(monkeypatch, tmp_path, {"web_search": {}})
+        assert line["llm_cost_usd"] == pytest.approx(0.02)
+
+    def test_the_web_search_counts_no_tokens_in_the_scorings_figures(self, monkeypatch, tmp_path, usage):
+        now = datetime(2026, 12, 5, 13, 10, tzinfo=UTC)
+        url = "https://careers.acme.de/jobs/123-working-student-data"
+        answer = {"id": "msg_1", "type": "message", "role": "assistant", "model": S55, "stop_reason": "tool_use",
+                  "stop_details": None,
+                  "content": [{"type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search",
+                               "input": {"query": "werkstudent data bonn"}},
+                              {"type": "web_search_tool_result", "tool_use_id": "srvtoolu_1",
+                               "content": [{"type": "web_search_result", "url": url, "title": "result",
+                                            "encrypted_content": "enc", "page_age": None}]},
+                              {"type": "tool_use", "id": "toolu_1", "name": "report_postings",
+                               "input": {"postings": [{"title": "Working Student Data Science (m/w/d)",
+                                                       "company": "Acme GmbH", "location": "Bonn, Germany",
+                                                       "url": url, "posted": "", "summary": "Data role."}]}}],
+                  "usage": {"input_tokens": 20_000, "output_tokens": 5_000, "cache_creation_input_tokens": 0,
+                            "cache_read_input_tokens": 0, "server_tool_use": {"web_search_requests": 1}}}
+
+        class Client:
+            calls = []
+
+            def __init__(self):
+                self.beta = NS(messages=NS(create=self.create))
+
+            def create(self, **kw):
+                Client.calls.append(kw)
+                return NS(to_dict=lambda: copy.deepcopy(answer), content=copy.deepcopy(answer["content"]))
+        monkeypatch.setattr(web_search, "BUDGET_FILE", str(tmp_path / "web_search_budget.json"))
+        monkeypatch.setattr(source_cadence, "MARKS_FILE", str(tmp_path / "source_reads.json"))
+        monkeypatch.setattr(web_search, "GROUPS", ({"id": "g0", "employers": ["Acme"], "place": "Bonn"},))
+        monkeypatch.setattr(web_search, "_client", Client)
+        monkeypatch.setattr(scrapers, "_fetch_full_description", lambda url: EN * 3)
+        monkeypatch.setenv("JOBHUNTER_WEB_SEARCH_SEARCHERS", "1")
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-test-dummy")
+        for name in ("JOBHUNTER_WEB_SEARCH_UNTIL", "JOBHUNTER_WEB_SEARCH_DAILY_USD", "JOBHUNTER_WEB_SEARCH_MODEL"):
+            monkeypatch.delenv(name, raising=False)
+        source_cadence.begin(now)
+        web_search.REPORT.clear()
+        before = copy.deepcopy(scorer.TOKEN_USAGE)
+        try:
+            rows = web_search.run(now)
+            assert len(rows) == 1 and len(Client.calls) == 1
+            assert web_search.REPORT["cost_run_usd"] == pytest.approx(20_000 * 2 / 1e6 + 5_000 * 10 / 1e6 + 0.01)
+            assert scorer.TOKEN_USAGE == before and scorer.estimated_cost_usd() == 0
+        finally:
+            web_search.REPORT.clear()
+            source_cadence.SKIPPED.clear()
+
+
+# -- 5. every warning and note in one email ---------------------------------------------------------
+def _stretch(state, since_h, until_h, read=0):
+    now = datetime.now(UTC)
+    at = lambda h: (now - timedelta(hours=h)).isoformat(timespec="seconds")   # noqa: E731
+    return {"since": at(since_h), "until": at(until_h), "read": read, "at": at(until_h), "state": state, "said": ""}
+
+
+class TestEveryWarningInOneEmail:
+    def test_the_jobs_without_a_score_come_first_and_the_rest_is_counted(self, world, monkeypatch):
+        new = _job("Working Student MLOps (m/f/d)", "Epsilon GmbH", BONN, "indeed", "new-1")
+        last = _job("Working Student NLP (m/f/d)", "Smith & Jones GmbH", BONN, "indeed", "last-1")
+        good = _job("Working Student Computer Vision (m/f/d)", "Theta GmbH", BONN, "indeed", "good-1")
+        world.store["score_retry.json"] = json.dumps({"last-1": main._SCORE_RETRY_MAX - 1})
+        monkeypatch.setattr(main, "_missed_run_warnings", lambda history, started: [
+            "No email run since 05:00: a run was missed (the schedule may be off)."])
+        monkeypatch.setattr(config, "source_window_narrowed", lambda: True)
+        monkeypatch.setattr(scrapers, "WATCHLIST_STATUS", {"Acme": {"ok": True, "kept": 1, "listed": 4}})
+
+        def during_scrape():
+            scrapers.LINKEDIN_REPORT.update(done=40, searches=114, cut_short=0, switch="on", owed={
+                "nrw|werkstudent": [_stretch("open", 14, 6, read=120), _stretch("read", 30, 20)],
+                "nrw|praktikum": [_stretch("lost", 60, 50, read=40)]})
+            source_cadence.SKIPPED.update({"Adzuna": "read every 10 h", "BraveSearch": "off until 2026-12-13"})
+            web_search.REPORT.update(active=True, searches=12, cost_run_usd=0.61, cost_today_usd=3.2,
+                                     daily_cap_usd=7.0, searchers_started=3, stopped="")
+        mail = world([new, last, good], _everyone(70, but=(new["title"], last["title"])), during_scrape)
+        warnings = mail["warnings"]
+        assert len(warnings) == 6
+        assert "the next runs try it again" in warnings[0]
+        assert "not tried again" in warnings[1] and last["url"] in warnings[1]
+        assert warnings[2].startswith("No email run since")
+        assert [w.split(":")[1].strip()[:20] for w in warnings[3:]] == [
+            "full lists that coul", "full lists that read", "full lists that lost"]
+        html = mail["html"]
+        assert html.count("⚠️") == 5 and "... and 1 more warning:" in html
+        assert "Smith &amp; Jones GmbH" in html and "&amp;amp;" not in html
+        assert "full lists that lost hours" not in html     # the sixth line: counted, and kept below
+        assert "full lists that lost hours" in world.stats()[-1]["warnings"][5]
+        notes = mail["notes"]
+        assert len(notes) == 5
+        for start in ("Internship watchlist", "Sources that delivered today", "Web search: 12 searches",
+                      "Second run of the day", "LinkedIn: 40 of 114"):
+            assert any(n.startswith(start) for n in notes) and start in html
+        assert "Left out on purpose: " in html and "$7.00 daily cap (3 searchers)." in html
+
+
+# -- 6. the slow sources and the LinkedIn lane --------------------------------------------------------
+class TestSlowSourcesAndTheLinkedInLane:
+    def _marks_saved(self, monkeypatch, tmp_path, **state):
+        saved = []
+        monkeypatch.setattr(sweep, "save", lambda: saved.append("search marks"))
+        monkeypatch.setattr(source_cadence, "save", lambda marks: saved.append(("slow marks", dict(marks))) or True)
+        monkeypatch.setattr(main, "_BODY_RETRY_FILE", tmp_path / "body_retry.json")
+        monkeypatch.setattr(main, "_SCORE_RETRY_FILE", tmp_path / "score_retry.json")
+        for name in ("save_seen", "save_digested", "_record_shown", "_archive_postings", "_write_audit",
+                     "_update_source_registry", "_record_run_stats"):
+            monkeypatch.setattr(main, name, lambda *a, **k: None)
+        monkeypatch.setattr(main, "_archive_scored", lambda scored, skip_ids=(): None)
+        monkeypatch.setattr(main, "load_digested", lambda: {})
+        import metrics
+        monkeypatch.setattr(metrics, "publish", lambda **kw: None)
+        main.node_persist(dict({"seen": {}, "all_jobs": [], "scored": [],
+                                "source_marks": {"slow|Adzuna": "2026-12-05T12:00:00+00:00"}}, **state))
+        return saved
+
+    def test_only_a_delivered_run_moves_the_search_marks_and_the_slow_source_marks(self, monkeypatch, tmp_path):
+        assert self._marks_saved(monkeypatch, tmp_path, dry_run=False, email_ok=True) == [
+            "search marks", ("slow marks", {"slow|Adzuna": "2026-12-05T12:00:00+00:00"})]
+        assert self._marks_saved(monkeypatch, tmp_path, dry_run=False, email_ok=False) == []
+        assert self._marks_saved(monkeypatch, tmp_path, dry_run=True, email_ok=True) == []
+
+    def test_a_linkedin_only_read_neither_reads_nor_moves_the_slow_source_marks(self, monkeypatch):
+        import li_inbox
+        store = {}
+        monkeypatch.setattr(main.storage, "read_text", lambda name: store.get(os.path.basename(str(name))))
+        monkeypatch.setattr(main.storage, "write_text",
+                            lambda name, text: store.__setitem__(os.path.basename(str(name)), text))
+        monkeypatch.setattr(main.storage, "append_line", lambda name, line: None)
+
+        def untouched(*args, **kwargs):
+            raise AssertionError("a LinkedIn-only read touched the slow sources' marks")
+        for name in ("begin", "plan", "done", "mark", "save"):
+            monkeypatch.setattr(source_cadence, name, untouched)
+        monkeypatch.setattr(main, "load_seen", lambda: {})
+        monkeypatch.setattr(li_inbox, "load", lambda skip_ids=(): [])
+        monkeypatch.setattr(li_inbox, "save", lambda waiting, found, skip_ids=(): len(found))
+        monkeypatch.setattr(sweep, "begin", lambda: None)
+        monkeypatch.setattr(sweep, "save", lambda: None)
+        monkeypatch.setattr(sweep, "hours_unread", lambda key, now=None: 6.0)
+        monkeypatch.setattr(scrapers, "scrape_linkedin", lambda with_inbox=True: [
+            _job("Working Student Data (m/f/d)", source="LinkedIn", id="li-1")])
+        out = main.read_linkedin_only()
+        assert out == {"found": 1, "kept": 1}
+        assert "source_reads.json" not in store
+
+    def test_a_run_that_leaves_every_slow_source_out_still_reads_linkedin(self, monkeypatch, tmp_path):
+        now = datetime(2026, 12, 5, 13, 0, tzinfo=UTC)
+        marks = {f"slow|{name}": (now - timedelta(hours=1)).isoformat() for name in source_cadence.SLOW_SOURCES}
+        (tmp_path / "source_reads.json").write_text(json.dumps(marks), encoding="utf-8")
+        monkeypatch.setattr(source_cadence, "MARKS_FILE", str(tmp_path / "source_reads.json"))
+        monkeypatch.setattr(source_cadence, "_utcnow", lambda: now)
+        monkeypatch.delenv("JOBHUNTER_SLOW_SOURCE_HOURS", raising=False)
+        ran = []
+        for name in dir(scrapers):
+            if name.startswith("scrape_") and name not in ("scrape_all", "scrape_company_page") \
+                    and callable(getattr(scrapers, name)):
+                def stub(_name=name):
+                    ran.append(_name)
+                    return []
+                stub.__name__ = name
+                monkeypatch.setattr(scrapers, name, stub)
+        try:
+            scrapers.scrape_all()
+            assert set(source_cadence.SKIPPED) >= set(source_cadence.SLOW_SOURCES)
+            assert not {s for readers in source_cadence.SLOW_SOURCES.values() for s in readers} & set(ran)
+            assert "scrape_linkedin" in ran and not any("LinkedIn" in s for s in source_cadence.SKIPPED)
+        finally:
+            source_cadence.SKIPPED.clear()
+            source_cadence.begin(now)

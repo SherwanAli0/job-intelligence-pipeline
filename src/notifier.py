@@ -130,6 +130,9 @@ def _by_hand_html(by_hand: list[dict] | None) -> str:
     # filters, for example a German ad with its full text: their links follow
     # the row, so the readable copy is one click away (2026-12-02).
     # A link only when it is http(s), as in _also_html (2026-12-04).
+    # A row let through because the same role was emailed before for another
+    # town says so here too, as a scored row does (2026-12-04): web-search rows
+    # whose page gives no ad text come to this list.
     def link(j):
         url, title = str(j.get("url") or ""), escape(str(j.get("title") or ""))
         if not url.lower().startswith("http"):
@@ -140,7 +143,7 @@ def _by_hand_html(by_hand: list[dict] | None) -> str:
         f'<div style="margin-top:4px;">&bull; {link(j)}'
         f' <span style="color:#6b7280;">{escape(str(j.get("company") or ""))}'
         f'{", " + escape(str(j.get("location") or "")) if j.get("location") else ""}</span>'
-        f'{_also_html(j)}</div>'
+        f'{_also_html(j)}{_other_site_html(j)}</div>'
         for j in shown)
     # main.node_filter keeps the rest unseen, so the next email lists them.
     more = (f'<div style="margin-top:4px;color:#6b7280;">and {len(by_hand) - len(shown)} more '
