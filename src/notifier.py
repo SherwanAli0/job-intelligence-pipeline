@@ -125,11 +125,16 @@ def _by_hand_html(by_hand: list[dict] | None) -> str:
         return ""
     from html import escape
     shown = by_hand[:_BY_HAND_MAX]
+    # A web-search row with too little text is listed here (main._web_rows_by_hand,
+    # 2026-12-01) also when copies of the job were merged into it before the
+    # filters, for example a German ad with its full text: their links follow
+    # the row, so the readable copy is one click away (2026-12-02).
     items = "".join(
         f'<div style="margin-top:4px;">&bull; <a href="{escape(str(j.get("url") or ""), quote=True)}" '
         f'style="color:#1d4ed8;text-decoration:none;">{escape(str(j.get("title") or ""))}</a>'
         f' <span style="color:#6b7280;">{escape(str(j.get("company") or ""))}'
-        f'{", " + escape(str(j.get("location") or "")) if j.get("location") else ""}</span></div>'
+        f'{", " + escape(str(j.get("location") or "")) if j.get("location") else ""}</span>'
+        f'{_also_html(j)}</div>'
         for j in shown)
     # main.node_filter keeps the rest unseen, so the next email lists them.
     more = (f'<div style="margin-top:4px;color:#6b7280;">and {len(by_hand) - len(shown)} more '
@@ -145,6 +150,37 @@ def _by_hand_html(by_hand: list[dict] | None) -> str:
 
 _BY_HAND_MAX = 15
 
+# Below this many characters of ad text a score rests on a snippet, and the
+# row says so (2026-12-01). From 25 November to 1 December all 57 Adzuna rows
+# the model judged had 290 to 500 characters and 21 of them were emailed; 3 of
+# 215 LinkedIn rows were under 800, as were the web-search snippets.
+# main._note_row records the length the model was shown as _scored_chars.
+SHORT_TEXT_CHARS = 800
+
+
+def _also_html(j: dict) -> str:
+    """Where else the same job stands, and the other sites of one role, from
+    the copies merged into it (main._merge_copies keeps them in _also and
+    _also_places). Every value is escaped: it comes from the job boards."""
+    also = [e for e in (j.get("_also") or []) if isinstance(e, dict)]
+    places = [str(p) for p in (j.get("_also_places") or []) if p]
+    if not also and not places:
+        return ""
+    links, named = [], {str(j.get("source") or "")}
+    for e in also:
+        src = str(e.get("source") or "")
+        if not src or src in named:
+            continue
+        named.add(src)
+        url = str(e.get("url") or "")
+        links.append(f'<a href="{html.escape(url, quote=True)}" style="color:#6b7280;">{html.escape(src)}</a>'
+                     if url.lower().startswith("http") else html.escape(src))
+    parts = (["also on " + ", ".join(links)] if links else []) + (
+        ["also in " + ", ".join(html.escape(p) for p in places)] if places else [])
+    if not parts:
+        return ""
+    return f'<br><span style="color:#6b7280;font-size:12px;">Same job {" · ".join(parts)}</span>'
+
 
 def _build_html(jobs: list[dict], warnings: list[str] | None = None,
                 notes: list[str] | None = None, by_hand: list[dict] | None = None) -> str:
@@ -155,7 +191,16 @@ def _build_html(jobs: list[dict], warnings: list[str] | None = None,
     # not just in expiring CI logs.
     warn_html = ""
     if warnings:
-        items = "".join(f"<div>⚠️ {w}</div>" for w in warnings[:5])
+        # Escaped: since 2026-12-01 a warning can carry the title and company
+        # of a job ad (main.node_score names jobs left without a score).
+        items = "".join(f"<div>⚠️ {html.escape(str(w), quote=False)}</div>" for w in warnings[:5])
+        # The banner shows five. Several checks now put their line first (jobs
+        # without a score, a missed run), so the rest are counted, not dropped
+        # without a word (2026-12-02).
+        if len(warnings) > 5:
+            more = len(warnings) - 5
+            items += (f"<div>... and {more} more warning{'' if more == 1 else 's'}: "
+                      "they are in the run log and in this run's line of run_stats.jsonl.</div>")
         warn_html = (
             f'<div style="background:#fef2f2;border:1px solid #fecaca;color:#991b1b;'
             f'border-radius:8px;padding:10px 14px;margin:16px 28px 0;font-size:13px;">'
@@ -261,11 +306,29 @@ def _build_html(jobs: list[dict], warnings: list[str] | None = None,
                 f'<span style="background:{wcol};color:#fff;padding:1px 6px;'
                 f'border-radius:8px;font-size:10px;font-weight:700;margin-right:6px;">{wtxt}</span>'
             )
+        row_notes = _also_html(j)
+        # Shown with the higher score of another copy of the job
+        # (main._one_row_per_job); the reason below is this copy's own and can
+        # name a cap under that score (2026-12-02).
+        own = j.get("_own_score")
+        if j.get("_score_from") and isinstance(own, int) and not isinstance(own, bool):
+            row_notes += ('<br><span style="color:#6b7280;font-size:12px;">'
+                          f'Score {html.escape(str(j.get("score")))} is that of its copy on '
+                          f'{html.escape(str(j["_score_from"]))}; this copy got {own} for the reason below.</span>')
         if j.get("_german_ad"):                  # student roles only, since 2026-11-11
             where_html += (
                 '<span style="background:#7c3aed;color:#fff;padding:1px 6px;'
                 'border-radius:8px;font-size:10px;font-weight:700;margin-right:6px;">GERMAN AD</span>'
             )
+            # ...whose text says German is not needed (2026-12-01; the wording
+            # is found by evidence.german_not_required).
+            if j.get("_german_optional"):
+                where_html += (
+                    '<span style="background:#059669;color:#fff;padding:1px 6px;'
+                    'border-radius:8px;font-size:10px;font-weight:700;margin-right:6px;">GERMAN NOT REQUIRED</span>'
+                )
+                row_notes += ('<br><span style="color:#047857;font-size:12px;">German not required: &ldquo;'
+                              f'{html.escape(str(j["_german_optional"]))}&rdquo;</span>')
 
         # Employment form (2026-10-14: full-time roles are in the pool)
         form = j.get("_form") or ""
@@ -294,6 +357,15 @@ def _build_html(jobs: list[dict], warnings: list[str] | None = None,
             + ("from a newly added board" if j.get("_first_read") else "new on this board") + '</span>'
         ) if j.get("_new_on_board") else ""
 
+        # The score rests on a snippet, not the ad (2026-12-01): Adzuna gives
+        # 500 characters. The number says how much the model read.
+        chars = j.get("_scored_chars")
+        if isinstance(chars, int) and not isinstance(chars, bool) and chars < SHORT_TEXT_CHARS:
+            ghost_html += (
+                '<span style="background:#f3f4f6;color:#4b5563;padding:1px 6px;'
+                f'border-radius:8px;font-size:10px;margin-left:6px;">short excerpt: {chars} characters</span>'
+            )
+
         # Evidence table rides on tailor_html so the flag-off HTML is byte-identical.
         tailor_html += _evidence_html(j)
 
@@ -303,7 +375,7 @@ def _build_html(jobs: list[dict], warnings: list[str] | None = None,
             <a href="{j['url']}" style="font-weight:600;color:#111827;text-decoration:none;font-size:14px;">
               {j['title']}
             </a>{badge}{ghost_html}{apply_html}<br>
-            {where_html}{form_html}<span style="color:#6b7280;font-size:13px;">{j['company']} · {j['location']}{salary_html}</span>{contact_html}<br>
+            {where_html}{form_html}<span style="color:#6b7280;font-size:13px;">{j['company']} · {j['location']}{salary_html}</span>{contact_html}{row_notes}<br>
             <span style="color:#6b7280;font-size:12px;font-style:italic;">{j.get('reason','')}</span>
             {tailor_html}
             {kit_html}

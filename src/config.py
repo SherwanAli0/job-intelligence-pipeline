@@ -236,6 +236,26 @@ BAND_C_MAX = 15
 # Legacy alias retained for any code still importing MAX_RESULTS.
 MAX_RESULTS = BAND_A_MAX + BAND_B_MAX + BAND_C_MAX
 
+# -- Boards removed on 2026-12-02 -----------------------------------------------
+# Each answered HTTP 404 on its own public endpoint every time it was asked on
+# 1 and 2 December 2026, at least twice on each day and once without following
+# redirects (src/health_check.py now asks a 404 twice before it calls a board
+# gone). They cost a request in every run, returned nothing, and kept the
+# monthly Board Health Check failing; 29 of them were already gone on 1
+# November. A company that moved to another board can be added again under
+# its new address.
+#   Greenhouse: amplitude, blackforestlabs, carbonfuture, clarityai, clickhouse,
+#     doctolib, kayak, parloa, postman, razor-group, skyscanner, thoughtworks,
+#     truelayer, xai
+#   Lever: mistral, trustly, trustyou
+#   Ashby: browserbase, cursor, real
+#   Personio: appsfactory-gmbh, audibene, bbg, cabify, candis, celonis,
+#     crypto-finance, deepset, dermanostic, hypofriend, iqm, limehome, momox,
+#     payhawk, pitch, selfmade, sevdesk, smava, tangany, urbansportsclub
+#   Recruitee: constellr
+# celonis and cabify stay on Greenhouse and limehome on Recruitee, where they
+# still answer.
+
 # -- Companies with Greenhouse JSON API (free, no scraping needed) --------------
 # Add more slugs from: boards-api.greenhouse.io/v1/boards/{SLUG}/jobs
 # Verified: each slug returned 200 OK with > 0 jobs at time of addition.
@@ -251,7 +271,6 @@ GREENHOUSE_SLUGS = [
     "dept",            # 233 jobs, 5 in the Köln area
     "mindsquareag",    # 54 jobs - remote Pflichtpraktikum/Praxisphase IT Consulting
     "forvismazars",    # 187 jobs - Praktikum/Werkstudent Interne Revision & IT, Düsseldorf
-    "thoughtworks",    # 40 jobs - Cologne office, English; watch for student roles
     "valtech",         # 143 jobs, 6 in the Köln area
     # -- German tech / e-commerce (original list)
     # NOTE (health sweep): zalando, deepl, deliveryhero, cognigy, biontech,
@@ -260,11 +279,9 @@ GREENHOUSE_SLUGS = [
     # flixbus -> "flix" (slug renamed), personio already in PERSONIO_SLUGS.
     # zalando/biontech/cognigy/mangopay not on any free ATS at sweep time.
     "n26", "sumup",
-    "celonis", "flix", "zattoo", "razor-group",
+    "celonis", "flix", "zattoo",
     # -- German / EU AI-first startups (verified)
-    "parloa",          # 58 jobs, conversational AI agents
     "helsing",         # 105 jobs, defence AI
-    "blackforestlabs", # 12 jobs, image generation (FLUX)
     "traderepublic",   # fintech with AI/data work
     "raisin",          # 49 jobs, Berlin fintech
     # -- Top AI/ML labs hiring EU-remote
@@ -306,8 +323,6 @@ GREENHOUSE_SLUGS = [
     "adyen",           # 248 jobs
     "brex",            # 237 jobs
     "airbnb",          # 234 jobs
-    "xai",             # 221 jobs, Elon's AI
-    "doctolib",        # 213 jobs, EU health
     "gitlab",          # 173 jobs (remote-first)
     "intercom",        # 168 jobs
     "block",           # 168 jobs (Square's parent)
@@ -320,7 +335,6 @@ GREENHOUSE_SLUGS = [
     "lyft",            # 125 jobs
     "smartsheet",      # 124 jobs
     "instacart",       # 124 jobs
-    "postman",         # 118 jobs
     "flexport",        # 97 jobs
     "psiquantum",      # 85 jobs, quantum
     "dialpad",         # 82 jobs
@@ -328,7 +342,6 @@ GREENHOUSE_SLUGS = [
     "discord",         # 77 jobs
     "gusto",           # 74 jobs
     "monzo",           # 68 jobs, UK neobank
-    "amplitude",       # 66 jobs
     "getyourguide",    # 65 jobs, Berlin
     "mercury",         # 56 jobs, fintech
     "carta",           # 56 jobs
@@ -342,7 +355,6 @@ GREENHOUSE_SLUGS = [
     "project44",       # 37 jobs, logistics ML
     "mixpanel",        # 37 jobs
     "calendly",        # 21 jobs
-    "skyscanner",      # 20 jobs
     "stockx",          # 20 jobs
     "tomorrow",        # 16 jobs, Berlin neobank
     "dominodatalab",   # 13 jobs
@@ -359,12 +371,10 @@ GREENHOUSE_SLUGS = [
     "mercari",         # 3 jobs
     "solarisbank",     # 3 jobs, Berlin BaaS
     "netlify",         # 2 jobs
-    "kayak",           # 1 job
     "lottoland",       # 1 job
     "medium",          # 1 job
     # -- Discovery sweep batch (verified live) --
     "tripactions",     # Navan - 194 jobs
-    "clickhouse",      # ClickHouse - 175 jobs
     "tide",            # Tide - 121 jobs, UK neobank
     "coinbase",        # Coinbase - 71 jobs
     "dataiku",         # Dataiku - 59 jobs
@@ -380,11 +390,8 @@ GREENHOUSE_SLUGS = [
     "dkbcodefactory",  # DKB Code Factory - 21 jobs, Berlin banking tech
     "moonfare",        # Moonfare - 13 jobs, Berlin fintech
     # mangopay removed - 404 on Greenhouse (moved ATS, not on any free one)
-    "truelayer",       # TrueLayer - 9 jobs
     "bondora",         # Bondora - 8 jobs
     "copperco",        # Copper - 7 jobs
-    "clarityai",       # Clarity AI - 6 jobs, sustainability data
-    "carbonfuture",    # Carbonfuture - 3 jobs, Freiburg climate
     # -- E-commerce sweep batch (verified live) --
     "catawiki",        # Catawiki - 59 jobs, marketplace
     "gostudent",       # GoStudent - 29 jobs, Vienna edtech
@@ -402,14 +409,11 @@ GREENHOUSE_SLUGS = [
 # NOTE: hellofresh moved to GREENHOUSE_SLUGS (396 jobs there vs Lever).
 LEVER_SLUGS = [
     # nuri removed - 404 (Nuri/Bitwala ceased operations)
-    "mistral",         # 161 jobs, top AI lab - Paris, EU-hires
     "qonto",           # 35 jobs, French fintech, EU remote
     "moonpay",         # 24 jobs, fintech / crypto
     "neon",            # 14 jobs, Postgres-as-a-service
-    "trustyou",        # 5 jobs, Munich travel tech
     # -- Discovery sweep batch (verified live) --
     "agicap",          # Agicap - 49 jobs
-    "trustly",         # Trustly - 41 jobs, payments
     "alice-bob",       # Alice and Bob - 26 jobs, quantum (Paris)
     "doctrine",        # Doctrine - 20 jobs, legal AI
     "anybotics",       # ANYbotics - 12 jobs, robotics (Zurich)
@@ -450,7 +454,6 @@ PERSONIO_SLUGS = [
     # look like the Köln companies of those names. They are blank-name demo
     # boards (no office set / "Pioneers Club"), so they are NOT here.
     "gesis",               # 12, Köln + Mannheim - Leibniz institute, 4 HiWi posts
-    "appsfactory-gmbh",    # 25, Köln office - Werkstudent roles
     "areto",               # 7, Köln - data/BI consultancy (Databricks, Snowflake)
     "vytal",               # 2, Köln
     "foodforecast",        # 2, Köln - AI food-waste startup
@@ -461,20 +464,13 @@ PERSONIO_SLUGS = [
     "westwing",        # 61, e-commerce
     "vivid",           # 19, Berlin fintech
     "merantix",        # 19, Berlin AI venture studio
-    "pitch",           # 10, presentation SaaS
     "verivox",         # 9, comparison platform
-    "deepset",         # 6, RAG / search AI
     "horizn-studios",  # 5, travel goods
     "snocks",          # 5
     "circula",         # 4, expense management
-    "celonis",         # 3, process mining (also on Greenhouse)
     "wandelbots",      # 3, Dresden industrial robotics
-    "candis",          # 3, fintech
-    "audibene",        # 2, healthtech
-    "limehome",        # 2, hospitality
     "finway",          # 2, fintech
     "penta",           # 1, banking
-    "smava",           # 2, loan platform
     "personio",        # 1
     "ada",             # 1
     # -- Discovery sweep batch (verified live) --
@@ -502,37 +498,25 @@ PERSONIO_SLUGS = [
     "floy",            # Floy - 4, Munich medical AI
     "clark",           # Clark - 3, insurtech
     "finanzguru",      # Finanzguru - 3
-    "payhawk",         # Payhawk - 3
-    "tangany",         # Tangany - 3
     "hepster",         # hepster - 3
-    "sevdesk",         # sevDesk - 3
-    "crypto-finance",  # Crypto Finance - 3
     "finlex",          # Finlex - 3
     "temedica",        # Temedica - 3, Munich health
     "mediaire",        # Mediaire - 3, Berlin medical AI
     "climedo",         # Climedo - 3, health
-    "dermanostic",     # Dermanostic - 3
     "vivira",          # Vivira - 3, digital therapeutics
     "infiniteroots",   # Infinite Roots - 3, Hamburg biotech
     "project-eaden",   # Project Eaden - 3, foodtech
-    "iqm",             # IQM Quantum - 3
     "banxware",        # Banxware - 2
     "cashlink",        # Cashlink - 2
     "samedi",          # Samedi - 2, health
     "doctorly",        # Doctorly - 2, health
     "filics",          # Filics - 2, robotics
-    "hypofriend",      # Hypofriend - 1
     "vara",            # Vara - 1, Berlin medical AI
     "kipu-quantum",    # Kipu Quantum - 1, Berlin quantum
     # -- E-commerce sweep batch (verified live) --
-    "urbansportsclub", # Urban Sports Club - 38, Berlin fitness
     "tonies",          # Tonies - 13, audio for kids
     "everphone",       # Everphone - 9, Berlin device rental
     "connox",          # Connox - 4, Hannover home design
-    "selfmade",        # Selfmade - 3
-    "bbg",             # Berlin Brands Group - 3, e-com aggregator
-    "cabify",          # Cabify - 3, mobility
-    "momox",           # Momox - 2, Berlin recommerce
     "trbo",            # trbo - 1, Munich e-com personalization
     # -- Germany-wide English sweep 2026-09-07 (verified live) --
     "knime",           # KNIME - 10, Berlin/Konstanz data-science platform, English ads
@@ -687,7 +671,6 @@ ASHBY_SLUGS = [
     "speak",         # 40 jobs, language learning AI
     "dust",          # 25 jobs, agent platform (Paris)
     "linear",        # 23 jobs, dev tools (Berlin office)
-    "browserbase",   # 7 jobs, browser-as-a-service for agents
     "letta",         # 5 jobs, AI memory
     "weaviate",      # 4 jobs, vector DB
     # -- Discovery sweep batch (verified live) --
@@ -696,7 +679,6 @@ ASHBY_SLUGS = [
     "elevenlabs",      # ElevenLabs - 155 jobs, voice AI
     "cohere",          # Cohere - 123 jobs, LLM lab
     "plaid",           # Plaid - 106 jobs, fintech infra
-    "cursor",          # Cursor (Anysphere) - 95 jobs, AI code editor
     "lovable",         # Lovable - 76 jobs, AI app builder
     "faculty",         # Faculty - 73 jobs, AI consultancy
     "avelios-medical", # Avelios Medical - 51 jobs, Munich health
@@ -741,7 +723,6 @@ ASHBY_SLUGS = [
     "crisp",           # Crisp - 29 jobs, grocery
     "backmarket",      # Back Market - 24 jobs, refurbished
     "forto",           # Forto - 17 jobs, Berlin logistics
-    "real",            # Real - 14 jobs, retail
     "babbel",          # Babbel - 4 jobs, Berlin edtech
     "flink",           # Flink - 3 jobs, Berlin grocery
     "choco",           # Choco - 2 jobs, Berlin food supply
@@ -766,7 +747,6 @@ RECRUITEE_SLUGS = [
     "climeworks",    # Climeworks - 10 jobs, carbon capture (Zurich)
     "ethonai",       # EthonAI - 9 jobs, manufacturing AI (Zurich)
     "ginmon",        # Ginmon - 7 jobs, Frankfurt roboadvisor
-    "constellr",     # Constellr - 4 jobs, space/climate data
     "flower",        # Flower Labs - 4 jobs, federated LLM (GmbH)
     # -- E-commerce sweep batch (verified live) --
     "channable",     # Channable - 17 jobs, feed management

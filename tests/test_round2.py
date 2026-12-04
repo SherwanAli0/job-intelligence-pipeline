@@ -163,7 +163,10 @@ class TestRankOrdering:
     def test_breaker_warnings_reach_the_health_warnings(self, monkeypatch):
         monkeypatch.setattr(liveness.requests, "get", lambda *a, **k: _Resp(404))
         monkeypatch.setattr(application_kit, "enrich_with_kits", lambda top: None)
-        scored = [_gh(n, score=90 - n) for n in range(6)]
+        # Six different jobs: one title at one employer is one job, and since
+        # 2026-12-01 node_rank merges such copies into one row as well.
+        scored = [_j(f"Junior Data Scientist {n}", id=f"gh{n}", url=GH.format(n), score=90 - n)
+                  for n in range(6)]
         for j in scored:
             j["_track"] = "DS"
         out = main.node_rank({"scored": scored, "health_warnings": ["earlier warning"]})

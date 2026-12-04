@@ -229,6 +229,658 @@ def _loose_from_key(k: str) -> str:
     return f"{_loose_company(c)}::{_loose_title(t)}"
 
 
+# -- One row per job, across sources and languages (2026-12-01) ----------------
+# The loose key still let one job reach the inbox two or three times in the
+# week of 25 November to 1 December 2026, because its copies differ in
+# language or in how the employer is named:
+#   "Werkstudent (AI & Software Engineering)" (LinkedIn) and "Working Student
+#   (AI & Software Engineering)" (Indeed), Endress+Hauser, in one email;
+#   "Student assistant (f/m/x) - Virtual laboratory for AI in automated
+#   driving" from "DLR" in the morning and from "German Aerospace Center
+#   (DLR)" in the evening, with its German version "Werkstudent (w/m/d) -
+#   Virtuelles Labor für KI im autonomen Fahren" in the same evening email;
+#   "... Data Analytics in Master Data Governance" from the Arbeitsagentur and
+#   from Airbus's Workday board, whose rows carry the board name "ag";
+#   "Werkstudent KI & Datenanalyse Firmenkundengeschäft - Düsseldorf" and
+#   "... - Münster" (Provinzial): one role at two sites, two rows.
+# One identity for the three places that decide it: the merge of copies
+# before the filters, the filter for jobs already emailed, and a last merge
+# among the jobs of one email (node_rank). Two tiers:
+#   1. The loose key, as before; or the same employer and the same title once
+#      the role word is said one way (Werkstudent = Working Student;
+#      Praktikum = Praktikant = Intern = Internship; studentische Hilfskraft =
+#      SHK = HiWi = Student Assistant), gender markers and a requisition number
+#      are left out and a place at the end of the title is cut. The title must
+#      name the work besides the role word. The employer is the company's
+#      leading word (two when the first says nothing, as in the loose key) or
+#      the employer behind a Workday board name; an acronym, in brackets or as
+#      a first word in capitals ("German Aerospace Center (DLR)", "DLR"),
+#      counts only at the same place. No date limit, like the loose key.
+#   2. Two versions of one ad at the same employer and place, seen within
+#      _LANG_COPY_DAYS days, with the same kind of role: the same role word and
+#      the same title words in the same order once filler words go and German
+#      title words are put into English ("Praktikum im Bereich Customer
+#      Analytics & Insights", "Internship Customer Analytics & Insights"); or a
+#      German and an English title with the same words in any order, or, when
+#      the German title is mostly words put into English, one word in five
+#      apart ("autonomen" against "automated").
+# A wrong merge hides a job for good, a missed one repeats a row, so every
+# condition errs towards two rows: two different jobs of one employer ("AI
+# Security and Compliance Intern" and "Data Analytics and HSE Engagement
+# Intern", DHL, Bonn) meet none of them, two titles in one language must keep
+# their word order, and copies are joined only when every copy on each side
+# names the same employer.
+# JOBHUNTER_SAME_JOB=off restores the loose key alone in all three places.
+def _same_job_on() -> bool:
+    return os.environ.get("JOBHUNTER_SAME_JOB", "on").strip().lower() != "off"
+
+
+# Copies found in one run always count as seen together; against the emailed
+# memory this is the distance to the day the other copy was emailed or posted.
+_LANG_COPY_DAYS = 4
+
+# The employment-form word, said one way. A compulsory internship
+# ("Pflichtpraktikum") is advertised apart from a voluntary one, so it stays a
+# word of the title (Bosch, Abstatt, had both ads in the week to 1 December).
+# Werkstudent and studentische Hilfskraft are one kind of role, joined only
+# between two languages: DLR advertises one job as "Student assistant" in
+# English and as "Werkstudent" in German.
+_GENDER_SUFFIX = r"(?:\s?[:*_/]\s?in(?:nen)?\b|\(in(?:nen)?\)|\b)"
+_ROLE_WORDS = (
+    ("werkstudent", re.compile(
+        r"\bwerk\s?student(?:in(?:nen)?|en)?" + _GENDER_SUFFIX
+        + r"|\bwerkstudierende[nr]?\b|\bworking\s+students?\b")),
+    ("praktikum", re.compile(
+        r"\bpraktik(?:um|ums|a)\b|\bpraktikant(?:in(?:nen)?|en)?" + _GENDER_SUFFIX
+        + r"|\binterns?\b|\binternships?\b")),
+    ("hilfskraft", re.compile(
+        r"\bstudentische[nr]?\s+(?:hilfskr(?:aft|äfte)|aushilfen?|mitarbeiter(?:in(?:nen)?)?)\b"
+        r"|\bstudent(?:ische[nr]?)?\s+(?:assistants?|assistenz)\b|\bshk\b|\bhiwis?\b")),
+)
+_ROLE_KIND = {"werkstudent": "student", "hilfskraft": "student", "praktikum": "intern"}
+_ROLE_IN_ENGLISH = re.compile(r"working|intern|student\s+assistant")
+
+# Workday boards are read by board name, and scrapers.scrape_workday_cxs keeps
+# that name as the company. Where it is not the employer's leading word:
+_WORKDAY_BOARD_EMPLOYER = {
+    "ag": "airbus", "db": "deutsche bank", "freseniusmedicalcare": "fresenius",
+    "analogdevices": "analog", "thermofisher": "thermo", "gevernova": "ge",
+}
+# "German Aerospace Center (DLR)" and "DLR": an acronym in brackets, or a first
+# word in capitals, is a second name for the employer. Short names collide
+# across employers, so tier 1 trusts one only at the same place. Country,
+# legal-form and department codes are no names.
+_BRACKET_ACRONYM = re.compile(r"\(\s*([A-Z][A-Z0-9&+.\-]{1,9})\s*\)")
+_CAPITALS_FIRST_WORD = re.compile(r"\s*([A-Z][A-Z0-9&+]{1,9})(?![\w.])")
+_NOT_AN_ACRONYM = frozenset({
+    "DE", "GER", "DEU", "EU", "EMEA", "DACH", "USA", "US", "UK", "GB", "CH", "AT", "NL", "FR",
+    "AG", "SE", "KG", "OHG", "GMBH", "MBH", "EV", "E.V.", "INC", "LTD", "LLC", "PLC", "NRW",
+    "HQ", "IT", "HR", "R&D", "RD", "QA", "PR", "AI", "KI", "ML", "BI", "DI", "CT", "BU", "NA",
+    "THE", "DIE", "DER", "DAS",
+})
+# A first word that names a country says nothing about the employer: "German
+# Aerospace Center" and "German Research Center for Artificial Intelligence"
+# are two employers. (The loose key, which tier 1 still includes, keeps
+# "german" alone, so it joins nothing less than before.)
+_COUNTRY_FIRST_WORD = frozenset({"german", "european", "europäische", "europäisches", "international"})
+# A staffing agency or a job platform advertises its clients' jobs under its
+# own name (the week to 1 December had Randstad, Akkodis, Michael Page, Hays,
+# Brunel, Haystack): one title at two sites is often two clients. Only the
+# loose key joins their ads, as before.
+_RE_STAFFING_AGENCY = re.compile(
+    r"randstad|adecco|manpower|\bhays\b|robert\s*half|michael\s*page|page\s*personnel|akkodis|brunel|"
+    r"amadeus\s*fire|\bgulp\b|orizon|experis|\bmodis\b|grafton|kelly\s*services|trenkwalder|tempton|"
+    r"haystack|personal(?:dienst|service|vermittlung|beratung|berater|management|leasing|partner)|"
+    r"\bpersonal\b|zeitarbeit|arbeitnehmer(?:ü|ue)berlassung|recruit|staffing|headhunt",
+    re.IGNORECASE)
+
+
+def _company_ids(company: str, source: str = "") -> tuple[frozenset, frozenset]:
+    """(the leading-word names tier 1 knows an employer by, its acronyms);
+    none for a staffing agency."""
+    if _RE_STAFFING_AGENCY.search(company or ""):
+        return frozenset(), frozenset()
+    toks = re.findall(r"[a-z0-9äöüß]+", _normalize_company(company))
+    names = set()
+    if toks:
+        # A one-letter first word ("E.ON" -> "e") is no name on its own either.
+        generic = (toks[0] in _GENERIC_FIRST_WORD or toks[0] in _COUNTRY_FIRST_WORD
+                   or len(toks[0]) == 1)
+        names.add(" ".join(toks[:2]) if generic and len(toks) > 1 else toks[0])
+    raw = company or ""
+    found = [m.group(1) for m in _BRACKET_ACRONYM.finditer(raw)]
+    first = _CAPITALS_FIRST_WORD.match(raw)
+    if first:
+        found.append(first.group(1))
+    acronyms = set()
+    for name in found:
+        name = name.rstrip(".-")
+        if len(name) >= 2 and name.upper() not in _NOT_AN_ACRONYM:
+            acronyms.add(name.lower())
+    if source == "Workday-CXS":
+        employer = _WORKDAY_BOARD_EMPLOYER.get(raw.strip().lower())
+        if employer:
+            names.add(employer)
+    return frozenset(names), frozenset(acronyms)
+
+
+def _fold_place(s: str) -> str:
+    s = (s or "").lower().replace("ß", "ss")
+    for a, b in (("ä", "a"), ("ö", "o"), ("ü", "u"), ("ae", "a"), ("oe", "o"), ("ue", "u")):
+        s = s.replace(a, b)
+    return s
+
+
+_PLACE_ALIAS = {"munich": "munchen", "cologne": "koln", "nuremberg": "nurnberg",
+                "hanover": "hannover", "brunswick": "braunschweig"}
+_PLACE_NOT_A_TOWN = (
+    "germany", "deutschland", "federal republic of germany", "nrw", "north rhine-westphalia",
+    "north rhine westphalia", "nordrhein-westfalen", "nordrhein westfalen", "remote", "hybrid",
+    "homeoffice", "home office", "home-office", "mobile", "europe", "europa", "emea", "dach",
+    "worldwide", "anywhere", "bundesweit", "deutschlandweit", "germany-wide", "multiple locations",
+    "various locations", "locations", "location", "standorte", "standort", "kreis", "landkreis",
+    "region", "metropolregion", "area", "greater",
+)
+_PLACE_CACHE: dict = {}
+
+
+def _place_lists() -> tuple[frozenset, frozenset]:
+    """(words that are no town, town names a title may end with), folded."""
+    if not _PLACE_CACHE:
+        from filters import GERMAN_PLACES, OTHER_STATE_NAMES
+        _PLACE_CACHE["drop"] = frozenset(_fold_place(w) for w in _PLACE_NOT_A_TOWN + tuple(OTHER_STATE_NAMES))
+        _PLACE_CACHE["towns"] = frozenset(
+            _fold_place(w) for w in tuple(GERMAN_PLACES) + _COMMUTABLE_FROM_BONN
+            + _NON_COMMUTABLE_DE_CITIES + tuple(_PLACE_ALIAS) + ("frankfurt am main",))
+    return _PLACE_CACHE["drop"], _PLACE_CACHE["towns"]
+
+
+def _place_keys(location: str) -> frozenset:
+    """The towns a location names, folded: "Düsseldorf, North Rhine-Westphalia,
+    Germany" -> {"dusseldorf"}; "Germany" and "Remote" name none."""
+    drop, _ = _place_lists()
+    keys = set()
+    for part in re.split(r"[,;/|·()]|\s[-–—]\s", (location or "").lower()):
+        p = re.sub(r"\bst\.?\s+", "sankt ", part.strip())
+        p = _fold_place(re.sub(r"\d+", " ", p))
+        p = re.split(r"\s(?:am|an der|an|im|bei|a\.\s?d\.)\s", f" {' '.join(p.split())} ")[0]
+        p = p.strip(" .-")
+        if len(p) > 2 and p not in drop:
+            keys.add(_PLACE_ALIAS.get(p, p))
+    return frozenset(keys)
+
+
+# "... - Düsseldorf", "... (Münster)", "... in Köln oder remote": a place at the
+# end of a title. Only a separated tail made of nothing but place names goes,
+# so "Remote Sensing", "Data Analyst - Marketing" and "Developer - Mobile" (the
+# apps, not the way of working) keep their words.
+_TITLE_TAIL_SEP = re.compile(r"\s[-–—|]\s|,\s|\s\(|\sin\s")
+_TITLE_TAIL_SPLIT = re.compile(r"\s*(?:/|,|&|\+|\bund\b|\boder\b|\bor\b|\band\b)\s*")
+_TITLE_TAIL_FILLER = re.compile(r"\b(?:standorte?|locations?|in|am|im)\b|100\s?%")
+_TITLE_TAIL_MODE = frozenset({"remote", "hybrid", "homeoffice", "home office", "vor ort",
+                              "onsite", "on site", "bundesweit", "deutschlandweit"})
+
+
+def _strip_title_tail(t: str, location: str = "") -> str:
+    _, towns = _place_lists()
+    places = towns | _place_keys(location)
+    for _ in range(2):
+        cut = None
+        for cut in _TITLE_TAIL_SEP.finditer(t):
+            pass
+        if cut is None:
+            break
+        tail = _TITLE_TAIL_FILLER.sub(" ", t[cut.end():].strip(" )"))
+        parts = [" ".join(p.split()) for p in _TITLE_TAIL_SPLIT.split(tail)]
+        parts = [_fold_place(p) for p in parts if p]
+        head = t[:cut.start()].strip(" -–—|,(")
+        if not parts or not head or not all(p in places or p in _TITLE_TAIL_MODE for p in parts):
+            break
+        t = head
+    return t
+
+
+# Gender markers _ANY_GENDER_MARKER does not know: "(m/v/x)", "(w/m/div.)".
+_MORE_GENDER_MARKER = re.compile(
+    r"\(\s*(?:[mwfdxvin*]|div\.?|divers)(?:\s*/\s*(?:[mwfdxvin*]|div\.?|divers)){1,3}\s*\)")
+
+
+def _title_parts(title: str, location: str = "") -> tuple[tuple, list, int, int]:
+    """(role words said one way, the other words of the title in order, how
+    many role words were written in German, how many in English)."""
+    t = _ANY_GENDER_MARKER.sub(" ", _normalize(title))
+    t = _MORE_GENDER_MARKER.sub(" ", t)
+    t = _REQ_ID_TAIL.sub("", t.strip())
+    t = _strip_title_tail(t, location)
+    t = _REQ_ID_TAIL.sub("", t.strip())
+    roles, german, english = [], 0, 0
+    for canon, rx in _ROLE_WORDS:
+        for m in rx.finditer(t):
+            if _ROLE_IN_ENGLISH.match(m.group(0)):
+                english += 1
+            else:
+                german += 1
+        t, n = rx.subn(" ", t)
+        if n:
+            roles.append(canon)
+    return tuple(roles), re.findall(r"[a-z0-9äöüß]+", t), german, english
+
+
+# German title words in English, for tier 2 only. Inflected forms ("virtuelles",
+# "autonomen") and two-part compounds ("datenanalyse", "softwareentwicklung")
+# are found from these. Kept small and one-to-one: a word that has two
+# translations would make two different titles look alike.
+_DE_TITLE_WORDS = {
+    "daten": "data", "analyse": "analysis", "analysen": "analysis", "analytik": "analytics",
+    "ki": "ai", "künstlich": "artificial", "intelligenz": "intelligence", "maschinell": "machine",
+    "lernen": "learning", "entwicklung": "development", "entwickler": "developer",
+    "entwicklerin": "developer", "anwendung": "application", "anwendungen": "application",
+    "forschung": "research", "wissenschaft": "science", "wissenschaften": "science",
+    "wissenschaftlich": "scientific", "informatik": "computer science",
+    "wirtschaftsinformatik": "business informatics", "automatisierung": "automation",
+    "digitalisierung": "digitalization", "prozess": "process", "prozesse": "process",
+    "optimierung": "optimization", "sicherheit": "security", "qualität": "quality",
+    "qualitätssicherung": "quality assurance", "virtuell": "virtual", "labor": "laboratory",
+    "autonom": "autonomous", "fahren": "driving", "fahrzeug": "vehicle", "fahrzeuge": "vehicle",
+    "steuerung": "control", "bild": "image", "verarbeitung": "processing", "sprach": "language",
+    "sprache": "language", "modell": "model", "modelle": "model", "modellierung": "modeling",
+    "berichtswesen": "reporting", "bericht": "report", "berichte": "report", "vertrieb": "sales",
+    "einkauf": "procurement", "beschaffung": "procurement", "logistik": "logistics",
+    "produktion": "production", "fertigung": "manufacturing", "energie": "energy",
+    "kunde": "customer", "kunden": "customer", "finanzen": "finance",
+    "rechnungswesen": "accounting", "technologie": "technology", "technologien": "technology",
+    "technik": "engineering", "strategie": "strategy", "projekt": "project", "projekte": "project",
+    "unterstützung": "support", "werkzeug": "tool", "werkzeuge": "tool", "plattform": "platform",
+    "infrastruktur": "infrastructure", "architektur": "architecture", "system": "system",
+    "systeme": "system", "schnittstelle": "interface", "schnittstellen": "interface",
+    "visualisierung": "visualization", "stammdaten": "master data", "agent": "agent",
+    "agenten": "agent", "generativ": "generative", "robotik": "robotics",
+    "elektrotechnik": "electrical engineering", "maschinenbau": "mechanical engineering",
+    "maschine": "machine", "maschinen": "machine", "netz": "network", "netze": "network",
+    "netzwerk": "network", "absicherung": "validation", "geschäft": "business",
+    "mathematik": "mathematics", "statistik": "statistics", "physik": "physics",
+    "medizin": "medicine", "medizinisch": "medical", "gesundheit": "health",
+    "nachhaltigkeit": "sustainability", "mobilität": "mobility", "luftfahrt": "aviation",
+    "raumfahrt": "space", "kommunikation": "communication", "betrieb": "operations",
+    "wartung": "maintenance", "überwachung": "monitoring", "lösung": "solution",
+    "lösungen": "solution", "dokumentation": "documentation", "industrie": "industry",
+    "digital": "digital", "global": "global", "intelligent": "intelligent",
+    "innovation": "innovation", "innovationen": "innovation",
+}
+# English words that German compounds borrow ("Datenmanagement",
+# "Softwareentwicklung"); a compound needs at least one German part.
+_EN_COMPOUND_PARTS = frozenset({
+    "software", "management", "engineering", "integration", "governance", "cloud", "data", "test",
+    "service", "web", "it", "app", "analytics", "controlling", "marketing", "design", "business",
+    "security", "simulation", "plattform", "tool", "tools",
+})
+# Words that carry no topic. The German and the English ones also tell the
+# language of a title ("Praktikum im Bereich ...", "... for AI in ...").
+_DE_FILLER = frozenset({
+    "und", "oder", "sowie", "für", "fur", "fuer", "im", "der", "die", "das", "des", "dem", "den",
+    "von", "vom", "zur", "zum", "mit", "bei", "auf", "am", "als", "aus", "ein", "eine", "einen",
+    "einer", "eines", "bereich", "bereichen", "schwerpunkt", "fokus",
+})
+_EN_FILLER = frozenset({
+    "and", "or", "for", "the", "of", "with", "at", "on", "to", "as", "a", "area", "field", "focus",
+    "within", "into",
+})
+_TITLE_FILLER = _DE_FILLER | _EN_FILLER | {"in", "an"}
+_EN_SYNONYM = {"lab": "laboratory", "labs": "laboratory"}
+_EN_BIGRAM = {("artificial", "intelligence"): "ai", ("machine", "learning"): "ml"}
+
+
+def _fold_de(w: str) -> str:
+    return w.replace("ä", "ae").replace("ö", "oe").replace("ü", "ue").replace("ß", "ss")
+
+
+_DE_EN = {_fold_de(k): v for k, v in _DE_TITLE_WORDS.items()}
+_WORD_EN_CACHE: dict = {}
+
+
+def _de_word(w: str):
+    """(English, is it German) for a folded German title word, inflected or
+    not; None if unknown. A word spelled the same in both languages ("system",
+    "digital", "agents") proves nothing about the language; "systeme" does."""
+    if w in _DE_EN:
+        return _DE_EN[w], _DE_EN[w] != w
+    for end in ("en", "er", "es", "em", "e", "n", "s"):
+        stem = w[:-len(end)]
+        if w.endswith(end) and len(stem) >= 3 and stem in _DE_EN:
+            return _DE_EN[stem], end != "s" or _DE_EN[stem] != stem
+    return None
+
+
+def _title_word_en(w: str) -> tuple[tuple, bool]:
+    """(English words for one title word, whether the word was German)."""
+    hit = _WORD_EN_CACHE.get(w)
+    if hit is not None:
+        return hit
+    f = _fold_de(w)
+    found = _de_word(f)
+    out = (tuple(found[0].split()), found[1]) if found else None
+    if out is None:
+        # Two-part compounds, with or without the linking s: "datenanalyse",
+        # "softwareentwicklung", "qualitaetsmanagement".
+        for i in range(3, len(f) - 3):
+            a, b = f[:i], f[i:]
+            a_de = _de_word(a) or (_de_word(a[:-1]) if a.endswith("s") else None)
+            b_de = _de_word(b)
+            if ((a_de or a in _EN_COMPOUND_PARTS) and (b_de or b in _EN_COMPOUND_PARTS)
+                    and (a_de or b_de)):
+                out = (tuple((a_de[0] if a_de else a).split())
+                       + tuple((b_de[0] if b_de else b).split()), True)
+                break
+    if out is None:
+        out = ((_EN_SYNONYM.get(w, w),), bool(re.search(r"[äöüß]", w)))
+    _WORD_EN_CACHE[w] = out
+    return out
+
+
+def _singular(w: str) -> str:
+    if len(w) > 4 and w.endswith("ies"):
+        return w[:-3] + "y"
+    if w.endswith(("sses", "xes", "ches", "shes")):
+        return w[:-2]
+    if len(w) > 3 and w.endswith("s") and not w.endswith(("ss", "us", "is", "ics")):
+        return w[:-1]
+    return w
+
+
+def _title_tokens(words: list) -> tuple[tuple, float, int, int, int]:
+    """The title's words in English and in order, filler words left out; the
+    share of them that were German; how many were German; how many filler
+    words were German, and how many English. One-letter words stay: "E/E",
+    "C++" and "R" tell two titles apart."""
+    out, german, counted, de_fill, en_fill = [], 0, 0, 0, 0
+    for w in words:
+        if w in _TITLE_FILLER:
+            de_fill += w in _DE_FILLER
+            en_fill += w in _EN_FILLER
+            continue
+        en, de = _title_word_en(w)
+        counted += 1
+        german += de
+        out.extend(en)
+    toks, i = [], 0
+    while i < len(out):
+        pair = tuple(out[i:i + 2])
+        if pair in _EN_BIGRAM:
+            toks.append(_EN_BIGRAM[pair])
+            i += 2
+            continue
+        toks.append(_singular(out[i]))
+        i += 1
+    seq = tuple(t for t in toks if t not in _TITLE_FILLER)
+    return seq, german / max(1, counted), german, de_fill, en_fill
+
+
+def _title_language(german: int, english: int, share: float) -> str:
+    """"en" for a title with an English word (role or filler) and no German
+    one; "de" for one with no English word and two German words, or mostly
+    German title words; "" for mixed or unknown titles."""
+    if english and not german:
+        return "en"
+    if german and not english and (german >= 2 or share >= 0.5):
+        return "de"
+    return ""
+
+
+def _iso_day(value):
+    """Day number of an ISO date or timestamp ("2026-11-25", "2026-11-25T13:56:36Z"); None otherwise."""
+    m = re.match(r"\s*(\d{4})-(\d{2})-(\d{2})", str(value or ""))
+    if not m:
+        return None
+    from datetime import date as _date
+    try:
+        return _date(int(m.group(1)), int(m.group(2)), int(m.group(3))).toordinal()
+    except ValueError:
+        return None
+
+
+class _Ident:
+    """What the two tiers compare. Built once per copy."""
+    __slots__ = ("loose", "names", "acronyms", "title", "roles", "kind", "seq", "tokens", "share",
+                 "lang", "place", "days")
+
+
+def _ident(j: dict, seen_day=None) -> _Ident:
+    i = _Ident()
+    i.loose = _loose_key(j)
+    i.names, i.acronyms = _company_ids(j.get("company") or "", j.get("source") or "")
+    roles, words, role_de, role_en = _title_parts(j.get("title") or "", j.get("location") or "")
+    i.seq, i.share, de_words, de_fill, en_fill = _title_tokens(words)
+    i.tokens = frozenset(i.seq)
+    # The title must name the work besides the role word: "Werkstudent
+    # (m/w/d)" and "Working Student (m/f/d)" of one employer can be two jobs.
+    i.title = " ".join(roles + tuple(words)) if i.seq else ""
+    i.roles = frozenset(roles)
+    i.kind = frozenset(_ROLE_KIND[r] for r in roles)
+    i.lang = _title_language(role_de + de_fill + de_words, role_en + en_fill, i.share)
+    i.place = _place_keys(j.get("location") or "")
+    days = {seen_day} if seen_day is not None else set()
+    posted = _iso_day(j.get("posted_at"))
+    if posted is not None:
+        days.add(posted)
+    i.days = frozenset(days)
+    return i
+
+
+def _exact_keys(i: _Ident) -> list:
+    """Tier 1: the loose key; employer and title for every leading-word name
+    of the employer, and for every acronym at each of its places."""
+    keys = [("L", i.loose)] if i.loose.strip(":") else []
+    if i.title:
+        keys.extend(("C", c, i.title) for c in i.names)
+        keys.extend(("A", c, i.title, p) for c in i.acronyms for p in i.place)
+    return keys
+
+
+def _same_employer(a: _Ident, b: _Ident) -> bool:
+    """The same leading-word name, or the same acronym at the same place."""
+    return bool(a.names & b.names) or bool(a.acronyms & b.acronyms and a.place & b.place)
+
+
+def _language_copies(a: _Ident, b: _Ident) -> bool:
+    """Tier 2: two versions of one ad (see the block comment above)."""
+    if not (a.place & b.place) or a.kind != b.kind or not _same_employer(a, b):
+        return False
+    if not any(abs(x - y) <= _LANG_COPY_DAYS for x in a.days for y in b.days):
+        return False
+    if len(a.seq) < 2 or len(b.seq) < 2:
+        return False
+    if a.roles == b.roles and a.seq == b.seq:
+        return True                       # filler words, spelling, a word put into English
+    # Otherwise only a German and an English title: in one language a
+    # different word order or role word can be another job ("Intern Service
+    # Sales" and "Intern Sales Service", KONE; Werkstudent and studentische
+    # Hilfskraft at one institute).
+    if {a.lang, b.lang} != {"de", "en"}:
+        return False
+    if a.tokens == b.tokens:
+        return True
+    # One word in five apart, only where the German title is mostly words put
+    # into English: DLR's "autonomen Fahren" is "automated driving" in its
+    # English ad. One German word in an English title is no language version:
+    # MSX International's "Data and AI Expert Aftersales - Automotive" and
+    # "Data and AI Expert Vertrieb - Automotive" are two jobs.
+    de = a if a.lang == "de" else b
+    shared = len(a.tokens & b.tokens)
+    return (de.share >= 0.5 and shared >= 4
+            and 5 * shared >= 4 * max(len(a.tokens), len(b.tokens)))
+
+
+def _one_job(a: _Ident, b: _Ident) -> bool:
+    return bool(set(_exact_keys(a)) & set(_exact_keys(b))) or _language_copies(a, b)
+
+
+def _group_copies(jobs: list[dict], identity: bool = True, ready=None) -> list[list[dict]]:
+    """The copies of each job, in input order; groups in the order of their
+    first copy. Rows with neither company nor title are left out, as the
+    loose-key merge always did. `ready(job)`: may this row be joined by more
+    than the loose key (None: every row may)."""
+    if not identity:
+        by_key: dict[str, list] = {}
+        for j in jobs:
+            key = _loose_key(j)
+            if key.strip(":"):
+                by_key.setdefault(key, []).append(j)
+        return list(by_key.values())
+    from datetime import date as _date
+    today = _date.today().toordinal()
+    rows, ids = [], []
+    for j in jobs:
+        ident = _ident(j, today)
+        if ident.loose.strip(":"):
+            rows.append(j)
+            ids.append(ident)
+    parent = list(range(len(rows)))
+    members = {i: [i] for i in range(len(rows))}
+    ok = [ready is None or bool(ready(j)) for j in rows]
+
+    def find(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    def join(a, b):
+        ra, rb = sorted((find(a), find(b)))
+        if ra != rb:
+            parent[rb] = ra
+            members[ra].extend(members.pop(rb))
+
+    def may_join(ra, rb):
+        """Every copy on each side is ready and names the same employer: the
+        loose key joins "German Aerospace Center" and "German Research Center"
+        ads of one title, and DLR's own copy must not follow into that pair."""
+        return (all(ok[p] for p in members[ra] + members[rb])
+                and all(_same_employer(ids[p], ids[q]) for p in members[ra] for q in members[rb]))
+
+    # The loose key joins what it always joined.
+    first: dict = {}
+    for i, ident in enumerate(ids):
+        if ident.loose in first:
+            join(first[ident.loose], i)
+        else:
+            first[ident.loose] = i
+    # Employer and title (tier 1 beyond the loose key).
+    holders: dict = {}
+    for i, ident in enumerate(ids):
+        for key in _exact_keys(ident):
+            if key[0] != "L":
+                holders.setdefault(key, []).append(i)
+    for held in holders.values():
+        for n, i in enumerate(held):
+            for k in held[:n]:
+                ra, rb = find(k), find(i)
+                if ra == rb:
+                    break
+                if may_join(ra, rb):
+                    join(ra, rb)
+                    break
+    # Tier 2 compares copies of one employer at one place only.
+    buckets: dict = {}
+    for i, ident in enumerate(ids):
+        if ident.place and len(ident.seq) >= 2:
+            for name in [("N", c) for c in ident.names] + [("A", c) for c in ident.acronyms]:
+                for p in ident.place:
+                    buckets.setdefault((name, p), []).append(i)
+
+    def tells(i):
+        return bool(ids[i].place) and len(ids[i].seq) >= 2
+
+    for bucket in buckets.values():
+        for x in range(len(bucket)):
+            for y in range(x + 1, len(bucket)):
+                a, b = bucket[x], bucket[y]
+                ra, rb = find(a), find(b)
+                if ra == rb or not _language_copies(ids[a], ids[b]):
+                    continue
+                # Every copy with the words to tell agrees as well, so versions
+                # never chain two different jobs.
+                if may_join(ra, rb) and all(
+                        _one_job(ids[p], ids[q]) for p in members[ra] if tells(p)
+                        for q in members[rb] if tells(q)):
+                    join(ra, rb)
+    return [[rows[i] for i in sorted(members[r])] for r in sorted(members)]
+
+
+def _own_site(j: dict) -> bool:
+    """The employer's own board or ATS, not a job board or a web search."""
+    src = j.get("source", "")
+    return src in _LONG_LIVED_SOURCES or src in _EMPLOYER_ATS_SOURCES
+
+
+def _ad_language(j: dict) -> str:
+    """"en" when the ad text reads as English, "de" when it is long enough to
+    judge and does not, "" when it is too short to tell."""
+    body = (j.get("description") or "").lower()
+    if j.get("_stub") or len(re.findall(r"[a-zäöüß]+", body)) < _BODY_MIN_WORDS:
+        return ""
+    return "en" if _reads_as_english(body) else "de"
+
+
+def _text_judged(j: dict) -> bool:
+    """May this copy be joined before the filters by more than the loose key?
+    Only when its text can be judged, or when it is known by title only (it
+    never wins against a copy with text). The copy kept must pass the language
+    filter wherever the other would: a German ad kept against an English copy
+    that is still a stub is dropped for a full-time role while the stub is
+    marked seen with it, and a stub kept against an ad with text is lost when
+    its page cannot be fetched. Such copies stay two rows until the last merge
+    in node_rank, after both were read and scored."""
+    return bool(j.get("_by_hand")) or _ad_language(j) != ""
+
+
+def _copy_note(j: dict) -> dict:
+    """What the email row and the emailed memory keep of a merged copy."""
+    return {"id": j.get("id") or "", "key": _digest_key(j), "url": j.get("url") or "",
+            "source": j.get("source") or "", "location": j.get("location") or ""}
+
+
+def _merge_copies(kept: dict, group: list[dict], identity: bool = True) -> None:
+    """Record every copy of the job on the kept one."""
+    # Every source the job was seen on survives on the kept copy
+    # (2026-11-13): until then only the winner's source was recorded, so
+    # per-source yield credited company boards with jobs LinkedIn and
+    # Indeed had found too (both have priority 0 and lose every tie).
+    kept["_seen_on"] = sorted({s for c in group for s in (c.get("_seen_on") or [c.get("source", "")])})
+    # Every id merged into the kept copy (2026-11-17). The copies that
+    # lose are the same job, and node_persist marks them seen with it.
+    # Until then a losing copy stayed unseen: when it turned up alone on
+    # a later day it looked like a job the pipeline had never read.
+    merged = {i for c in group for i in (c.get("_merged_ids") or [])} | {c.get("id") for c in group}
+    kept["_merged_ids"] = sorted(i for i in merged if i and i != kept.get("id"))
+    if not identity:
+        return
+    # Each other copy's link, source, place and company+title key (2026-12-01):
+    # the email row says where else the job stands, and node_persist records
+    # the keys as emailed, so a copy that comes back alone is blocked.
+    also, seen = [], set()
+    for c in group:
+        notes = list(c.get("_also") or []) + ([] if c is kept else [_copy_note(c)])
+        for e in notes:
+            mark = (e.get("id"), e.get("url"))
+            if e.get("id") == kept.get("id") or mark in seen:
+                continue
+            seen.add(mark)
+            also.append(e)
+    kept["_also"] = also
+    # One role at several sites: the other places, for the email row.
+    here = _place_keys(kept.get("location") or "")
+    places = []
+    for e in also:
+        loc = str(e.get("location") or "")
+        keys = _place_keys(loc)
+        # The town as written: "Nordrhein-Westfalen, Münster" -> "Münster".
+        name = next((p.strip() for p in loc.split(",") if _place_keys(p)), "")
+        if keys and not keys & here and name and name not in places:
+            places.append(name)
+            here = here | keys
+    kept["_also_places"] = places
+
+
 def _in_focus(j: dict) -> bool:
     """Would this copy survive the focus-area rule? Probes a copy, so the job
     itself is not tagged here. Unknown wins, as in the filter itself."""
@@ -252,50 +904,119 @@ def _dedup_cross_source(jobs: list[dict]) -> list[dict]:
     every day, for as long as the Munich copy stayed listed. So the copy that
     is inside the focus area wins first; source priority and description
     length only break ties between copies that are equally reachable.
+
+    Since 2026-12-01 the copies are found by the identity above (one employer,
+    one title in any of its spellings and languages), and among copies that
+    are equally reachable the one with an English ad text wins, then the
+    employer's own site, then, between two job boards, the copy with more
+    text: a 500-character Adzuna snippet no longer beats a full LinkedIn ad.
     """
-    best: dict[str, dict] = {}
-    for j in jobs:
-        key = _loose_key(j)
-        if not key.strip(":"):
+    identity = _same_job_on()
+    try:
+        groups = _group_copies(jobs, identity, ready=_text_judged)
+    except Exception as e:                    # a run is never lost to the identity: the loose key as before
+        print(f"[One row per job] merge before the filters fell back to the loose key: {type(e).__name__}")
+        identity = False
+        groups = _group_copies(jobs, False)
+    out = []
+    for group in groups:
+        kept = group[0]
+        for j in group[1:]:
+            if _better_copy(j, kept, identity):
+                kept = j
+        if len(group) > 1:
+            _merge_copies(kept, group, identity)
+        out.append(kept)
+    return out
+
+
+def _better_copy(j: dict, prior: dict, identity: bool = True) -> bool:
+    """Should copy j be kept instead of prior? Decided before any score."""
+    if bool(j.get("_by_hand")) != bool(prior.get("_by_hand")):
+        # One copy is known by title only (its site refuses the page),
+        # the other can be read and scored: the readable one stays.
+        return bool(prior.get("_by_hand"))
+    cur_focus, prv_focus = _in_focus(j), _in_focus(prior)
+    if cur_focus != prv_focus:
+        return cur_focus
+    if identity:
+        # Only when both texts can be judged: an English stub never beats a
+        # German ad with text, whose job would be lost if the stub's page
+        # could not be fetched.
+        langs = (_ad_language(j), _ad_language(prior))
+        if set(langs) == {"en", "de"}:
+            return langs[0] == "en"
+        cur_own, prv_own = _own_site(j), _own_site(prior)
+        if cur_own != prv_own:
+            return cur_own
+        if not cur_own:
+            cur_len, prv_len = len(j.get("description") or ""), len(prior.get("description") or "")
+            if cur_len != prv_len:
+                return cur_len > prv_len
+    cur_pri = _SOURCE_PRIORITY.get(j.get("source", ""), 0)
+    prv_pri = _SOURCE_PRIORITY.get(prior.get("source", ""), 0)
+    if cur_pri != prv_pri:
+        return cur_pri > prv_pri
+    # Tie-break: prefer the row with the longer description (more signal)
+    return len(j.get("description") or "") > len(prior.get("description") or "")
+
+
+def _one_row_per_job(good: list[dict]) -> list[dict]:
+    """The last merge (2026-12-01), among the jobs that passed the score
+    threshold: copies the merge before the filters did not join (a body that
+    arrived late, a copy from a list read between the runs) become one row.
+    Shown: the English ad before the German one, the employer's own site
+    before a job board, then the higher score; with the highest score of the
+    copies. The others are marked seen and emailed with it (node_persist)."""
+    if not _same_job_on() or len(good) < 2:
+        return good
+    try:
+        groups = _group_copies(good)
+    except Exception as e:                    # a repeated row, never a lost email
+        print(f"[One row per job] last merge skipped: {type(e).__name__}")
+        return good
+    out = []
+    for group in groups:
+        if len(group) == 1:
+            out.append(group[0])
             continue
-        prior = best.get(key)
-        if prior is None:
-            best[key] = j
-            continue
-        # Every source the job was seen on survives on the kept copy
-        # (2026-11-13): until then only the winner's source was recorded, so
-        # per-source yield credited company boards with jobs LinkedIn and
-        # Indeed had found too (both have priority 0 and lose every tie).
-        seen_on = sorted(set(prior.get("_seen_on") or [prior.get("source", "")])
-                         | set(j.get("_seen_on") or [j.get("source", "")]))
-        # Every id merged into the kept copy (2026-11-17). The copies that
-        # lose are the same job, and node_persist marks them seen with it.
-        # Until then a losing copy stayed unseen: when it turned up alone on
-        # a later day it looked like a job the pipeline had never read.
-        merged = (set(prior.get("_merged_ids") or []) | set(j.get("_merged_ids") or [])
-                  | {prior.get("id"), j.get("id")})
-        cur_focus, prv_focus = _in_focus(j), _in_focus(prior)
-        if bool(j.get("_by_hand")) != bool(prior.get("_by_hand")):
-            # One copy is known by title only (its site refuses the page),
-            # the other can be read and scored: the readable one stays.
-            if prior.get("_by_hand"):
-                best[key] = j
-        elif cur_focus != prv_focus:
-            if cur_focus:
-                best[key] = j
-        else:
-            cur_pri = _SOURCE_PRIORITY.get(j.get("source", ""), 0)
-            prv_pri = _SOURCE_PRIORITY.get(prior.get("source", ""), 0)
-            if cur_pri > prv_pri:
-                # New source wins; preserve URL from kept row (which is the new one).
-                best[key] = j
-            elif cur_pri == prv_pri:
-                # Tie-break: prefer the row with the longer description (more signal)
-                if len(j.get("description", "")) > len(prior.get("description", "")):
-                    best[key] = j
-        best[key]["_seen_on"] = seen_on
-        best[key]["_merged_ids"] = sorted(i for i in merged if i and i != best[key].get("id"))
-    return list(best.values())
+        kept = max(group, key=lambda c: (not c.get("_german_ad"), _own_site(c), c.get("score", 0)))
+        top_copy = max(group, key=lambda c: c.get("score", 0))
+        best = top_copy.get("score", 0)
+        _merge_copies(kept, group)
+        if best > kept.get("score", 0):
+            kept["_own_score"] = kept.get("score", 0)
+            kept["score"] = best
+            # The reason shown is this copy's own, which can name a cap below
+            # the score: the row says whose score it is (2026-12-02).
+            kept["_score_from"] = str(top_copy.get("source") or "another source")
+        print(f"[One row per job] {kept.get('title', '')[:60]} @ {kept.get('company', '')[:30]}: "
+              f"{len(group)} copies, shown from {kept.get('source', '')} with {kept.get('score', 0)}")
+        out.append(kept)
+    return out
+
+
+def _note_row(j: dict) -> None:
+    """Facts for two tags in the email row (2026-12-01; notifier._build_html):
+    how much ad text the score rests on, and for a German ad the wording that
+    says German is not needed. JOBHUNTER_ROW_TAGS=off leaves both out."""
+    if os.environ.get("JOBHUNTER_ROW_TAGS", "on").strip().lower() == "off":
+        return
+    text = j.get("description") or ""
+    try:
+        import scorer as _sc
+        shown = getattr(_sc, "SNIPPET_CHARS", 0)
+    except Exception:
+        shown = 0
+    j["_scored_chars"] = min(len(text), shown) if isinstance(shown, int) and shown > 0 else len(text)
+    if j.get("_german_ad"):
+        try:
+            import evidence
+            quote = evidence.german_not_required(text)
+        except Exception:
+            quote = ""
+        if quote:
+            j["_german_optional"] = quote
 
 # German words anywhere in the title = German-language role
 _GERMAN_TITLE_KEYWORDS = {
@@ -546,13 +1267,96 @@ _EXP_SOFTENERS = (
     "desirable", "bonus", "would be great", "would be a plus",
 )
 
+# -- Words about the company, its staff or its customers (2026-12-02) ---------
+# "langjährig" and "mehrjährig" ask for experience only when the noun they go
+# with is an experience word ("mehrjährige Berufserfahrung", "langjährige
+# Praxis", "Berufserfahrung: mehrjährig"). Otherwise they describe others: in
+# the week of 25 November 2026 working-student ads were dropped for "viele
+# langjährige Kolleg:innen sind schon im Studium bei uns ..." and for
+# "langjähriges Netzwerk". With an experience word they still describe others
+# when the company or its own people have that experience: a working-student
+# ad near Bonn was dropped for "ein mittelständisches Unternehmen bei Bonn mit
+# langjähriger Erfahrung". That last test also covers "several years" and
+# "mehrere Jahre" ("Our customers have trusted us for several years").
+# JOBHUNTER_EXP_CONTEXT=off reads every such word as a requirement again.
+import filters as _filters
 
-def _drop_noted(j: dict, text: str, start: int, end: int) -> bool:
+_RE_EXP_ADJECTIVE = re.compile(r"(?:mehr|lang)j[äa]hrig", re.IGNORECASE)
+_RE_EXP_NOUN = re.compile(r"erfahrung|praxis|t[äa]tigkeit|expertise|kenntnis|know-?how|routine",
+                          re.IGNORECASE)
+_RE_EXP_TOKEN = re.compile(r"[a-zäöüß][a-zäöüß0-9:*_/-]*", re.IGNORECASE)
+_EXP_LINK_WORDS = frozenset({"und", "oder", "bzw", "sowie", "and", "or"})
+# Where the words that go with a mention end: the end of a sentence or list
+# item, a bracket, a heading's colon ("Kunden: Siemens"; "Kolleg:innen" is one
+# word), a dash set off by spaces ("Netzwerk – Zusammenarbeit").
+_RE_EXP_PHRASE_END = re.compile(r"[.;!?\n•|()\[\]]|:(?=\s)|\s[-–—]\s")
+_RE_EXP_SENTENCE_END = re.compile(r"[.;!?\n•|]|\s[-–—]\s")
+# The company describing itself: "Acme ist ein mittelständisches Unternehmen
+# bei Bonn mit ...", "Acme is a company with ...". It has to name a kind of
+# company, as a whole word or the end of one ("Familienunternehmen", not
+# "Unternehmensberater"): "Wichtig ist ein Background mit ...", "Er ist ein
+# Betriebswirt mit ..." and "He is a team player with ..." are requirements.
+_RE_EXP_IS_A_WITH = re.compile(
+    r"\b(?:ist|is)\s+(?:ein\w*|an?)\s+[^.;!?\n•|]{0,40}?"
+    r"(?:unternehmen|firma|konzern|gruppe|arbeitgeber|start-?up|mittelst[äa]ndler|dienstleister|anbieter"
+    r"|hersteller|beratung|agentur|institut|betrieb|company|firm|employer|organi[sz]ation|provider"
+    r"|manufacturer|agency|consultancy|institute)\b[^.;!?\n•|]{0,40}?\b(?:mit|with)\s+$",
+    re.IGNORECASE)
+# The company's own people: "unsere Kolleg:innen", "our customers"
+_RE_EXP_OWN_PEOPLE = re.compile(
+    r"\b(?:unser\w*|our)\s+(?:kolleg\w*(?::innen)?|mitarbeit\w*(?::innen)?|teammitglied\w*|team\s+members?"
+    r"|teams?|kund\w*(?::innen)?|partner\w*(?::innen)?|mandant\w*|klient\w*"
+    r"|colleagues?|employees?|staff|people|customers?|clients?|partners?)\b",
+    re.IGNORECASE)
+# Words for the applicant, or for a demand, that filters.py's list leaves out
+# ("Der/die Kandidat:in ist ...", "Er ist ein Experte für Unternehmen mit ...",
+# "Für unser Team wichtig: mehrjährige ...").
+_RE_EXP_APPLICANT_MORE = re.compile(
+    r"\b(?:kandidat\w*|pers[öo]nlichkeit\w*|verst[äa]rkung|er|he|she|wichtig\w*|entscheidend\w*"
+    r"|notwendig\w*|unerl[äa]sslich\w*|important|essential|crucial|necessary|matters?)\b",
+    re.IGNORECASE)
+
+
+def _exp_words_not_asked(text: str, start: int, end: int) -> bool:
+    """True when the words at text[start:end] ("langjährige", "mehrere
+    Jahre", "several years", ...) describe the company, its staff or its
+    customers instead of asking something of the applicant. Anything it
+    cannot decide is read as a requirement, as before."""
+    if os.environ.get("JOBHUNTER_EXP_CONTEXT", "on").strip().lower() == "off":
+        return False
+    try:
+        lead_from = max(0, start - 120)
+        for m in _RE_EXP_SENTENCE_END.finditer(text, lead_from, start):
+            lead_from = m.end()
+        lead = text[lead_from:start]
+        if _RE_EXP_ADJECTIVE.match(text, start):
+            after = text[end:end + 80]
+            stop = _RE_EXP_PHRASE_END.search(after)
+            words = [w for w in _RE_EXP_TOKEN.findall(after[:stop.start()] if stop else after)
+                     if w.lower() not in _EXP_LINK_WORDS][:3]
+            if not words:               # the adjective ends its phrase: "Berufserfahrung: mehrjährig"
+                words = [w for w in _RE_EXP_TOKEN.findall(lead) if w.lower() not in _EXP_LINK_WORDS][-3:]
+            if not any(_RE_EXP_NOUN.search(w) for w in words):
+                return True             # colleagues, customers, a network, projects ...
+        tail = text[end:end + 60]
+        stop = _RE_EXP_SENTENCE_END.search(tail)
+        if _filters._RE_EXP_REQUIRED_AFTER.search(tail[:stop.start()] if stop else tail):
+            return False                # "... Erfahrung setzen wir voraus", "... required"
+        if not (_RE_EXP_OWN_PEOPLE.search(lead) or _RE_EXP_IS_A_WITH.search(lead)):
+            return False
+        # Their own people are not the applicant; anyone else in the clause is.
+        clause = _RE_EXP_OWN_PEOPLE.sub(" ", text[lead_from:end])
+        return not (_filters._RE_EXP_APPLICANT_VOICE.search(clause) or _RE_EXP_APPLICANT_MORE.search(clause))
+    except Exception:
+        return False
+
+
+def _drop_noted(j: dict, text: str, start: int, end: int, before: int = 60, after: int = 40) -> bool:
     """Remember the words a text rule tripped on and return False, the verdict
     of the filter. node_filter writes the note into the audit line of the
     drop, so the next misread sentence can be found in the log (the C&A one
     could only be reconstructed by running the filters again on the ad)."""
-    j["_drop_note"] = " ".join(text[max(0, start - 60):end + 40].split())
+    j["_drop_note"] = " ".join(text[max(0, start - before):end + after].split())
     return False
 
 
@@ -619,7 +1423,8 @@ def _no_experience_overload(j: dict) -> bool:
     # mehrjährige Erfahrung" survives, and so does the employer speaking of
     # itself ("dank unserer langjährigen Erfahrung").
     for m in _RE_EXP_GERMAN_WORDS.finditer(desc):
-        if _softened(m.start(), m.end()) or _employer_history(desc, m.start(), m.end()):
+        if (_softened(m.start(), m.end()) or _employer_history(desc, m.start(), m.end())
+                or _exp_words_not_asked(desc, m.start(), m.end())):
             continue
         return _drop_noted(j, desc, m.start(), m.end())
 
@@ -887,8 +1692,11 @@ def _no_masters_required(j: dict) -> bool:
             # A Bachelor alternative in the same breath? Not required.
             if _RE_BACHELOR_ALT.search(window) and not _RE_BACHELOR_NOT_ENOUGH.search(window):
                 continue
-            # Real Master/PhD requirement found → drop
-            return False
+            # Real Master/PhD requirement found → drop. The 120 characters
+            # around the degree go to the audit line (2026-12-02): these drops
+            # left no words, and four Munich Re internships dropped in the week
+            # of 25 November could not be judged afterwards.
+            return _drop_noted(j, text, m.start(), m.end(), after=60)
 
     return True
 
@@ -974,7 +1782,7 @@ def _is_english_friendly(j: dict) -> bool:
     judged: the ad stays out until its real body has been fetched.
     """
     if j.get("_stub"):
-        return False
+        return _english_drop(j, None)
     body = (j.get("description") or "").lower()
     if _reads_as_english(body):
         return True
@@ -984,7 +1792,71 @@ def _is_english_friendly(j: dict) -> bool:
             and not _requires_fluent_german(body)):
         j["_german_ad"] = True
         return True
+    return _english_drop(j, body)
+
+
+# -- Why the English filter dropped an ad (2026-12-02) --------------------------
+# These drops left no words in the audit line: 164 wanted-looking ads in the
+# week of 25 November 2026, and nobody could judge a single one afterwards.
+# The note names the German demand with its level, or the measured share of
+# German words. It is written after the verdict and never changes it.
+_CEFR = {1: "A1", 2: "A2", 3: "B1", 4: "B2", 5: "C1", 6: "C2"}
+
+
+def _english_drop(j: dict, body: str | None) -> bool:
+    """Leave the reason for an English-filter drop and return False, the verdict."""
+    try:
+        note = _english_drop_note(j, body)
+        if note:
+            j["_drop_note"] = note
+    except Exception:
+        pass
     return False
+
+
+def _english_drop_note(j: dict, body: str | None) -> str:
+    if body is None:
+        return "stub: the ad's own text was not fetched"
+    n = len(re.findall(r"[a-zäöüß]+", body))
+    if n < 25:
+        return f"too short to judge: {n} words"
+    share = f"German words {_german_share(body):.0%} of {n} words"
+    if (j.get("_form") in ("student", "internship", "part-time")
+            and os.environ.get("JOBHUNTER_GERMAN_ADS", "student").strip().lower() != "off"):
+        return f"{_german_demand_words(body) or 'German demanded (wording not found again)'}; {share}"
+    return f"{share}; English ads stay under {_GERMAN_BODY_THRESHOLD / 2:.0%}"
+
+
+def _german_demand_words(body: str) -> str:
+    """The German demand that made _requires_fluent_german true, with its level:
+    the level the ad states (evidence.required_level), else the phrase-list hit
+    or wording that decided (scorer._german_demand_hit, the same call the check
+    makes, so a hit the check sets aside is never quoted: 2026-12-02).
+    Empty when it cannot be found again."""
+    try:
+        import evidence
+        import scorer
+        own = scorer._candidate_german_rank()
+        rank, wording = evidence.required_level(body, "german")
+        if rank > own and wording:
+            return f'German {_CEFR.get(rank, "above B1")} demanded: "{wording}"'
+        hit = scorer._german_demand_hit(body)
+        if hit is None:
+            return ""
+        at, end, phrase = hit
+        level = evidence._demand_level_in(phrase)
+        lo, hi = max(0, at - 30), min(len(body), end + 30)
+        cut = body.find(" ", lo, at)                    # whole words only
+        lo = cut + 1 if lo and cut != -1 else lo
+        cut = body.rfind(" ", end, hi)
+        hi = cut if hi < len(body) and cut != -1 else hi
+        quote = " ".join(body[lo:hi].split())
+        if level and level[0] in _CEFR:
+            return f'German {_CEFR[level[0]]} demanded: "{quote}"'
+        return f'German demanded, no level stated: "{quote}"'
+    except Exception:
+        pass
+    return ""
 
 
 # -- Werkstudent mode: student roles only, commutable from Bonn or DE-remote --
@@ -1413,9 +2285,10 @@ def _body_retry_update(unresolved_ids: list[str]) -> set[str]:
 # Jobs the model returned no score for (API outage, malformed response) used to
 # be scored 0 and marked seen like any other, so they were never looked at
 # again. They now stay unseen for a bounded number of runs, same pattern as
-# the body retry above. A retried job still goes through every filter, the
-# freshness filter included. Only meaningful for real runs: node_persist is
-# the only caller and only reaches it when the digest was delivered.
+# the body retry above. A retried job still goes through every filter except
+# the freshness filter (since 2026-12-02, _score_retry_ids). Only meaningful
+# for real runs: node_persist is the only caller and only reaches it when the
+# digest was delivered.
 _SCORE_RETRY_FILE = Path("score_retry.json")
 _SCORE_RETRY_MAX = 3             # total attempts, including the first
 
@@ -1423,6 +2296,22 @@ _SCORE_RETRY_MAX = 3             # total attempts, including the first
 def _score_retry_update(failed_ids: list[str]) -> set[str]:
     return _retry_update(failed_ids, _SCORE_RETRY_FILE, _SCORE_RETRY_MAX,
                          "Score retry", "unscored jobs")
+
+
+def _score_retry_ids() -> set[str]:
+    """Ids carried over because the model gave them no score. node_filter
+    lets them past the age check, as it does the body retries: each one
+    passed every filter, the age check included, in the run that tried to
+    score it, and an ad that was a day old when it was found is past the
+    48-hour limit by the next morning, before the retry can help (2026-12-02).
+    JOBHUNTER_SCORE_RETRY_EXEMPT=off puts them through the age check again."""
+    if os.environ.get("JOBHUNTER_SCORE_RETRY_EXEMPT", "on").strip().lower() == "off":
+        return set()
+    try:
+        raw = storage.read_text(str(_SCORE_RETRY_FILE))
+        return set(json.loads(raw)) if raw else set()
+    except Exception:
+        return set()
 
 
 # -- Tech-relevance gate (free) -----------------------------------------------
@@ -1727,6 +2616,169 @@ def _looks_like_posting_url(j: dict) -> bool:
     return bool(_RE_JOB_URL_PATH.search(u.path or "") or _RE_JOB_URL_HOST.search(u.netloc or ""))
 
 
+# -- Web-search rows that are not one job ad (2026-12-01) ---------------------
+# The Arbeitsagentur's own search page "Jobs in Teilzeit in Herten, Westfalen |
+# Jobsuche der BA" was scored 78 and emailed as a job on 30 Nov; the score came
+# from the first ad listed on it. Three rules let it through: the link test
+# above (_looks_like_posting_url) runs for full-time rows only, and the title
+# said "Teilzeit"; _RE_NOT_A_POSTING_TITLE knows pay guides and courses, not
+# lists; and the scraper's _WEB_LISTING_TITLE_RE wants a number before "Jobs".
+# These rules read the title and the link of web-search rows of every form.
+# Tried on the 7,248 titles and links of 24 Nov to 1 Dec, they matched 61 of
+# the 197 web-search rows (search pages, lists and articles about jobs, not
+# one single ad) and none of the 7,051 rows from the other sources. A title
+# with a gender marker ("(m/w/d)") names one role for applicants, so only the
+# link rule applies to it. Two marks that look tempting are not used: "|
+# Jobsuche der BA" also ends the titles of the Arbeitsagentur's single ads
+# ("Working Student - Data & AI (all genders) | Jobsuche der BA",
+# /jobsuche/jobdetail/...), and a search word in the link path also serves
+# single ads ("/jobs/search?gh_jid=", "db.jobs/de-de/Suche/<title>-<id>").
+_RE_WEB_LIST_TITLE = re.compile(
+    # A plural job word and a preposition open the title: "Jobs in Teilzeit in
+    # Herten", "Jobs für KI in Vollzeit", "Stellenangebote für Werkstudenten".
+    r"^\W*(?:(?:alle|aktuelle|neue|offene|freie|top)\s+)?"
+    r"(?:\w*jobs|stellen|stellenangebote|stellenanzeigen|jobangebote|vacancies|internships|praktika"
+    r"|job\s+openings|open\s+positions|current\s+openings)"
+    r"\s+(?:in|im|f(?:ü|ue)r|for|bei|at|near|mit|ohne|von|zum|zur|der|des)\b"
+    # German plural compounds name a list wherever they stand ("Minijobs
+    # Bielefeld"), but not as the name of a site ("Minijobs.de").
+    r"|\b(?:mini|neben|ferien|studenten|werkstudenten|teilzeit|aushilfs)jobs\b(?!\.\w)"
+    # A plural job word after another word, then a place or a group: "Werkstudent
+    # Jobs in München", "Remote Jobs for Students", "Careers & Jobs in Germany".
+    r"|(?<=[\w):&])\s+(?:\w*jobs|stellenangebote|stellenanzeigen|jobangebote)"
+    r"(?:\s+(?:&|und|and)\s+[\w-]+)?\s+(?:in|im|near|f(?:ü|ue)r|for|with|mit|ohne)\s"
+    # A count of jobs or results: "127 Werkstudent Jobs", "50 Open Positions",
+    # "1.234 Jobs gefunden", "57 Stellenangebote". Under ten Stellen can be one
+    # ad for several people ("Data Engineer (2 Stellen)"), and a year is no
+    # count ("ab März 2026 - Stellenausschreibung").
+    r"|\b\d{1,3}(?:[.,]\d{3})*\+?\s+(?:[\w-]+\s+){0,3}jobs\b"
+    r"|\b\d{2,3}(?:[.,]\d{3})*\+?\s+(?:[\w-]+\s+){0,2}"
+    r"(?:stellen|stellenangebote|stellenanzeigen|positions|vacancies|openings|adverts|roles|results"
+    r"|ergebnisse|treffer|jobangebote)\b"
+    r"|\b(?:jobs|stellen|stellenangebote|results?|ergebnisse|treffer|positions|vacancies)\s+(?:found|gefunden)\b"
+    # "Jobs" before a bracket or as the end of a site's title: "Remote
+    # Reinforcement Learning Jobs (RL, RLHF)", "Umwelt, Politik | Jobs", "Kultur
+    # Jobs - academics". Not ".jobs" or "eJobs": those are names of sites.
+    r"|(?<![.\w])jobs\s*\(|\|\s*jobs\s*$|(?<![.\w])jobs\s+[-–—]\s+\w+\s*$",
+    re.IGNORECASE,
+)
+# A link with the fields of a search ("?was=Data+Science&wo=Köln", "?q=...")
+# on a list address ("/jobsuche/suche", "/jobs", "/") is a search page. A
+# posting id in the query ("?gh_jid=", "?jobId=") or a longer path is not:
+# a single ad can carry the search it was found with.
+_RE_WEB_SEARCH_FIELD = re.compile(
+    r"(?:^|&)(?:q|s|query|keywords?|search|searchterm|search_term|suchbegriff|was|wo|what|where|kw"
+    r"|suchbereich|arbeitszeit|umkreis|radius)=", re.IGNORECASE)
+_RE_WEB_LIST_PATH = re.compile(
+    r"^/?(?:[a-z]{2}(?:[-_][a-z]{2})?/)?"
+    r"(?:(?:jobs?|stellen|stellenangebote|stellenanzeigen|stellenmarkt|stellenboerse|stellensuche|karriere"
+    r"|careers?|jobboerse|jobsearch|job-search|search-jobs|vacancies|openings|positions|search|suche"
+    r"|jobsuche)/?){0,2}$", re.IGNORECASE)
+_RE_POSTING_ID_FIELD = re.compile(
+    r"(?:^|&)(?:gh_jid|jid|job_?id|id|job|ref|refnr|req\w*|posting\w*|vacancy\w*|stelle\w*|anzeige\w*"
+    r"|ad_?id)=", re.IGNORECASE)
+
+
+def _web_search_link(url: str) -> bool:
+    from urllib.parse import urlsplit
+    u = urlsplit(url or "")
+    query = u.query or ""
+    return bool(_RE_WEB_SEARCH_FIELD.search(query) and _RE_WEB_LIST_PATH.match(u.path or "")
+                and not _RE_POSTING_ID_FIELD.search(query))
+
+
+# A JobLeads page names the city in its title ("... | Stuttgart | JobLeads.com")
+# and in no text a program gets (2026-12-01): the scraper found no place for
+# the Stuttgart internship, and for "Werkstudent Gesundheitsmanagement (m/w/d)
+# | Düsseldorf | JobLeads.com" it took Bonn from the teaser of another job. The
+# city of the title is the row's place, so the location rules can judge it:
+# "Business Intelligence Analyst | Sankt Gallen | JobLeads.com", a job in
+# Switzerland that was scored 68 and emailed on 1 Dec, now stops at the
+# focus-area rule.
+_RE_JOBLEADS_TITLE_CITY = re.compile(r"\|\s*([^|]{2,60}?)\s*\|\s*jobleads(?:\.com)?\s*$", re.IGNORECASE)
+
+
+def _jobleads_place(j: dict) -> None:
+    from urllib.parse import urlsplit
+    host = (urlsplit(j.get("url") or "").hostname or "").lower()
+    if host == "jobleads.com" or host.endswith(".jobleads.com"):
+        m = _RE_JOBLEADS_TITLE_CITY.search(j.get("title") or "")
+        if m:
+            j["location"] = m.group(1).strip()
+
+
+def _web_page_filter_on() -> bool:
+    """JOBHUNTER_WEB_PAGE_FILTER=off switches the step below off."""
+    return os.environ.get("JOBHUNTER_WEB_PAGE_FILTER", "on").strip().lower() != "off"
+
+
+def _web_row_is_one_ad(j: dict) -> bool:
+    """Web-search page filter: False for a web-search row whose title or link
+    shows a search page or a list of jobs; what it found goes to the audit
+    line. A JobLeads row that passes takes the city of its title as place."""
+    if j.get("source") not in _WEB_SEARCH_SOURCES or not _web_page_filter_on():
+        return True
+    title = j.get("title") or ""
+    m = None if _RE_GENDER_MARKER.search(title) else _RE_WEB_LIST_TITLE.search(title)
+    if m:
+        j["_drop_note"] = f"search or list page, not one ad (title: {m.group(0).strip()})"
+        return False
+    if _web_search_link(j.get("url") or ""):
+        j["_drop_note"] = "search or list page, not one ad (the link is a search)"
+        return False
+    _jobleads_place(j)
+    return True
+
+
+# A web-search row whose page gave little more than the search snippet
+# (2026-12-01). The scraper keeps the longer of page text and snippet, so a
+# page it could not read leaves the snippet, 250 to 360 characters, and a
+# score on it rests on the title. From 24 Nov to 1 Dec eight such rows were
+# scored: three from JobLeads, whose pages show the ad to members only, at 79
+# (the Stuttgart internship, emailed on 26 Nov), 68 (Sankt Gallen, emailed)
+# and 0, and five others at 40, 15, 8, 5 and 0. Every page that gave the ad
+# itself had 2,400 characters or more. A score on a snippet means nothing,
+# but the job behind it can be real and wanted (the Stuttgart internship came
+# through no other source), so such a row is not dropped: it takes every
+# check as before, on its title and snippet, and when it passes them all it
+# goes to the list to check by hand (title, place and link, no score) instead
+# of to the scorer. The pipeline's body fetch has run by then; it fetches
+# rows under 25 words, and the page of a longer snippet is not asked again:
+# the scraper asked for it minutes before and got a paywall, a cookie notice
+# or a page built by script, which a second request in the same run would
+# most likely get again. JOBHUNTER_WEB_MIN_CHARS sets the limit, 0 sends
+# such rows to the scorer again.
+_WEB_MIN_CHARS = 500
+
+
+def _web_min_chars() -> int:
+    raw = os.environ.get("JOBHUNTER_WEB_MIN_CHARS", "").strip()
+    try:
+        return max(0, int(raw)) if raw else _WEB_MIN_CHARS
+    except ValueError:
+        return _WEB_MIN_CHARS
+
+
+def _web_text_too_short(j: dict) -> bool:
+    limit = _web_min_chars()
+    return (limit > 0 and j.get("source") in _WEB_SEARCH_SOURCES
+            and len((j.get("description") or "").strip()) < limit)
+
+
+def _web_rows_by_hand(jobs: list[dict], by_hand: list[dict]) -> tuple[list[dict], list[dict]]:
+    """Move the web-search rows with too little text to judge from `jobs` to
+    the end of `by_hand`. Returns (jobs, by_hand)."""
+    short = [j for j in jobs if _web_text_too_short(j)]
+    if not short:
+        return jobs, by_hand
+    print(f"[By hand] {len(short)} web-search rows have under {_web_min_chars()} characters of text: "
+          "listed by title, not scored")
+    for j in short[:5]:
+        print(f"  - {j.get('title', '')[:90]} ({len((j.get('description') or '').strip())} characters)")
+    moved = {id(j) for j in short}
+    return [j for j in jobs if id(j) not in moved], list(by_hand) + short
+
+
 def _job_form(j: dict) -> str:
     """student / internship / part-time / full-time, for the digest label."""
     if _is_student_role(j):
@@ -1857,7 +2909,7 @@ def _url_hash(j: dict) -> str:
 def _shown_record(j: dict, band: str, shown_at: str) -> dict:
     import hashlib as _hl
     url = (j.get("url") or "").strip()
-    return {
+    rec = {
         "id": j.get("id", ""),
         # track.py keys applied jobs by md5(url) - record it so the join works
         # even though pipeline ids hash url+title+company.
@@ -1872,7 +2924,18 @@ def _shown_record(j: dict, band: str, shown_at: str) -> dict:
         "band": band,                      # "top" or "near"
         "age_days": _job_age_days(j),
         "shown_at": shown_at,
+        # Place and posting date (2026-12-01): a language version of this job
+        # is recognised by employer, place and date (_language_copies).
+        "location": (j.get("location") or "")[:80],
+        "posted_at": str(j.get("posted_at") or "")[:25],
     }
+    # The copies merged into this one count as emailed too (_merge_copies):
+    # _ever_shown_keys and _ever_shown_url_hashes read these fields.
+    also = [e for e in (j.get("_also") or []) if isinstance(e, dict)]
+    if also:
+        rec["also_keys"] = sorted({e["key"] for e in also if e.get("key") and e["key"] != rec["key"]})
+        rec["also_url_hashes"] = sorted({_url_hash(e) for e in also if _url_hash(e)} - {rec["url_hash"]})
+    return rec
 
 
 def _archive_postings(top: list[dict], near: list[dict]) -> None:
@@ -1942,8 +3005,19 @@ def _archive_scored(scored: list[dict], skip_ids=()) -> None:
                 "posted_at": str(j.get("posted_at") or ""),
                 # score: what the digest used (after the stale-posting penalty).
                 # model_score: what the model returned; None when a rule decided.
-                "score": j.get("score", 0),
+                # A copy shown with the higher score of another copy of the job
+                # (_one_row_per_job) keeps its own here: this line is the verdict
+                # on this text (2026-12-02). The postings archive and the shown
+                # log keep the score the email showed.
+                "score": j.get("_own_score", j.get("score", 0)),
                 "model_score": None if by_rule else j.get("_model_score", j.get("score", 0)),
+                "cap": j.get("cap"),                # hard cap the model named, None if none (2026-12-01)
+                # What the cap was about and the model's score without it; True
+                # when the scorer did not apply it (a place in Germany, or German
+                # with no German demand in the ad). 2026-12-02.
+                "cap_kind": j.get("cap_kind"),
+                "uncapped_score": j.get("uncapped_score"),
+                "cap_refused": bool(j.get("cap_refused")),
                 "category": j.get("disqualified_category") or "",
                 "model": "" if by_rule else HAIKU_MODEL,
                 "reason": str(j.get("reason", ""))[:1000],
@@ -2032,18 +3106,12 @@ def _ever_shown_keys() -> set[str]:
     id. node_filter blocks this set on EVERY run. Raises
     storage.StorageUnavailable rather than return an empty set, because an
     empty block-list means resending everything."""
-    raw = storage.read_text(SHOWN_FILE.name)
     keys: set[str] = set()
-    for line in (raw or "").splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            k = json.loads(line).get("key")
-        except Exception:
-            continue
-        if k:
-            keys.add(k)
+    for rec in _ever_shown_records():
+        # also_keys: the copies of the job merged into the emailed one (2026-12-01).
+        for k in [rec.get("key")] + _str_list(rec.get("also_keys")):
+            if k:
+                keys.add(k)
     return keys
 
 
@@ -2051,19 +3119,75 @@ def _ever_shown_url_hashes() -> set[str]:
     """url_hash of every job ever emailed. A posting whose TITLE was edited
     after it was emailed ("... - Berlin" became "... - Berlin - March 2027")
     has a new company+title key but the same link: still the same job."""
-    raw = storage.read_text(SHOWN_FILE.name)
     out: set[str] = set()
+    for rec in _ever_shown_records():
+        for h in [rec.get("url_hash")] + _str_list(rec.get("also_url_hashes")):
+            if h:
+                out.add(h)
+    return out
+
+
+def _ever_shown_records() -> list[dict]:
+    """Every record of the emailed log. Raises storage.StorageUnavailable like
+    _ever_shown_keys: an empty memory means resending everything."""
+    raw = storage.read_text(SHOWN_FILE.name)
+    out = []
     for line in (raw or "").splitlines():
         line = line.strip()
         if not line:
             continue
         try:
-            h = json.loads(line).get("url_hash")
+            rec = json.loads(line)
         except Exception:
             continue
-        if h:
-            out.add(h)
+        if isinstance(rec, dict):
+            out.append(rec)
     return out
+
+
+def _str_list(value) -> list:
+    return [v for v in value if isinstance(v, str)] if isinstance(value, list) else []
+
+
+def _emailed_identity(keys, records):
+    """A test for "this job was emailed before" by the identity of
+    _dedup_cross_source (2026-12-01). The stored company+title keys give tier 1
+    by the employer's leading word; the records of the emailed log give tier 1
+    with every name of the employer (an acronym where they carry a place) and
+    tier 2 for the versions of an ad. The loose key is tested by node_filter
+    itself. Returns a function that gives the emailed job it matched ("" for
+    none)."""
+    from datetime import date as _date
+    today = _date.today().toordinal()
+    exact: dict = {}
+    by_employer: dict = {}
+    for k in keys:
+        c, _, t = (k or "").partition("::")
+        for key in _exact_keys(_ident({"company": c, "title": t})):
+            if key[0] != "L":
+                exact.setdefault(key, f"{t[:60]} @ {c[:40]}")
+    for rec in records:
+        job = {f: str(rec.get(f) or "") for f in ("company", "title", "location", "source", "posted_at")}
+        ident = _ident(job, _iso_day(rec.get("shown_at")))
+        label = f"{job['title'][:60]} @ {job['company'][:40]}, emailed {str(rec.get('shown_at') or '')[:10]}"
+        for key in _exact_keys(ident):
+            if key[0] != "L":
+                exact.setdefault(key, label)
+        if ident.place and len(ident.seq) >= 2:
+            for name in [("N", c) for c in ident.names] + [("A", c) for c in ident.acronyms]:
+                by_employer.setdefault(name, []).append((ident, label))
+
+    def emailed(j: dict) -> str:
+        ident = _ident(j, today)
+        for key in _exact_keys(ident):
+            if key[0] != "L" and key in exact:
+                return exact[key]
+        for name in [("N", c) for c in ident.names] + [("A", c) for c in ident.acronyms]:
+            for other, label in by_employer.get(name, ()):
+                if _language_copies(ident, other):
+                    return label
+        return ""
+    return emailed
 
 
 def _is_fresh_enough(j: dict) -> bool:
@@ -2446,6 +3570,99 @@ def _dead_source_warnings(history: list[dict], current: dict) -> list[str]:
     return warnings
 
 
+# -- A missed email run (2026-12-01) --------------------------------------------
+# A run that never starts sends no email and writes no line in the run
+# history, and nothing in AWS says so. The next email says it instead. The
+# email runs are at 10:00 and 17:00 Berlin time every day, and a run writes
+# its record when it ends, about 45 minutes in. From one record to the start
+# of the next run there are therefore about 16 hours at most (16.3 in every
+# run from 18 to 30 November), 17 on the night the clocks go back; a missed
+# run makes it about 23. A wait longer than the limit means a run did not
+# start, stopped before writing its record, or started very late, and the
+# line names the time of the last record and the start of this run, so the
+# reader can tell which. Every record counts, also one whose email failed:
+# that run took place. (_previous_run_start skips such runs and measures from
+# the start of a run, which on the night the clocks go back already comes to
+# 18 hours.) The line goes first in the banner, which shows five lines, and
+# the next run repeats it while no email has carried it (nothing to send, or
+# the email failed). JOBHUNTER_MISSED_RUN_HOURS sets the limit, 0 or "off"
+# switches the line off. Without the afternoon run the normal wait is about
+# 23 hours, and the limit must then be raised (26).
+_MISSED_RUN_HOURS = 18.0
+_MISSED_RUN_PREFIX = "Missed run? "
+_WEEKDAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+_MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+
+
+def _missed_run_hours():
+    """The limit in hours, or None when the line is switched off."""
+    import math
+    raw = os.environ.get("JOBHUNTER_MISSED_RUN_HOURS", "").strip().lower()
+    if raw == "off":
+        return None
+    try:
+        hours = float(raw) if raw else _MISSED_RUN_HOURS
+    except ValueError:
+        return _MISSED_RUN_HOURS
+    if not math.isfinite(hours):
+        return _MISSED_RUN_HOURS
+    return hours if hours > 0 else None
+
+
+def _berlin_clock(when) -> str:
+    """'Mon 30 Nov 17:46 Berlin time'; in UTC if the time-zone data is missing."""
+    try:
+        from zoneinfo import ZoneInfo
+        local, zone = when.astimezone(ZoneInfo("Europe/Berlin")), "Berlin time"
+    except Exception:
+        from datetime import timezone
+        local, zone = when.astimezone(timezone.utc), "UTC"
+    return f"{_WEEKDAYS[local.weekday()]} {local.day} {_MONTHS[local.month - 1]} {local:%H:%M} {zone}"
+
+
+def _missed_run_warnings(history: list[dict], now=None) -> list[str]:
+    """A line for the warning banner when the newest run record is older than
+    the limit at the start of this run (`now`), and the same lines of the last
+    run again when that run sent no email. Nothing for an empty history (the
+    first run) or one without a readable time."""
+    from datetime import datetime, timezone
+    limit = _missed_run_hours()
+    if not limit or not history:
+        return []
+    newest = last = None
+    for h in history:
+        if not isinstance(h, dict):
+            continue
+        try:
+            ts = datetime.fromisoformat(str(h.get("ts", "")).replace("Z", "+00:00"))
+        except Exception:
+            continue
+        if ts.tzinfo is None:
+            ts = ts.replace(tzinfo=timezone.utc)
+        if last is None or ts > last:
+            newest, last = h, ts
+    if newest is None:
+        return []
+    lines = []
+    # An email also goes out without rows when jobs got no score (node_notify,
+    # 2026-12-01); run_stats records that as scoring.unscored.
+    scoring = newest.get("scoring") if isinstance(newest.get("scoring"), dict) else {}
+    sent = newest.get("email_ok") is not False and (
+        any(isinstance(newest.get(k), int) and newest.get(k) > 0 for k in ("digest", "near", "by_hand"))
+        or (isinstance(scoring.get("unscored"), int) and scoring.get("unscored") > 0))
+    earlier = newest.get("warnings")
+    if not sent and isinstance(earlier, list):
+        lines = [w for w in earlier if isinstance(w, str) and w.startswith(_MISSED_RUN_PREFIX)]
+    now = now or datetime.now(timezone.utc)
+    hours = (now - last).total_seconds() / 3600.0
+    if hours > limit:
+        lines.append(f"{_MISSED_RUN_PREFIX}The last run record was written on {_berlin_clock(last)}, "
+                     f"and this run started on {_berlin_clock(now)}, {int(round(hours))} hours later. "
+                     "The email runs are due at 10:00 and 17:00 Berlin time, so a run did not start, "
+                     "stopped before its end, or started very late.")
+    return list(dict.fromkeys(lines))
+
+
 # -- Absent-source registry ---------------------------------------------------
 # The median alarm above has a blind spot that let THREE sources die silently
 # in one week: it judges against the last _HISTORY_WINDOW runs, so a source
@@ -2672,6 +3889,8 @@ def _diversify(good: list[dict], cap: int) -> list[dict]:
 
 
 def node_scrape(state: dict) -> dict:
+    from datetime import datetime as _dt, timezone as _tz
+    run_started = _dt.now(_tz.utc)          # the missed-run line measures to here
     seen = load_seen()
     print(f"Previously seen jobs: {len(seen)}")
 
@@ -2712,7 +3931,14 @@ def node_scrape(state: dict) -> dict:
 
     from collections import Counter as _Counter
     src_counts = dict(_Counter(j.get("source", "?") for j in all_jobs))
-    health_warnings = _dead_source_warnings(_load_run_history(), src_counts)
+    history = _load_run_history()
+    # A missed email run comes first: the banner shows five lines (2026-12-01).
+    try:
+        health_warnings = _missed_run_warnings(history, run_started)
+    except Exception as e:
+        print(f"[Missed run] could not read the run history ({type(e).__name__})")
+        health_warnings = []
+    health_warnings += _dead_source_warnings(history, src_counts)
     # Registry pass: catches sources dead for longer than the history
     # window can see (the failure mode the median check misses).
     # A JobSpy lane that returned nothing is said the same day (2026-11-13):
@@ -2875,19 +4101,56 @@ def node_filter(state: dict) -> dict:
     blocked |= ever
     blocked_loose = {_loose_from_key(k) for k in blocked}
     ever_urls = _ever_shown_url_hashes()
-    new_jobs = _apply_filter(new_jobs, lambda j: _digest_key(j) not in blocked
-                             and _loose_key(j) not in blocked_loose
-                             and _url_hash(j) not in ever_urls,
-                             "Already-digested filter (company+title)")
+    # The same job under another name, in another language or at another site
+    # (2026-12-01): the identity of _dedup_cross_source, on top of the keys.
+    # The log is read first: a storage outage still stops the run, as above.
+    emailed_as = None
+    if _same_job_on():
+        records = _ever_shown_records()
+        try:
+            emailed_as = _emailed_identity(blocked, records)
+        except Exception as e:                # the keys above still block
+            print(f"[Emailed memory] same-job test off for this run: {type(e).__name__}")
+
+    def _same_job_emailed(j: dict) -> str:
+        try:
+            return emailed_as(j) if emailed_as else ""
+        except Exception:
+            return ""
+
+    def _not_emailed(j: dict) -> bool:
+        if (_digest_key(j) in blocked or _loose_key(j) in blocked_loose
+                or _url_hash(j) in ever_urls):
+            return False
+        # ...nor under the key or link of a copy merged into it: the copy kept
+        # can be another one than in an earlier run, and a saved key must go
+        # on blocking the job it blocked.
+        for e in j.get("_also") or []:
+            key = str(e.get("key") or "")
+            if (key in blocked or (key and _loose_from_key(key) in blocked_loose)
+                    or _url_hash(e) in ever_urls):
+                j["_drop_note"] = f"emailed before as its copy from {e.get('source') or '?'}"
+                return False
+        match = _same_job_emailed(j)
+        if match:
+            j["_drop_note"] = f"same job as {match}"
+        return not match
+    new_jobs = _apply_filter(new_jobs, _not_emailed, "Already-digested filter (company+title)")
     # Stale postings never reach the digest; the whole point is applying fast.
-    # Ads carried over for a body retry were fresh when first found.
-    retrying = _body_retry_ids()
+    # Ads carried over for a body or score retry were fresh when first found.
+    retrying = _body_retry_ids() | _score_retry_ids()
+    # ...also when this run keeps another copy of the job and merges the
+    # retried one into it (_dedup_cross_source): the retry files hold the id of
+    # the copy kept in the earlier run (2026-12-02).
+    retrying |= {j["id"] for j in new_jobs if retrying.intersection(j.get("_merged_ids") or ())}
     # An ad that is new on a board read before is new, whatever date it prints.
     _, over_the_limit = _mark_new_on_read_boards(new_jobs, retrying)
     new_jobs = _apply_filter(new_jobs, lambda j: j["id"] in retrying or _fresh_or_noted(j),
                              f"Freshness filter (<={_MAX_POSTING_AGE_HOURS}h or unknown)")
     new_jobs = _apply_filter(new_jobs, _is_eligible_form,
                              "Employment-form filter (any form except thesis, Ausbildung, PhD, freelance)")
+    new_jobs = _apply_filter(new_jobs, _web_row_is_one_ad,
+                             "Web-search page filter (search results and job lists)")
     for j in new_jobs:
         j["_form"] = _job_form(j)
     new_jobs = _apply_filter(new_jobs, _fulltime_title_ok,
@@ -2932,6 +4195,10 @@ def node_filter(state: dict) -> dict:
     new_jobs = _apply_filter(new_jobs, _no_experience_overload, "ExperienceFilter (>=2 years)")
     new_jobs = _apply_filter(new_jobs, _not_fulltime_senior, "Senior-title filter")
     new_jobs = _apply_filter(new_jobs, _no_masters_required, "MastersFilter")
+    # Web-search rows with too little text to judge are listed by hand after
+    # every check, not scored (2026-12-01, _web_rows_by_hand).
+    new_jobs, by_hand = _web_rows_by_hand(new_jobs, by_hand)
+    by_hand_later = by_hand[_notifier._BY_HAND_MAX:]
 
     if drop_by_filter_track:
         print("\n-- A2 per-track drop matrix (which filter kills which track) --")
@@ -2968,10 +4235,11 @@ def node_score(state: dict) -> dict:
     scored = score_jobs(state["new_jobs"])
 
     # What the model itself returned, before the stale-posting penalty below
-    # changes it: _archive_scored keeps both numbers.
+    # changes it: _archive_scored keeps both numbers. A score the scorer held
+    # to the cap the model named keeps the model's own number (2026-12-01).
     for j in scored:
         if not j.get("disqualified_category"):
-            j["_model_score"] = j.get("score", 0)
+            j["_model_score"] = j.get("_score_before_cap", j.get("score", 0))
 
     ghosts = _apply_ghost_penalty(scored)
     if ghosts:
@@ -2999,7 +4267,38 @@ def node_score(state: dict) -> dict:
                                          else "new on a board read before"}
                                         if j.get("_new_on_board") else {})))
 
-    return {"scored": scored, "dq_counts": dq_counts}
+    out = {"scored": scored, "dq_counts": dq_counts}
+    # A job the model gave no score must not disappear quietly (2026-12-01: 16
+    # were saved as judged and never looked at again). node_persist keeps it
+    # unseen for _SCORE_RETRY_MAX runs. The digest says so, first among the
+    # warnings (it shows five), and names with their links the jobs on their
+    # last attempt, which are not tried again.
+    from scorer import SCORER_FAILED_PREFIX
+    unscored = [j for j in scored if str(j.get("reason", "")).startswith(SCORER_FAILED_PREFIX)]
+    if unscored:
+        try:
+            raw = storage.read_text(str(_SCORE_RETRY_FILE))
+            tries = {str(k): int(v or 0) for k, v in dict(json.loads(raw)).items()} if raw else {}
+        except Exception:
+            tries = {}
+        last = [j for j in unscored if tries.get(str(j.get("id")), 0) + 1 >= _SCORE_RETRY_MAX]
+        again = len(unscored) - len(last)
+        lines = []
+        if again:
+            lines.append(f"{again} job{'' if again == 1 else 's'} got no score from the model in this "
+                         f"run. {'It stays' if again == 1 else 'They stay'} unseen, so the next run tries "
+                         f"{'it' if again == 1 else 'them'} again if the source still lists "
+                         f"{'it' if again == 1 else 'them'}.")
+        if last:
+            lines.append(f"{len(last)} job{'' if len(last) == 1 else 's'} got no score from the model in "
+                         f"{_SCORE_RETRY_MAX} runs and {'is' if len(last) == 1 else 'are'} not tried "
+                         f"again. Please look at {'it' if len(last) == 1 else 'them'} by hand: "
+                         + "; ".join(f"{(j.get('title') or '?')[:80]} at {(j.get('company') or '?')[:40]} "
+                                     f"{j.get('url') or ''}".strip() for j in last))
+        for w in lines:
+            print(f"WARNING: {w}")
+        out["health_warnings"] = lines + list(state.get("health_warnings") or [])
+    return out
 
 
 def node_evidence(state: dict) -> dict:
@@ -3037,6 +4336,10 @@ def node_rank(state: dict) -> dict:
                   + "; ".join(f"{j['title'][:40]} @ {j['company'][:25]}" for j in closed[:8]))
     except Exception as e:
         print(f"  [Liveness] skipped: {e}")
+    # One row per job (2026-12-01): copies that both passed the threshold
+    # become one row before the cap, so a repeat cannot take a slot.
+    good = _one_row_per_job(good)
+    good.sort(key=lambda x: x["score"], reverse=True)
     import config as _cfg
     # A catch-up day delivers a backlog once; cutting it at the daily cap
     # would bury the overflow for good (it is marked seen like everything else).
@@ -3048,6 +4351,8 @@ def node_rank(state: dict) -> dict:
     # Digest order (2026-09-07): remote, then the Bonn belt, then the rest of
     # NRW, then hybrid elsewhere; score decides within each group.
     top.sort(key=lambda x: (x.get("_where_rank", 3), -x.get("score", 0)))
+    for j in top:
+        _note_row(j)
 
     from collections import Counter as _C
     mix = dict(_C(j.get("_track", "?") for j in top))
@@ -3091,7 +4396,13 @@ def node_notify(state: dict) -> dict:
     if state.get("dry_run"):
         print("\n[DRY RUN] Skipping email + Notion. Pipeline complete.")
         return {"email_ok": True}
-    if top or near or by_hand:
+    # Jobs the model gave no score send the digest even without matches: its
+    # warning is the only place that names them (2026-12-01; with the model
+    # down for three runs they would otherwise be given up unseen).
+    from scorer import SCORER_FAILED_PREFIX
+    unscored = any(str(j.get("reason", "")).startswith(SCORER_FAILED_PREFIX)
+                   for j in state.get("scored") or [])
+    if top or near or by_hand or unscored:
         ok = send_email(top + near, warnings=state.get("health_warnings"),
                         notes=state.get("run_notes"), by_hand=by_hand)
         if top:
@@ -3142,6 +4453,9 @@ def node_persist(state: dict) -> dict:
         digested = load_digested()
         digested.update({_digest_key(j): today
                          for j in state.get("top", []) + state.get("near", [])})
+        # ...and the copies merged into an emailed job (2026-12-01).
+        digested.update({e["key"]: today for j in state.get("top", []) + state.get("near", [])
+                         for e in (j.get("_also") or []) if isinstance(e, dict) and e.get("key")})
         save_digested(digested)
         # O2: log what was shown, with features, for the conversion join
         _record_shown(state.get("top", []), state.get("near", []))
@@ -3194,6 +4508,12 @@ def node_persist(state: dict) -> dict:
             "scrapers": dict(sorted(_scraper_timings().items(), key=lambda x: -x[1])[:10]),
             "llm_cost_usd": round(llm_cost, 4),
             "batch_means": getattr(_sc, "SCORE_BATCH_MEANS", []),
+            # What went wrong or was corrected while scoring (scorer.SCORE_CHECKS,
+            # 2026-12-01): jobs left without a score, jobs an answer left out,
+            # answers cut off, extra requests, scores lowered to the model's own
+            # cap, and caps named only in the cap field (2026-12-02), only in
+            # words or outside the prompt's caps.
+            "scoring": dict(getattr(_sc, "SCORE_CHECKS", {})),
             "tokens": {k: v for k, v in token_usage.items() if k != "by_model"},
         })
 
