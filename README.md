@@ -837,11 +837,12 @@ more than seven days before, and the wanted-looking ads found only on LinkedIn f
   says how many, names those on their last try with their links, and is sent for that
   warning even without matches.
 - **Room for the answer, and the whole ad.** An answer may use 4,096 tokens (it had 1,500 for
-  ten verdicts); a cut-off answer is counted and asked again. The model sees up to 5,000
-  characters of an ad instead of the first 1,500: 641 of 741 judged ads were longer, and in 25
-  ads a line saying German is not required, or that English is the working language, stood
-  after character 1,500. This adds about 19,000 to 25,000 input tokens to a run, about a cent
-  at batch prices.
+  ten verdicts), and 16,000 on Claude Haiku 5.5, the scoring model since 4 December 2026,
+  whose thinking counts toward the limit; a cut-off answer is counted and asked again. The
+  model sees up to 5,000 characters of an ad instead of the first 1,500: 641 of 741 judged ads
+  were longer, and in 25 ads a line saying German is not required, or that English is the
+  working language, stood after character 1,500. This adds about 19,000 to 25,000 input tokens
+  to a run, about a cent at the batch prices of Claude Haiku 4.5.
 - **The model's own cap is held when its reason says so, and refused where the filters
   decide.** The answer may name the cap it applied, what the cap is about and the score without
   it. A score above the named cap is lowered to it when the reason also says in words that this
@@ -952,7 +953,7 @@ merged into it, so a readable copy of the job is one click away.
 | Switch | What it does | Default |
 |---|---|---|
 | `JOBHUNTER_SCORE_REASK` | `off`: no second question in the run for jobs an answer left out and no halves (they are still retried by the next run) | on |
-| `JOBHUNTER_SCORE_MAX_TOKENS` | room for one answer, held to 1,000 to 16,000 | 4096 |
+| `JOBHUNTER_SCORE_MAX_TOKENS` | room for one answer, held to 1,000 to 16,000 | 16000 on Claude Haiku 5.5, 4096 on Haiku 4.5 |
 | `JOBHUNTER_SNIPPET_CHARS` | characters of an ad the model sees, held to 500 to 20,000 (1500 is the old view) | 5000 |
 | `JOBHUNTER_SCORE_CAP` | when a score above the cap the model named is lowered: `agree` only when its reason says that cap applied; `field` on the cap field alone (the rule of 1 December); `off` never (the cap is still recorded) | agree |
 | `JOBHUNTER_SCORE_CAP_REFUSE` | `off`: caps for the place and for German without a demand are applied again | on |
