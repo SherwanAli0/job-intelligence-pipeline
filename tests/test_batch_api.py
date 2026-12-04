@@ -82,8 +82,10 @@ class TestThinkingConfig:
         kw = scorer._thinking_kwargs(scorer.SONNET_MODEL)
         assert kw == {"thinking": {"type": "disabled"}}
 
-    def test_haiku_sends_no_thinking_field(self):
-        assert scorer._thinking_kwargs(scorer.HAIKU_MODEL) == {}
+    def test_haiku_4_5_sends_no_thinking_field(self):
+        # 2026-12-04: the scoring model is Claude Haiku 5.5, which gets the
+        # field (tests/test_fixes_1204_haiku_55.py); Haiku 4.5 still gets none.
+        assert scorer._thinking_kwargs(scorer.HAIKU_45_MODEL) == {}
 
 
 class TestBatchAPIPath:

@@ -35,9 +35,18 @@ TOKEN_USAGE: dict = {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0,
 # USD per million tokens. Multipliers on the input rate: cache read 0.1x,
 # cache write 1.25x for the default 5-minute TTL and 2x for the 1-hour TTL
 # (the batch path uses 1h). The Message Batches API bills everything at 50%.
+# 2026-12-04: Claude Haiku 5.5 has two rate cards, chosen per request by the
+# length of its prompt (uncached input, cache reads and cache writes together):
+# 100,000 tokens or fewer, and more. The multipliers are the same on both. At
+# the default 5,000 characters per ad a request stays under 45,000 tokens; ten
+# long page texts with JOBHUNTER_SNIPPET_CHARS near its top of 20,000 can pass
+# the step, so _record_usage prices each request on its own card.
 _PRICES = {
     "claude-haiku-4-5-20251001": {"in": 1.00, "out": 5.00},
+    "claude-haiku-5-5": {"in": 0.10, "out": 0.50},
+    "claude-haiku-5-5|long": {"in": 0.50, "out": 2.50},
 }
+_LONG_PROMPT_FROM = {"claude-haiku-5-5": 100_000}    # a longer prompt is billed on the "|long" card
 _DEFAULT_PRICE = {"in": 3.00, "out": 15.00}
 _CACHE_READ_MULT = 0.10
 _CACHE_WRITE_5M_MULT = 1.25
@@ -78,6 +87,8 @@ def _record_usage(model: str, usage, batched: bool = False) -> None:
         cr = int(getattr(usage, "cache_read_input_tokens", 0) or 0)
         cw = int(getattr(usage, "cache_creation_input_tokens", 0) or 0)
         cw1h = _cache_write_1h_tokens(usage, cw, batched)
+        if i + cr + cw > _LONG_PROMPT_FROM.get(model, float("inf")):
+            model = f"{model}|long"         # this request's rate card (2026-12-04)
         TOKEN_USAGE["input"] += i
         TOKEN_USAGE["output"] += o
         TOKEN_USAGE["cache_read"] += cr
@@ -174,6 +185,49 @@ def _env_int(name: str, default: int, lo: int, hi: int) -> int:
     return max(lo, min(hi, value))
 
 
+def _env_choice(name: str, default: str, allowed: tuple) -> str:
+    """A setting from the environment that must be one of `allowed` (2026-12-04).
+    Empty means the default (the calibration workflow passes an input left
+    empty that way). An unknown value is reported and falls back to the
+    default, as in _env_int: a typo must not leave a run's jobs without a score."""
+    raw = os.environ.get(name, "").strip().lower()
+    if not raw:
+        return default
+    if raw not in allowed:
+        print(f"  [Scorer] {name}={raw!r} is not one of {', '.join(allowed)}: using {default}")
+        return default
+    return raw
+
+
+# -- The scoring model (2026-12-04) --------------------------------------------
+# The owner's decision of 4 December 2026: the ads are scored by Claude Haiku
+# 5.5 (0.10 / 0.50 USD per million tokens against 1 / 5 for Haiku 4.5).
+# JOBHUNTER_SCORER_MODEL=claude-haiku-4-5-20251001 brings back the model of
+# before with its request exactly: no thinking field, no effort, 4,096 tokens
+# of room. Only the scoring follows the switch: the application kit names its
+# own model and stays on Claude Haiku 4.5.
+HAIKU_45_MODEL = "claude-haiku-4-5-20251001"
+HAIKU_55_MODEL = "claude-haiku-5-5"
+HAIKU_MODEL = _env_choice("JOBHUNTER_SCORER_MODEL", HAIKU_55_MODEL, (HAIKU_55_MODEL, HAIKU_45_MODEL))
+# Thinking and effort on Claude Haiku 5.5, which thinks adaptively unless told
+# otherwise. Where Haiku 4.5 ran without thinking, the docs advise leaving
+# thinking adaptive and choosing a lower effort rather than switching it off:
+# the model then thinks little and skips thinking on easy groups. "low" is
+# their level for simple, high-volume requests and for their own examples of
+# classification on this model, and it stays closest to the thinking-free
+# judging that the prompt and the golden set were tuned on. The calibration
+# workflow compares the levels ("medium" is the model's own default). Neither
+# field goes to Claude Haiku 4.5, which rejects effort.
+SCORER_THINKING = _env_choice("JOBHUNTER_SCORER_THINKING", "adaptive", ("adaptive", "disabled"))
+SCORER_EFFORT = _env_choice("JOBHUNTER_SCORER_EFFORT", "low", ("low", "medium", "high", "xhigh", "max"))
+# Claude Haiku 5.5 runs safety classifiers that can decline a request
+# (stop_reason "refusal", new against Haiku 4.5), and the API has no fallback
+# of its own for this model. A declined group is asked once on this model
+# (_score_group); "off" for none.
+SCORER_FALLBACK_MODEL = _env_choice("JOBHUNTER_SCORER_FALLBACK_MODEL", HAIKU_45_MODEL,
+                                    (HAIKU_45_MODEL, HAIKU_55_MODEL, "off"))
+
+
 BATCH_SIZE = 10
 
 # Room for the answer to one group of BATCH_SIZE ads (2026-12-01). At 1,500
@@ -182,7 +236,12 @@ BATCH_SIZE = 10
 # reason, missing_keywords and cv_hint can need more. The longest reasons run
 # to about 800 characters, so ten full verdicts come to about 12,000
 # characters, some 3,500 tokens. Only the tokens written are billed.
-SCORE_MAX_TOKENS = _env_int("JOBHUNTER_SCORE_MAX_TOKENS", 4096, 1000, 16000)
+# 2026-12-04: on Claude Haiku 5.5 thinking counts toward this limit and the
+# same text counts as about 30% more tokens (some 4,600 for ten full
+# verdicts), so the default there is 16,000, the most a request that is not
+# streamed should ask for. Claude Haiku 4.5 keeps 4,096.
+SCORE_MAX_TOKENS = _env_int("JOBHUNTER_SCORE_MAX_TOKENS",
+                            16000 if HAIKU_MODEL == HAIKU_55_MODEL else 4096, 1000, 16000)
 
 # Mean Haiku score per batch from the last run - a drift signal for
 # run_stats.jsonl. If batch means trend up or down over weeks with a stable
@@ -216,7 +275,7 @@ SCORE_CHECKS: dict = {"unscored": 0, "left_out": 0, "cut_off": 0, "asked_again":
 #   Stage 2 - Haiku scores everything that survives the pre-screen (cheap bulk)
 #   Stage 3 - Sonnet re-scores only the finalists Haiku rates >= the floor,
 #             replacing their scores/reasons with sharper judgments.
-HAIKU_MODEL = "claude-haiku-4-5-20251001"
+# HAIKU_MODEL, the model of stage 2, is chosen above with its switches (2026-12-04).
 # Sonnet 5: better than Sonnet 4.6 AND cheaper (intro $2/$10 per MTok through
 # 2026-08-31, then $3/$15 - never more than 4.6 cost). Sonnet 5 runs adaptive
 # thinking by default, so scoring calls explicitly disable it (see
@@ -305,9 +364,40 @@ def _thinking_kwargs(model: str) -> dict:
     # Sonnet 5 defaults to adaptive thinking when the field is omitted; scoring
     # is a structured judgment task where thinking spend buys little - disable
     # explicitly. Haiku 4.5 (older API generation) is thinking-off by default.
+    # 2026-12-04: Claude Haiku 5.5 gets the field as JOBHUNTER_SCORER_THINKING
+    # says, the same on every request of a run: thinking and effort are part of
+    # the prompt cache's key, so they must not vary between groups or tracks.
     if model == SONNET_MODEL:
         return {"thinking": {"type": "disabled"}}
+    if model == HAIKU_55_MODEL:
+        return {"thinking": {"type": SCORER_THINKING}}
     return {}
+
+
+def _output_config(model: str) -> dict:
+    """output_config of a scoring request (2026-12-04): the answer schema as
+    before, plus the effort on Claude Haiku 5.5 (structured outputs carry over
+    to that model, thinking or not). Other models get the old object as it is."""
+    if model != HAIKU_55_MODEL:
+        return _OUTPUT_CONFIG
+    # Thinking switched off above effort high is refused with a 400, which
+    # would leave every job of a run without a score: hold effort at high then.
+    effort = SCORER_EFFORT
+    if SCORER_THINKING == "disabled" and effort in ("xhigh", "max"):
+        effort = "high"
+    return {**_OUTPUT_CONFIG, "effort": effort}
+
+
+def scoring_settings(model: str = "") -> str:
+    """The scoring model and its settings in one line, for the log of a run and
+    of a calibration run (2026-12-04)."""
+    model = model or HAIKU_MODEL
+    if model == HAIKU_55_MODEL:
+        text = f"{model} (thinking {SCORER_THINKING}, effort {_output_config(model)['effort']})"
+    else:
+        text = f"{model} (no thinking field, no effort)"
+    fallback = _fallback_model(model)
+    return text + (f"; a declined group is asked once on {fallback}" if fallback else "")
 
 # -- Hard disqualifiers - checked BEFORE any Claude API call -------------------
 # These patterns catch clear mismatches and set score=0 without spending tokens.
@@ -1733,11 +1823,51 @@ def _cut_off(message) -> bool:
     return getattr(message, "stop_reason", None) == "max_tokens"
 
 
+def _refused(message) -> bool:
+    """The model declined to answer (2026-12-04): stop_reason "refusal", an
+    HTTP 200 whose content is empty or part of an answer that must not be
+    used. Both routes read it before anything else."""
+    return getattr(message, "stop_reason", None) == "refusal"
+
+
+def _refusal_why(model: str, message) -> str:
+    """What the log says about a refusal: the model and the category the API
+    names (cyber, bio, frontier_llm, general_harms), never the ad text."""
+    details = getattr(message, "stop_details", None)
+    category = details.get("category") if isinstance(details, dict) else getattr(details, "category", None)
+    return f"{model} declined to answer" + (f" ({category})" if category else "")
+
+
+def _fallback_model(model: str):
+    """The model a group is asked on once more after `model` declined it
+    (2026-12-04), or None when the fallback is switched off or is that model."""
+    return None if SCORER_FALLBACK_MODEL in ("off", model) else SCORER_FALLBACK_MODEL
+
+
+def _answer_text(message) -> str:
+    """The answer of a response: its text blocks, wherever they stand
+    (2026-12-04). On Claude Haiku 5.5 a response can begin with thinking blocks
+    (their text is left out unless asked for); a thinking block, redacted or
+    not, is never the answer. Raises ValueError when no text block came."""
+    parts = [b.text for b in (getattr(message, "content", None) or [])
+             if getattr(b, "type", "text") == "text" and isinstance(getattr(b, "text", None), str)]
+    if not parts:
+        raise ValueError("the answer has no text block")
+    return "".join(parts)
+
+
+# Counters for refusals in run_stats.jsonl (2026-12-04), kept with SCORE_CHECKS:
+#   refused   answers a model declined (stop_reason "refusal"), on either route
+#   fallback  groups asked again on SCORER_FALLBACK_MODEL after a refusal
+SCORE_CHECKS.update(refused=0, fallback=0)
+
+
 def _ask_once(batch: list[dict], model: str, cv_profile: str):
     """One request on the direct route. Returns (indexes answered, None), or
     (None, (kind, why)): kind "request" when the request itself failed (the
     service is down or refuses), "answer" when an answer came back but was cut
-    off, could not be read or named none of the jobs."""
+    off, could not be read or named none of the jobs, "refused" when the model
+    declined to answer (2026-12-04)."""
     try:
         prompt = _build_prompt(batch)
     except Exception as e:
@@ -1748,46 +1878,61 @@ def _ask_once(batch: list[dict], model: str, cv_profile: str):
             max_tokens=SCORE_MAX_TOKENS,
             system=_system_blocks(cv_profile),
             messages=[{"role": "user", "content": prompt}],
-            output_config=_OUTPUT_CONFIG,
+            output_config=_output_config(model),
             **_thinking_kwargs(model),
         )
     except Exception as e:
         return None, ("request", str(e))
     _record_usage(model, getattr(response, "usage", None))
+    if _refused(response):
+        SCORE_CHECKS["refused"] += 1
+        return None, ("refused", _refusal_why(model, response))
     if _cut_off(response):
         SCORE_CHECKS["cut_off"] += 1
         return None, ("answer", f"answer cut off at the limit of {SCORE_MAX_TOKENS} tokens")
     try:
-        text = next(b.text for b in response.content if getattr(b, "type", "text") == "text")
-        answered = _apply_scores(batch, text)
+        answered = _apply_scores(batch, _answer_text(response))
     except Exception as e:
         return None, ("answer", str(e) or type(e).__name__)
     if not answered:
         return None, ("answer", "the answer named none of the jobs")
+    for i in answered:
+        batch[i]["_scored_by"] = model      # the scored archive names the model of each verdict
     return answered, None
 
 
 def _score_group(batch: list[dict], model: str, cv_profile: str, depth: int = 0) -> None:
-    """Score one group on the direct route, in place. Two attempts, as before.
-    Then, when an answer came back but could not be used, each half is asked
-    for separately, so one long or broken answer cannot cost the whole group;
-    and the jobs a usable answer left out are asked for again. Both stop at
-    _SCORE_SPLIT_DEPTH and at the run's _EXTRA_ASKS_MAX. Whatever is still
-    without a verdict is marked by _finalize_scores."""
+    """Score one group on the direct route, in place. Two attempts, as before;
+    when the first was declined (a refusal), the second goes to the fallback
+    model (2026-12-04). Then, when an answer came back but could not be used,
+    each half is asked for separately, so one long or broken answer cannot
+    cost the whole group; and the jobs a usable answer left out are asked for
+    again. Both stop at _SCORE_SPLIT_DEPTH and at the run's _EXTRA_ASKS_MAX.
+    Whatever is still without a verdict is marked by _finalize_scores."""
     if not batch:
         return
     answered, answer_broke = None, False
+    asked = model
     for attempt in (1, 2):
         if depth:
             if SCORE_CHECKS["asked_again"] >= _EXTRA_ASKS_MAX:
                 return                      # score_jobs says so once, at the end
             SCORE_CHECKS["asked_again"] += 1
-        answered, failure = _ask_once(batch, model, cv_profile)
+        answered, failure = _ask_once(batch, asked, cv_profile)
         if answered is not None:
             break
         kind, why = failure
-        answer_broke = answer_broke or kind == "answer"
+        # A declined answer came back but cannot be used, like a broken one:
+        # it may lead to halves too, so one ad that both models decline costs
+        # at most one neighbour (2026-12-04). The fallback takes the place of
+        # the second attempt, so a group still makes two requests at most.
+        answer_broke = answer_broke or kind in ("answer", "refused")
         print(f"  [Scorer] batch failed (attempt {attempt}/2): {why}")
+        fallback = _fallback_model(asked) if kind == "refused" and attempt == 1 else None
+        if fallback:
+            SCORE_CHECKS["fallback"] += 1
+            print(f"  [Scorer] asking {fallback} once for these {len(batch)} jobs")
+            asked = fallback
         if attempt == 1:
             time.sleep(3)
     go_on = _reask_on() and depth < _SCORE_SPLIT_DEPTH
@@ -1837,7 +1982,7 @@ def _score_groups_via_batch_api(groups: list[tuple[list[dict], str, str]]) -> bo
                     "max_tokens": SCORE_MAX_TOKENS,
                     "system": _system_blocks(profile, long_ttl=True),
                     "messages": [{"role": "user", "content": prompt}],
-                    "output_config": _OUTPUT_CONFIG,
+                    "output_config": _output_config(model),
                     **_thinking_kwargs(model),
                 },
             })
@@ -1886,13 +2031,20 @@ def _score_groups_via_batch_api(groups: list[tuple[list[dict], str, str]]) -> bo
             try:
                 msg = result.result.message
                 _record_usage(model, getattr(msg, "usage", None), batched=True)
+                # A declined entry is scored directly like an errored one; if
+                # the model declines there too, the fallback model is asked
+                # (_score_group, 2026-12-04).
+                if _refused(msg):
+                    SCORE_CHECKS["refused"] += 1
+                    raise ValueError(_refusal_why(model, msg))
                 if _cut_off(msg):
                     SCORE_CHECKS["cut_off"] += 1
                     raise ValueError(f"answer cut off at the limit of {SCORE_MAX_TOKENS} tokens")
-                text = next(b.text for b in msg.content if b.type == "text")
-                answered = _apply_scores(grp, text)
+                answered = _apply_scores(grp, _answer_text(msg))
                 if not answered:
                     raise ValueError("the answer named none of the jobs")
+                for i in answered:
+                    grp[i]["_scored_by"] = model
             except Exception as e:
                 print(f"  [BatchAPI] parse failed for {result.custom_id}: {e}")
                 redo.append(gi)
@@ -1931,6 +2083,7 @@ def _score_groups_via_batch_api(groups: list[tuple[list[dict], str, str]]) -> bo
 
 def score_jobs(jobs: list[dict]) -> list[dict]:
     print(f"Scoring {len(jobs)} jobs...")
+    print(f"  Scoring model: {scoring_settings()}")
     for key in SCORE_CHECKS:
         SCORE_CHECKS[key] = 0
 
