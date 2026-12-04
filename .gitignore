@@ -29,6 +29,9 @@ score_retry.json
 body_retry.json
 # How far each search was read (sweep.py): per-run state as well.
 search_marks.json
+# What web search spent per day, and when the slow sources were read (2026-12-04).
+web_search_budget.json
+source_reads.json
 
 # Private CV copies and rendered deployment configuration stay local.
 cv/

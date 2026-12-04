@@ -2795,7 +2795,8 @@ _RE_FULLTIME_STRONG_TECH_TITLE = re.compile(
 # Web search (Brave / DuckDuckGo) returns pay guides, course pages and blog posts
 # next to real postings. Student rows were screened by the student gate; a
 # full-time row from those sources must at least have a job-posting URL.
-_WEB_SEARCH_SOURCES = ("BraveSearch", "WebSearch")
+# 2026-12-04: the web search through the Claude API (web_search.py) as well.
+_WEB_SEARCH_SOURCES = ("BraveSearch", "WebSearch", "ClaudeWebSearch")
 _RE_JOB_URL_PATH = re.compile(
     r"/(?:jobs?|job-details?|jobdetail\w*|stellen\w*|karriere\w*|careers?|vacanc\w*|vacatures?"
     r"|positions?|openings?|apply|offers?)(?:[/_.?#-]|$)",
@@ -3878,6 +3879,23 @@ _RETIRED_SOURCES = frozenset({
     "WebSearch",    # duckduckgo_search sent to bing.com/search, disallowed by robots.txt; Brave stays (2026-11-19)
 })
 
+# Sources this run left out ON PURPOSE (2026-12-04, source_cadence.py and
+# web_search.py): Brave while it is switched off, the slow sources between
+# their reads, the web search once its date has passed or its cap is spent.
+# Set by node_scrape for its run. The three checks below skip them, and a run
+# that left a source out (run_stats "sources_skipped") is no zero for it.
+_SKIPPED_SOURCES: frozenset = frozenset()
+
+
+def _skipped_in(h) -> set:
+    """The sources a run-history line names as left out on purpose."""
+    names = h.get("sources_skipped") if isinstance(h, dict) else None
+    if isinstance(names, dict):
+        return set(names)
+    if isinstance(names, list):
+        return {n for n in names if isinstance(n, str)}
+    return set()
+
 
 def _dead_source_warnings(history: list[dict], current: dict) -> list[str]:
     """Sources whose history says they deliver, but which have now been at
@@ -3889,14 +3907,18 @@ def _dead_source_warnings(history: list[dict], current: dict) -> list[str]:
     known = set()
     for h in history:
         known.update((h.get("sources") or {}).keys())
-    recent = history[-(_DEAD_RUNS - 1):]
     for src in sorted(known):
-        if src in _RETIRED_SOURCES:
+        if src in _RETIRED_SOURCES or src in _SKIPPED_SOURCES:
             continue
-        series = [int((h.get("sources") or {}).get(src, 0)) for h in history]
+        # Only the runs that asked the source say anything about it.
+        read = [h for h in history if src not in _skipped_in(h)]
+        if len(read) < _DEAD_RUNS:
+            continue
+        series = [int((h.get("sources") or {}).get(src, 0)) for h in read]
         med = statistics.median(series)
         if med < _DEAD_MIN_MEDIAN:
             continue
+        recent = read[-(_DEAD_RUNS - 1):]
         recent_zero = all(int((h.get("sources") or {}).get(src, 0)) == 0 for h in recent)
         if recent_zero and int(current.get(src, 0)) == 0:
             warnings.append(
@@ -4031,7 +4053,7 @@ def _absent_source_warnings_from(registry: dict, current: dict, now=None) -> lis
     now = now or datetime.now(timezone.utc)
     out = []
     for src, e in sorted(registry.items()):
-        if src in _RETIRED_SOURCES:
+        if src in _RETIRED_SOURCES or src in _SKIPPED_SOURCES:
             continue
         if int(e.get("typical", 0)) < _REGISTRY_MIN_TYPICAL:
             continue
@@ -4058,7 +4080,7 @@ def _quiet_today(registry: dict, current: dict) -> list[str]:
     run. One empty day is not an alarm (the two checks above wait for three),
     but the digest names them so a quiet source is visible the same day."""
     return sorted(src for src, e in registry.items()
-                  if src not in _RETIRED_SOURCES
+                  if src not in _RETIRED_SOURCES and src not in _SKIPPED_SOURCES
                   and int(e.get("typical", 0)) >= _REGISTRY_MIN_TYPICAL
                   and int(current.get(src, 0)) <= 0)
 
@@ -4241,6 +4263,12 @@ def node_scrape(state: dict) -> dict:
     _sweep.begin()
     _scrapers.TITLE_IS_TECH = lambda title: _is_tech_relevant({"title": title, "description": ""})
     _scrapers.LINKEDIN_REPORT.clear()
+    # The web search's figures and the sources left out on purpose are this
+    # run's alone (2026-12-04, web_search.py, source_cadence.py).
+    import source_cadence as _cadence
+    import web_search as _web
+    _web.REPORT.clear()
+    _cadence.reset()
 
     # A second run on the same day asks the boards only for what was published
     # since the previous run started (config.since_last_run_requested).
@@ -4267,6 +4295,9 @@ def node_scrape(state: dict) -> dict:
 
     from collections import Counter as _Counter
     src_counts = dict(_Counter(j.get("source", "?") for j in all_jobs))
+    global _SKIPPED_SOURCES
+    skipped = dict(_cadence.SKIPPED)
+    _SKIPPED_SOURCES = frozenset(skipped)       # the checks below leave these out
     history = _load_run_history()
     # A missed email run comes first: the banner shows five lines (2026-12-01).
     try:
@@ -4311,7 +4342,11 @@ def node_scrape(state: dict) -> dict:
                          + ", ".join(wl_ok) + ".")
     quiet = _quiet_today(_load_source_registry(), src_counts)
     run_notes.append(f"Sources that delivered today: {len(src_counts)}."
-                     + (f" Usually active but empty today: {', '.join(quiet)}." if quiet else ""))
+                     + (f" Usually active but empty today: {', '.join(quiet)}." if quiet else "")
+                     + (f" Left out on purpose: {_cadence.note(skipped)}." if skipped else ""))
+    web_line = _web.email_line(dict(_web.REPORT))
+    if web_line:
+        run_notes.append(web_line)
     if _cfg.source_window_narrowed():
         run_notes.append("Second run of the day: the job boards were asked only for postings "
                          f"of the last {_cfg.max_posting_age_hours()} hours.")
@@ -4336,7 +4371,9 @@ def node_scrape(state: dict) -> dict:
 
     return {"seen": seen, "all_jobs": all_jobs, "src_counts": src_counts,
             "health_warnings": health_warnings, "run_notes": run_notes,
-            "scraped": before, "deduped": after}
+            "scraped": before, "deduped": after,
+            "web_search": dict(_web.REPORT), "sources_skipped": skipped,
+            "source_marks": _cadence.run_marks()}
 
 
 # Every job a filter dropped and every job the scorer judged, for this run.
@@ -4898,6 +4935,10 @@ def node_persist(state: dict) -> dict:
         # else: a run that did not deliver has, for the next one, read nothing.
         import sweep as _sweep
         _sweep.save()
+        # The same for when the slow sources and the web-search groups were
+        # read (source_cadence.py, 2026-12-04).
+        import source_cadence as _cadence
+        _cadence.save(state.get("source_marks") or {})
         # Source-health long-term memory (see _update_source_registry).
         _update_source_registry(state.get("src_counts", {}))
         print("\nDone. seen_jobs.json + digested_keys.json updated.")
@@ -4913,6 +4954,12 @@ def node_persist(state: dict) -> dict:
             llm_cost, token_usage = _sc.estimated_cost_usd(), dict(_sc.TOKEN_USAGE)
         except Exception:
             llm_cost, token_usage = 0.0, {}
+        # Web search is paid to the same API (2026-12-04, web_search.py).
+        web = state.get("web_search") if isinstance(state.get("web_search"), dict) else {}
+        try:
+            llm_cost = round(llm_cost + float(web.get("cost_run_usd") or 0), 4)
+        except (TypeError, ValueError):
+            pass
         print(f"Measured LLM cost this run: ${llm_cost:.4f}")
 
         drops = state.get("drop_by_filter_track") or {}
@@ -4937,6 +4984,10 @@ def node_persist(state: dict) -> dict:
             # What the LinkedIn lane read: searches done and cut short,
             # requests, refusals, and the size of every full list.
             "linkedin_lane": _linkedin_lane_stats(),
+            # Web search through the Claude API, and the sources this run left
+            # out on purpose: skipped, not zero (2026-12-04).
+            "web_search": web,
+            "sources_skipped": state.get("sources_skipped") or {},
             "scrapers": dict(sorted(_scraper_timings().items(), key=lambda x: -x[1])[:10]),
             "llm_cost_usd": round(llm_cost, 4),
             "batch_means": getattr(_sc, "SCORE_BATCH_MEANS", []),

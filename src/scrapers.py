@@ -77,7 +77,9 @@ SCRAPER_TIMEOUT_SECONDS = int(os.environ.get("JOBHUNTER_SCRAPER_TIMEOUT", "600")
 _BACKGROUND_SCRAPERS = {"scrape_jobspy", "scrape_web_search",
                         # 2026-11-17: LinkedIn has its own paced lane, and python-jobspy
                         # then runs for Indeed alone (see scrape_linkedin).
-                        "scrape_indeed", "scrape_linkedin"}
+                        "scrape_indeed", "scrape_linkedin",
+                        # 2026-12-04: each web-search request takes a minute or more.
+                        "scrape_claude_web_search"}
 
 # How long to wait for a background source once everything else is done. They
 # have already had the full sequential scrape to work in, so this is a final
@@ -123,9 +125,12 @@ _JOBSPY_PARTIAL: list = []
 _LI_GUEST_PARTIAL: list = []
 # The same for the paced LinkedIn lane (scrape_linkedin).
 _LI_SWEEP_PARTIAL: list = []
+# ...and for the web search (web_search.py, 2026-12-04): its rows are paid for.
+_WEB_SEARCH_PARTIAL: list = []
 _PARTIAL_BUFFERS = {"scrape_jobspy": _JOBSPY_PARTIAL, "scrape_indeed": _JOBSPY_PARTIAL,
                     "scrape_linkedin_guest": _LI_GUEST_PARTIAL,
-                    "scrape_linkedin": _LI_SWEEP_PARTIAL}
+                    "scrape_linkedin": _LI_SWEEP_PARTIAL,
+                    "scrape_claude_web_search": _WEB_SEARCH_PARTIAL}
 # Scrapers whose unfinished result was taken as it stood. A scraper that
 # keeps a record of what it read to the end (scrape_linkedin, sweep.py) must
 # not write that record once it is in here: what it reads after the snapshot
@@ -1775,6 +1780,8 @@ def _brave_query_slice() -> list[str]:
     Rotates by day-of-year, which is stable within a run and across the two
     daily runs, so both of a day's runs search the same themes."""
     from datetime import date
+    if _BRAVE_MAX_QUERIES < 0:
+        return []               # 2026-12-04: a negative budget asks nothing (the 2-hour schedule passes -1)
     cap = _BRAVE_MAX_QUERIES or len(_WEB_QUERIES)
     if len(_WEB_QUERIES) <= cap:
         return list(_WEB_QUERIES)
@@ -1955,6 +1962,15 @@ def scrape_brave_search() -> list[dict]:
         print("  [Brave] API healthy but returned no web results at all "
               "(freshness=past week may be too narrow)")
     return results
+
+
+# -- 10b. Web search through the Claude API (until 13 December 2026) ------------
+
+def scrape_claude_web_search() -> list[dict]:
+    """Web search through the Claude API in place of Brave, within a daily cap
+    in US dollars; see web_search.py. Started in the background."""
+    import web_search
+    return web_search.run()
 
 
 # -- 11. Web search (DuckDuckGo - finds jobs on ANY company website) -----------
@@ -7163,6 +7179,7 @@ def scrape_all() -> list[dict]:
         scrape_join,               # join.com (best-effort, no confirmed public endpoint)
         scrape_company_pages,      # Generic German company pages (restored, noisy but attempted)
         scrape_brave_search,       # Brave web search API
+        scrape_claude_web_search,  # web search through the Claude API, until 2026-12-13 (web_search.py)
         # scrape_web_search OFF since 2026-11-19 (owner's word): the
         # duckduckgo_search library sends these searches to bing.com/search,
         # which robots.txt disallows for every user agent, and its requests
@@ -7180,6 +7197,18 @@ def scrape_all() -> list[dict]:
                              for s in scrapers_in_order if s is not scrape_linkedin_guest]
     else:
         scrapers_in_order = [s for s in scrapers_in_order if s is not scrape_linkedin]
+    # Sources left out on purpose (2026-12-04, source_cadence.py): Brave while it
+    # is switched off, and the slow sources until their hours have passed. They
+    # are not called at all, and the run says why.
+    import source_cadence
+    try:
+        source_cadence.begin()
+        skip = source_cadence.plan([s.__name__ for s in scrapers_in_order], brave_max_queries=_BRAVE_MAX_QUERIES)
+    except Exception as e:                   # a refinement: on any fault every source is asked
+        print(f"  [Plan] could not work out which sources to leave out ({type(e).__name__}): all are asked")
+        skip = {}
+        source_cadence.SKIPPED.clear()
+    scrapers_in_order = [s for s in scrapers_in_order if s.__name__ not in skip]
     _ABANDONED.clear()
     with _BOARDS_LOCK:
         _BOARDS_READ.clear()
@@ -7197,6 +7226,10 @@ def scrape_all() -> list[dict]:
         jobs, timed_out = _run_scraper_guarded(scraper)
         if not timed_out:
             _boards_done(scraper.__name__)       # its result is taken: its boards were read
+            try:
+                source_cadence.done(scraper.__name__)   # a slow source read in time waits its hours again
+            except Exception:
+                pass
         if timed_out:
             print(f"  [{scraper.__name__}] TIMED OUT after {SCRAPER_TIMEOUT_SECONDS}s "
                   f"\u2014 abandoned, continuing with the other sources")

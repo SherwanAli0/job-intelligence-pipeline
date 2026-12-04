@@ -232,9 +232,11 @@ def _build_html(jobs: list[dict], warnings: list[str] | None = None,
         )
     # Plain facts about this run (which sources were checked), in grey. Not
     # warnings: they are the proof that a quiet day was a checked day.
+    # Five since 2026-12-04: a run every two hours already has four, and the
+    # web-search line is the fifth.
     if notes:
         # Escaped like everything else that comes from a board (2026-12-04).
-        items = "".join(f"<div>{html.escape(str(n), quote=False)}</div>" for n in notes[:4])
+        items = "".join(f"<div>{html.escape(str(n), quote=False)}</div>" for n in notes[:5])
         warn_html += (
             f'<div style="background:#f9fafb;border:1px solid #e5e7eb;color:#4b5563;'
             f'border-radius:8px;padding:8px 14px;margin:10px 28px 0;font-size:12px;">'

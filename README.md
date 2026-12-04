@@ -83,7 +83,8 @@ Lever, Ashby, Personio, Recruitee, SmartRecruiters and Workday endpoints across 
 company boards (317 distinct board slugs plus 43 Workday tenants in
 [config.py](src/config.py), counted 2026-12-02 after 41 boards that answer 404 were
 removed); the official **Bundesagentur für Arbeit**
-job-search API; the **Adzuna** API; the **Brave Search** API; the JobSpy library
+job-search API; the **Adzuna** API; the **Brave Search** API (off until 13 December 2026,
+when a web search through the Claude API takes its place: see the section of 4 December); the JobSpy library
 (`scrape_jobspy`), further job-board scrapers (see `scrape_all` in
 [scrapers.py](src/scrapers.py)); and public feeds
 (Arbeitnow, Remotive, WorkingNomads, WeWorkRemotely RSS) plus other public job boards. A
@@ -191,6 +192,7 @@ the repository.
 |---|---|
 | [main.py](src/main.py) | Orchestrator: scrape → dedup → filter → score → rank → notify |
 | [scrapers.py](src/scrapers.py) | All source integrations |
+| [web_search.py](src/web_search.py) / [source_cadence.py](src/source_cadence.py) | Web search through the Claude API until 13 December 2026, within a daily cap; the sources a run leaves out on purpose, and when the slow ones were last read |
 | [scorer.py](src/scorer.py) | Pre-screen + Claude Haiku scoring, Batches API layer |
 | [graph.py](src/graph.py) | LangGraph state machine that sequences the stages in `main.py` |
 | [filters.py](src/filters.py) | Shared Germany-eligibility term lists (single source of truth) |
@@ -252,7 +254,9 @@ call), checks employer APIs for closed postings, and, if a fact sheet is configu
 fetch Greenhouse application questions and draft answers with Haiku (the drafts are
 attached in memory and not saved). It skips the email, the Notion mirror, every state
 write (`seen_jobs.json`, digest memory, source registry, run stats, the answer bank
-`answers.json`) and the overlap claim. Use `pytest tests/ -q` for an offline check. The
+`answers.json`) and the overlap claim, with one exception: until 13 December 2026 it also
+runs the paid web search through the Claude API, and books what that costs in
+`web_search_budget.json`, so the daily cap holds. Use `pytest tests/ -q` for an offline check. The
 same applies to the `DRY_RUN` input of the "Run job hunt now" workflow, the `DRY_RUN`
 container override and `aws/run-now.ps1 -DryRun`.
 
@@ -1060,6 +1064,112 @@ three tests of the new files of 1 and 2 December for the rules of that day. The 
 saved state of the week, read again offline; no test asks the model or a job site. Not
 measured: a production run with these changes, and a calibration run of the final prompt
 and cap rule (the run of 2 December came before the cap rule above).
+
+## Web search through the Claude API until 13 December, slow sources every ten hours (4 December 2026)
+
+From 4 to 13 December 2026 a full run with an email starts every two hours (the owner's
+decision of 4 December; the schedule lives in AWS), and afterwards the 10:00 and 17:00
+email runs and the LinkedIn-only reads return. Three changes make the code fit both:
+
+**Web search through the Claude API** ([web_search.py](src/web_search.py)), source
+`ClaudeWebSearch`, in place of Brave up to and including 13 December (Berlin date). Five
+searchers run at once in every run, each taking the next of twelve search groups, the group
+searched longest ago first: nine groups of large employers (Bonn, Cologne, the Rhineland,
+the Ruhr and the rest of North Rhine-Westphalia, consulting, tech, AI and industry, mobility
+and finance) and the 24 Brave queries in three groups of eight. A request names the model
+`claude-sonnet-5-5` (the owner's choice; a switch selects `claude-opus-5-5`; thinking stays
+adaptive, and the effort comes from a switch, `medium` by default), the web search server
+tool with dynamic filtering (`web_search_20260209`, the version the documentation names for
+both models; up to 8 searches, results localised to Bonn, LinkedIn, Indeed, XING,
+StepStone, Glassdoor and eight listing portals blocked) and the server-side fallback the
+documentation recommends (`fallbacks: "default"` with the beta header
+`server-side-fallback-2026-07-01`). There is no web fetch tool: ad pages are read only by
+the pipeline, through its robots guard. The answer comes back through a strict tool
+(`report_postings`), because structured output cannot be combined with web search, whose
+citations are always on. A posting is kept only when its link is one of the links the
+searches of that answer returned, and it keeps the link in the form the search returned it;
+blocked sites, listing portals and titles of job lists are dropped, each drop counted with
+its reason. The ad page is then read through the robots guard, and a page that gives no ad
+text puts the row on the list to check by hand: the model's summary of a search result is
+never scored as if it were the ad. The rows take the pipeline's own web-search checks
+(search pages and lists, a job link for full-time rows, rows with too little text). An
+error ends only the searcher it happened to; the others go on.
+
+**Money.** A daily cap of $9 per Berlin date, spread over the day's remaining runs and kept
+in `web_search_budget.json` in the state bucket. From 5 to 13 December that is at most $81
+for web search (at most $9 more if it is already live on 4 December); scoring what it finds
+adds a few dollars. Before a request starts, its highest likely cost is reserved: 150,000
+input tokens and a full 20,000 output tokens at the dearer of the model's and its fallback
+model's prices, plus 8 searches ($0.58 for Claude Sonnet 5.5, $1.33 for Claude Opus 5.5). A
+request starts only when the run's share and the day's cap both hold with every open
+reservation counted, so searchers running at once can never pass them together, and a run
+starts fewer than five when its share does not hold five. When the answer arrives, its
+reservation gives way to the cost worked out from its usage (Claude Sonnet 5.5: $2 and $10
+per million input and output tokens, cache writes $2.50 or $4, cache reads $0.10; Claude
+Opus 5.5: $4, $20, $5 or $8 and $0.20; a fallback model at its own prices; $10 per 1,000
+searches), written at once, also in a dry run, because the money is spent all the same. No
+request is retried automatically; a timed-out request stays booked at its reservation; an
+unreadable budget file sends nothing, and a broken one counts the day as spent. The web
+search's cost is part of the run's `llm_cost_usd`; `run_stats.jsonl` gets a `web_search`
+key (model, requests, searches, rows kept, listed by hand and dropped with their reasons,
+cost this run and today, the cap, and the same figures per searcher), and the email the
+line "Web search: N searches, $X this run, $Y today of the $Z daily cap (K searchers)".
+
+**Brave off, slow sources every ten hours** ([source_cadence.py](src/source_cadence.py),
+[scrapers.py](src/scrapers.py), [main.py](src/main.py)). Brave sends no request up to
+and including 13 December, nor while `BRAVE_MAX_QUERIES` is negative (the two-hour schedule
+passes -1). Adzuna (its free key has daily and weekly limits), Remotive and Jobicy (their
+owners ask not to be polled often) and the Workday company pages (which answer HTTP 429
+every run) are read at most every ten hours. A source left out on purpose is not called:
+the email's source line names it, `run_stats.jsonl` lists it under `sources_skipped`
+instead of counting it as zero, and the dead-source checks leave it out and do not count
+the runs that skipped it. When each slow source and each web-search group was last read
+is kept in `source_reads.json`, saved like the search marks only by a run that
+delivered. The email shows five grey notes instead of four.
+
+| Switch | What it does | Default |
+|---|---|---|
+| `JOBHUNTER_WEB_SEARCH_UNTIL` | last Berlin date with web search; `off` switches it off at once | 2026-12-13 |
+| `JOBHUNTER_WEB_SEARCH_DAILY_USD` | daily cap in US dollars for web search; `0` sends nothing | 9.0 |
+| `JOBHUNTER_WEB_SEARCH_MODEL` | `claude-sonnet-5-5` or `claude-opus-5-5`; any other value uses the default | claude-sonnet-5-5 |
+| `JOBHUNTER_WEB_SEARCH_SEARCHERS` | searchers at once, held to 1 to 10 | 5 |
+| `JOBHUNTER_WEB_SEARCH_EFFORT` | `low`, `medium`, `high`, `xhigh` or `max` | medium |
+| `JOBHUNTER_WEB_SEARCH_MAX_USES` | searches per request, held to 1 to 20 | 8 |
+| `JOBHUNTER_WEB_SEARCH_RUN_HOURS` | hours between two runs, for spreading the cap | 2 |
+| `JOBHUNTER_BRAVE_OFF_UNTIL` | last Berlin date on which Brave sends no request; a past date turns it on again | 2026-12-13 |
+| `JOBHUNTER_SLOW_SOURCE_HOURS` | Adzuna, Remotive, Jobicy and Workday read at most once in so many hours; `0` every run | 10 |
+
+What these changes cannot do:
+
+- **Not measured against the API.** No request was sent from this change. The request
+  follows the documentation and the pinned SDK (`anthropic` 1.4.0 has `fallbacks`, the
+  web search tool types and the fallback usage entries, so the pin is unchanged). The first
+  live run shows whether web search is enabled for the organisation: if not, the log and
+  the email line say so and the run goes on without it. What a request costs is an
+  estimate, about $0.20 to $0.30 on Claude Sonnet 5.5.
+- **The reservation is an allowance, not a bound.** The API sets no limit on a request's
+  input tokens: an answer that reads more than 150,000 of them costs more than its
+  reservation, and the day can end over the cap by that much (the next request sees it).
+- **Every group once a day.** A simulated day of twelve runs at $9 pays for 43 requests at
+  $0.20 each, 29 at $0.30 and 15 at $0.58, all twelve groups each time. With Claude Opus
+  5.5 ($1.33 reserved) the morning runs' shares hold no request, and it starts at about noon.
+- **The spread assumes a run every two hours.** With fewer runs a day it spends less than
+  the cap, never more. A run that crosses midnight books its spending to the day it began.
+- **Slow sources on the normal schedule.** The 17:00 run comes seven hours after the
+  morning run, so from 14 December Adzuna, Remotive, Jobicy and Workday are read once a
+  day, at 10:00; `JOBHUNTER_SLOW_SOURCE_HOURS=6` reads them at both runs.
+- **The model's reading.** The posting date is what the model read in the search result,
+  and an old date drops the row at the age rule as for any source. A link it reports with
+  another query string than the search returned is dropped.
+- **After 13 December** the source stays in the run and says once in each run's log that
+  it sends nothing. If it is ever removed from `scrape_all`, its name belongs in
+  `main._RETIRED_SOURCES`, or the registry check reports it as dead.
+
+Measured in tests: 126 new tests in
+[tests/test_fixes_1204_web_search.py](tests/test_fixes_1204_web_search.py). Run against
+the code before the change with the two new modules in place, 89 failed; the
+37 that passed test those modules alone, and without them no test of the file can
+run. No existing test was changed, and no test asks the API or a job site.
 
 ## Evidence retrieval (RAG)
 
