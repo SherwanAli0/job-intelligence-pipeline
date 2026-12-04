@@ -7,6 +7,8 @@ job-site request leaves the machine.
 """
 import copy
 import json
+import threading
+import time
 import types
 from datetime import datetime, timedelta, timezone
 
@@ -37,7 +39,7 @@ def _posting(url, title="Working Student Data Science (m/w/d)", company="Acme Gm
 
 
 def _answer(postings=None, results=(URL_A, URL_B), stop="tool_use", usage=None, nested=False,
-            model="claude-opus-5-5", extra=None):
+            model="claude-sonnet-5-5", extra=None):
     """A Messages API answer as the SDK's to_dict() gives it."""
     result_block = {"type": "web_search_tool_result", "tool_use_id": "srvtoolu_1",
                     "content": [{"type": "web_search_result", "url": u, "title": "result",
@@ -59,7 +61,9 @@ def _answer(postings=None, results=(URL_A, URL_B), stop="tool_use", usage=None, 
     return answer
 
 
-COST_OF_ONE = 20000 * 4 / 1e6 + 5000 * 20 / 1e6 + 0.01      # $0.19 for the default answer
+COST_OF_ONE = 20000 * 2 / 1e6 + 5000 * 10 / 1e6 + 0.01      # $0.10 for the default answer (Sonnet 5.5)
+USAGE_040 = {"input_tokens": 50000, "output_tokens": 29000, "server_tool_use": {"web_search_requests": 1}}
+RESERVE_SONNET = (150000 * 2 + 20000 * 10) / 1e6 + 8 * 0.01   # $0.58 reserved before each request
 
 
 class FakeMessage:
@@ -97,8 +101,8 @@ def _isolated(monkeypatch, tmp_path):
     monkeypatch.setattr(web_search, "BUDGET_FILE", str(tmp_path / "web_search_budget.json"))
     monkeypatch.setattr(source_cadence, "MARKS_FILE", str(tmp_path / "source_reads.json"))
     for name in ("JOBHUNTER_WEB_SEARCH_UNTIL", "JOBHUNTER_WEB_SEARCH_DAILY_USD", "JOBHUNTER_WEB_SEARCH_EFFORT",
-                 "JOBHUNTER_WEB_SEARCH_MAX_USES", "JOBHUNTER_WEB_SEARCH_RUN_HOURS",
-                 "JOBHUNTER_BRAVE_OFF_UNTIL", "JOBHUNTER_SLOW_SOURCE_HOURS"):
+                 "JOBHUNTER_WEB_SEARCH_MAX_USES", "JOBHUNTER_WEB_SEARCH_RUN_HOURS", "JOBHUNTER_WEB_SEARCH_MODEL",
+                 "JOBHUNTER_WEB_SEARCH_SEARCHERS", "JOBHUNTER_BRAVE_OFF_UNTIL", "JOBHUNTER_SLOW_SOURCE_HOURS"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-test-dummy")
     monkeypatch.setattr(scrapers, "_fetch_full_description", lambda url: PAGE_TEXT)
@@ -115,8 +119,12 @@ def _isolated(monkeypatch, tmp_path):
     source_cadence.begin(_utc(5))
 
 
-def _run(monkeypatch, client, now=None, groups=1):
+def _run(monkeypatch, client, now=None, groups=1, searchers=1):
+    """One run with a fake client; one searcher unless a test asks for more, so
+    the order of the requests is fixed."""
     monkeypatch.setattr(web_search, "_client", lambda: client)
+    if searchers is not None:
+        monkeypatch.setenv("JOBHUNTER_WEB_SEARCH_SEARCHERS", str(searchers))
     if groups is not None:
         monkeypatch.setattr(web_search, "GROUPS", _groups(groups))
     return web_search.run(now or _utc(5, 13, 10))
@@ -137,14 +145,14 @@ class TestTheRequest:
         client = FakeClient(_answer([_posting(URL_A)]))
         _run(monkeypatch, client)
         (kw,) = client.calls
-        assert kw["model"] == "claude-opus-5-5"
-        assert "thinking" not in kw                       # adaptive thinking, it cannot be switched off
+        assert kw["model"] == "claude-sonnet-5-5"
+        assert "thinking" not in kw                       # adaptive; "disabled" is a 400 on this model
         assert "tool_choice" not in kw                    # forced tool use returns 400 on this model
         assert kw["output_config"] == {"effort": "medium"}
         assert kw["fallbacks"] == "default"
         assert kw["betas"] == ["server-side-fallback-2026-07-01"]
         (search,) = [t for t in kw["tools"] if t.get("name") == "web_search"]
-        assert search["type"] == "web_search_20260318"
+        assert search["type"] == "web_search_20260209"
         assert search["max_uses"] == web_search.MAX_USES_DEFAULT
         assert {"linkedin.com", "indeed.com", "de.indeed.com", "xing.com", "stepstone.de",
                 "glassdoor.com", "glassdoor.de"} <= set(search["blocked_domains"])
@@ -172,6 +180,30 @@ class TestTheRequest:
         client = FakeClient(_answer([]))
         _run(monkeypatch, client)
         assert client.calls[0]["output_config"] == {"effort": effort}
+
+    def test_the_switch_back_to_opus(self, monkeypatch):
+        monkeypatch.setenv("JOBHUNTER_WEB_SEARCH_MODEL", " Claude-Opus-5-5 ")
+        client = FakeClient(_answer([_posting(URL_A)], model="claude-opus-5-5"))
+        _run(monkeypatch, client, now=_utc(5, 21, 10))     # the last run of the day has the whole $9
+        (kw,) = client.calls
+        assert kw["model"] == "claude-opus-5-5"
+        assert "thinking" not in kw and kw["fallbacks"] == "default"
+        assert [t["type"] for t in kw["tools"] if t.get("name") == "web_search"] == ["web_search_20260209"]
+        assert web_search.REPORT["model"] == "claude-opus-5-5"
+        assert web_search.REPORT["reserve_usd"] == pytest.approx((150000 * 5 + 20000 * 25) / 1e6 + 0.08)
+        assert web_search.REPORT["cost_run_usd"] == pytest.approx(20000 * 4 / 1e6 + 5000 * 20 / 1e6 + 0.01)
+
+    def test_a_model_the_switch_does_not_know_falls_back_to_sonnet(self, monkeypatch, capsys):
+        monkeypatch.setenv("JOBHUNTER_WEB_SEARCH_MODEL", "claude-fable-9")
+        client = FakeClient(_answer([]))
+        _run(monkeypatch, client)
+        assert client.calls[0]["model"] == "claude-sonnet-5-5"
+        assert "is not one of" in capsys.readouterr().out
+
+    @pytest.mark.parametrize("value,count", [("", 5), ("3", 3), ("0", 1), ("50", 10), ("many", 5)])
+    def test_the_searchers_switch(self, monkeypatch, value, count):
+        monkeypatch.setenv("JOBHUNTER_WEB_SEARCH_SEARCHERS", value)
+        assert web_search.searchers() == count
 
     def test_max_uses_comes_from_its_switch_within_limits(self, monkeypatch):
         monkeypatch.setenv("JOBHUNTER_WEB_SEARCH_MAX_USES", "3")
@@ -307,15 +339,25 @@ class TestLinksAndRows:
 
 # -- money ---------------------------------------------------------------------------------------
 class TestTheBudget:
-    def test_cost_of_one_answer(self):
+    @pytest.mark.parametrize("model,p", [
+        ("claude-sonnet-5-5", {"in": 2, "out": 10, "read": 0.10, "w5m": 2.50, "w1h": 4}),
+        ("claude-opus-5-5", {"in": 4, "out": 20, "read": 0.20, "w5m": 5, "w1h": 8})])
+    def test_cost_of_one_answer(self, model, p):
         usage = {"input_tokens": 10000, "output_tokens": 2000, "cache_read_input_tokens": 50000,
                  "cache_creation_input_tokens": 3000,
                  "cache_creation": {"ephemeral_5m_input_tokens": 1000, "ephemeral_1h_input_tokens": 2000},
                  "server_tool_use": {"web_search_requests": 4}}
-        cost = web_search.request_cost(_answer([], results=(URL_A,), usage=usage))
-        expected = (10000 * 4 + 2000 * 20 + 50000 * 0.20 + 1000 * 5 + 2000 * 8) / 1e6 + 4 * 0.01
+        cost = web_search.request_cost(_answer([], results=(URL_A,), usage=usage, model=model))
+        expected = (10000 * p["in"] + 2000 * p["out"] + 50000 * p["read"] + 1000 * p["w5m"]
+                    + 2000 * p["w1h"]) / 1e6 + 4 * 0.01
         assert cost["usd"] == pytest.approx(expected)
         assert cost["searches"] == 4
+
+    def test_an_answer_without_a_model_is_priced_at_the_model_asked_for(self):
+        answer = _answer([], results=(URL_A,), usage={"input_tokens": 1000, "output_tokens": 1000})
+        del answer["model"]
+        assert web_search.request_cost(answer, "claude-opus-5-5")["usd"] == pytest.approx(0.024 + 0.01)
+        assert web_search.request_cost(answer)["usd"] == pytest.approx(0.012 + 0.01)
 
     def test_a_fallback_hop_is_priced_at_its_own_model(self):
         usage = {"input_tokens": 1000, "output_tokens": 500, "cache_creation_input_tokens": 0,
@@ -341,58 +383,61 @@ class TestTheBudget:
         assert web_search.request_cost(answer)["searches"] == 0
 
     def test_the_days_cap_is_spread_over_the_remaining_runs(self, monkeypatch, tmp_path):
-        # 14:10 in Berlin: runs at 14, 16, 18, 20 and 22 remain, so this run may spend $7 / 5
-        client = FakeClient(default=_answer([]))
+        # 14:10 in Berlin: runs at 14, 16, 18, 20 and 22 remain, so this run may spend $9 / 5
+        client = FakeClient(default=_answer([], usage=USAGE_040))
         _run(monkeypatch, client, now=_utc(5, 13, 10), groups=10)
-        assert web_search.REPORT["run_share_usd"] == pytest.approx(1.40)
-        # no history yet: one request is reckoned at $0.50 until three have been paid for
-        assert len(client.calls) == 5                     # 5 x $0.19 = $0.95; a sixth could pass $1.40
-        assert web_search.REPORT["cost_run_usd"] == pytest.approx(5 * COST_OF_ONE)
-        assert "share" in web_search.REPORT["stopped"]
+        assert web_search.REPORT["run_share_usd"] == pytest.approx(1.80)
+        assert web_search.REPORT["reserve_usd"] == pytest.approx(RESERVE_SONNET)
+        # each request reserves $0.58 and costs $0.40: a fifth would reserve past $1.80
+        assert len(client.calls) == 4
+        assert web_search.REPORT["cost_run_usd"] == pytest.approx(1.60)
+        assert web_search.REPORT["stopped"] == "this run's share of the daily cap is used"
         day = _ledger(tmp_path)["days"]["2026-12-05"]
-        assert day["usd"] == pytest.approx(5 * COST_OF_ONE) and day["requests"] == 5 and day["searches"] == 5
+        assert day["usd"] == pytest.approx(1.60) and day["requests"] == 4 and day["searches"] == 4
 
     def test_the_run_every_switch_changes_the_share(self, monkeypatch):
         monkeypatch.setenv("JOBHUNTER_WEB_SEARCH_RUN_HOURS", "5")
         _run(monkeypatch, FakeClient(default=_answer([])), now=_utc(5, 13, 10), groups=1)
-        assert web_search.REPORT["run_share_usd"] == pytest.approx(3.50)      # 14:10 and 19:10 remain
+        assert web_search.REPORT["run_share_usd"] == pytest.approx(4.50)      # 14:10 and 19:10 remain
 
     def test_the_cap_reached_sends_nothing(self, monkeypatch, tmp_path, capsys):
-        _write_ledger(tmp_path, {"2026-12-05": {"usd": 6.80, "requests": 20, "searches": 90}})
+        _write_ledger(tmp_path, {"2026-12-05": {"usd": 8.60, "requests": 30, "searches": 90}})
         client = FakeClient(default=_answer([]))
         assert _run(monkeypatch, client, groups=3) == []
         assert client.calls == []
         assert "cap" in web_search.REPORT["stopped"]
         assert source_cadence.SKIPPED["ClaudeWebSearch"]
-        assert "$6.80 of the $7.00" in capsys.readouterr().out
+        assert "$8.60 of the $9.00" in capsys.readouterr().out
 
-    def test_a_request_that_would_pass_the_cap_is_not_sent(self, monkeypatch, tmp_path):
-        # $6.60 spent, a request is reckoned at the average $0.33: one more fits, a second would pass $7
-        _write_ledger(tmp_path, {"2026-12-05": {"usd": 6.60, "requests": 20, "searches": 90}})
-        client = FakeClient(default=_answer([]))
+    def test_a_request_starts_only_when_its_reservation_fits(self, monkeypatch, tmp_path):
+        # 22:10 in Berlin, the last run: $8.30 spent leaves $0.70. One $0.58 reservation fits;
+        # after it cost $0.40 a second does not
+        _write_ledger(tmp_path, {"2026-12-05": {"usd": 8.30, "requests": 30, "searches": 90}})
+        client = FakeClient(default=_answer([], usage=USAGE_040))
         _run(monkeypatch, client, now=_utc(5, 21, 10), groups=5)
         assert len(client.calls) == 1
-        assert _ledger(tmp_path)["days"]["2026-12-05"]["usd"] <= 7.0
+        assert _ledger(tmp_path)["days"]["2026-12-05"]["usd"] == pytest.approx(8.70)
 
     def test_the_cap_switch(self, monkeypatch):
         monkeypatch.setenv("JOBHUNTER_WEB_SEARCH_DAILY_USD", "0")
         client = FakeClient(default=_answer([]))
         assert _run(monkeypatch, client) == [] and client.calls == []
         monkeypatch.setenv("JOBHUNTER_WEB_SEARCH_DAILY_USD", "lots")
-        assert web_search.daily_cap() == 7.0
+        assert web_search.daily_cap() == 9.0
         monkeypatch.setenv("JOBHUNTER_WEB_SEARCH_DAILY_USD", "-3")
         assert web_search.daily_cap() == 0.0
 
     def test_the_day_is_the_berlin_day(self, monkeypatch, tmp_path):
-        _write_ledger(tmp_path, {"2026-12-05": {"usd": 7.0, "requests": 20, "searches": 90}})
+        _write_ledger(tmp_path, {"2026-12-05": {"usd": 9.0, "requests": 30, "searches": 90}})
         late = FakeClient(default=_answer([]))
         _run(monkeypatch, late, now=_utc(5, 22, 30), groups=3)        # 23:30 on the 5th in Berlin
         assert late.calls == []
         after_midnight = FakeClient(default=_answer([]))
         _run(monkeypatch, after_midnight, now=_utc(5, 23, 30), groups=3)   # 00:30 on the 6th in Berlin
-        assert len(after_midnight.calls) == 2              # $7 / 12 runs, a request reckoned at $0.35
+        # $9 / 12 runs = $0.75: two $0.58 reservations one after the other, a third would pass it
+        assert len(after_midnight.calls) == 2
         days = _ledger(tmp_path)["days"]
-        assert days["2026-12-05"]["usd"] == pytest.approx(7.0)
+        assert days["2026-12-05"]["usd"] == pytest.approx(9.0)
         assert days["2026-12-06"]["usd"] == pytest.approx(2 * COST_OF_ONE)
 
     def test_spending_is_written_after_every_request(self, monkeypatch, tmp_path):
@@ -419,7 +464,7 @@ class TestTheBudget:
         assert _run(monkeypatch, client, groups=2) == [] and client.calls == []
         assert "could not be read" in capsys.readouterr().out
         day = _ledger(tmp_path)["days"]["2026-12-05"]
-        assert day["usd"] == pytest.approx(7.0) and day.get("note")
+        assert day["usd"] == pytest.approx(9.0) and day.get("note")
         # the next Berlin day starts afresh
         nxt = FakeClient(default=_answer([]))
         _run(monkeypatch, nxt, now=_utc(6, 9, 10), groups=1)
@@ -448,24 +493,27 @@ class TestTheBudget:
         assert len(client.calls) == 1
         assert "could not be written" in web_search.REPORT["stopped"]
 
-    def test_an_answer_whose_cost_cannot_be_read_is_booked_at_the_reckoning(self, monkeypatch, tmp_path):
-        def broken(answer):
+    def test_an_answer_whose_cost_cannot_be_read_is_booked_at_its_reservation(self, monkeypatch, tmp_path):
+        def broken(answer, model=None):
             raise KeyError("usage")
         monkeypatch.setattr(web_search, "request_cost", broken)
         rows = _run(monkeypatch, FakeClient(_answer([_posting(URL_A)])), groups=1)
         assert len(rows) == 1
-        assert _ledger(tmp_path)["days"]["2026-12-05"]["usd"] == pytest.approx(web_search.EST_REQUEST_USD_DEFAULT)
-        assert web_search.REPORT["cost_assumed_usd"] == pytest.approx(web_search.EST_REQUEST_USD_DEFAULT)
+        assert _ledger(tmp_path)["days"]["2026-12-05"]["usd"] == pytest.approx(RESERVE_SONNET)
+        assert web_search.REPORT["cost_assumed_usd"] == pytest.approx(RESERVE_SONNET)
 
-    def test_the_estimate_follows_what_requests_cost(self, tmp_path):
-        assert web_search.estimate_request_usd({"days": {}}) == web_search.EST_REQUEST_USD_DEFAULT
-        state = {"days": {"2026-12-04": {"usd": 1.2, "requests": 4}, "2026-12-05": {"usd": 7.0, "requests": 0}}}
-        assert web_search.estimate_request_usd(state) == pytest.approx(0.30)
+    def test_a_request_is_reserved_at_its_highest_likely_cost(self, monkeypatch):
+        assert web_search.max_request_usd("claude-sonnet-5-5") == pytest.approx(RESERVE_SONNET)
+        # Opus 5.5 at the prices of its fallback models, $5 / $25
+        assert web_search.max_request_usd("claude-opus-5-5") == pytest.approx(
+            (150000 * 5 + 20000 * 25) / 1e6 + 0.08)
+        monkeypatch.setenv("JOBHUNTER_WEB_SEARCH_MAX_USES", "3")
+        assert web_search.max_request_usd("claude-sonnet-5-5") == pytest.approx(RESERVE_SONNET - 0.05)
 
     def test_each_group_is_searched_at_least_once_a_day_at_the_default_cap(self, monkeypatch, tmp_path):
-        """Twelve runs of one Berlin day, the marks saved after each delivered run."""
-        monkeypatch.setattr(web_search, "_client", lambda: FakeClient(default=_answer([], usage={
-            "input_tokens": 50000, "output_tokens": 15000, "server_tool_use": {"web_search_requests": 0}})))
+        """Twelve runs of one Berlin day with the defaults (five searchers, $9), each request
+        costing $0.40, the marks saved after each delivered run."""
+        monkeypatch.setattr(web_search, "_client", lambda: FakeClient(default=_answer([], usage=USAGE_040)))
         searched = []
         for hour in range(0, 24, 2):
             now = datetime(2026, 12, 7, hour, 5, tzinfo=UTC) - timedelta(hours=1)    # hh:05 in Berlin
@@ -474,7 +522,96 @@ class TestTheBudget:
             searched += web_search.REPORT["groups"]
             source_cadence.save(source_cadence.run_marks())
         assert set(searched) == {g["id"] for g in web_search.GROUPS}
-        assert _ledger(tmp_path)["days"]["2026-12-07"]["usd"] <= 7.0
+        assert _ledger(tmp_path)["days"]["2026-12-07"]["usd"] <= 9.0
+
+
+# -- searchers at once ------------------------------------------------------------------------------
+class Overloaded(Exception):
+    status_code = 529
+
+
+class GateClient(FakeClient):
+    """Counts how many requests are open at once. With `together` it holds each
+    request until that many are open (a barrier): fewer at once fails the test."""
+
+    def __init__(self, *answers, default=None, hold=0.05, together=0, fail_on=""):
+        super().__init__(*answers, default=default)
+        self.lock = threading.Lock()
+        self.open = self.most_open = 0
+        self.hold = hold
+        self.barrier = threading.Barrier(together, timeout=5) if together else None
+        self.fail_on = fail_on
+
+    def _create(self, **kwargs):
+        with self.lock:
+            self.open += 1
+            self.most_open = max(self.most_open, self.open)
+        try:
+            if self.barrier:
+                self.barrier.wait()
+            time.sleep(self.hold)
+            if self.fail_on and self.fail_on in kwargs["messages"][0]["content"]:
+                self.calls.append(copy.deepcopy(kwargs))
+                raise Overloaded("Error code: 529 - overloaded")
+            return super()._create(**kwargs)
+        finally:
+            with self.lock:
+                self.open -= 1
+
+
+class TestSearchersAtOnce:
+    def test_five_searchers_take_five_groups_at_once(self, monkeypatch, tmp_path):
+        client = GateClient(default=_answer([]), together=5)
+        _run(monkeypatch, client, now=_utc(5, 21, 10), groups=5, searchers=5)   # the last run: $9 to spend
+        assert client.most_open == 5
+        assert sorted(web_search.REPORT["groups"]) == ["g0", "g1", "g2", "g3", "g4"]
+        assert web_search.REPORT["searchers_started"] == 5
+        assert web_search.REPORT["requests"] == 5
+        assert _ledger(tmp_path)["days"]["2026-12-05"]["usd"] == pytest.approx(5 * COST_OF_ONE)
+        assert sorted(s["searcher"] for s in web_search.REPORT["searchers"]) == [1, 2, 3, 4, 5]
+        assert "(5 searchers)" in web_search.email_line(web_search.REPORT)
+
+    def test_searchers_at_once_never_reserve_past_the_share(self, monkeypatch, tmp_path):
+        # The last run with $7.80 spent: a share of $1.20 holds two $0.58 reservations, not three.
+        _write_ledger(tmp_path, {"2026-12-05": {"usd": 7.80, "requests": 30, "searches": 90}})
+        client = GateClient(default=_answer([], usage=USAGE_040), hold=0.2)
+        _run(monkeypatch, client, now=_utc(5, 21, 10), groups=6, searchers=5)
+        assert client.most_open == 2
+        # after the two cost $0.80, $0.40 is left, less than one more reservation
+        assert len(client.calls) == 2
+        assert web_search.REPORT["cost_run_usd"] == pytest.approx(0.80)
+        assert _ledger(tmp_path)["days"]["2026-12-05"]["usd"] == pytest.approx(8.60)
+        assert web_search.REPORT["stopped"] == "this run's share of the daily cap is used"
+
+    def test_a_searcher_waits_for_the_money_another_frees(self, monkeypatch, tmp_path):
+        # A share of $1.00 holds one reservation at a time; each answer costs $0.10 and frees
+        # the rest, so the two searchers take turns until $0.50 is spent.
+        _write_ledger(tmp_path, {"2026-12-05": {"usd": 8.00, "requests": 30, "searches": 90}})
+        client = GateClient(default=_answer([]), hold=0.05)
+        _run(monkeypatch, client, now=_utc(5, 21, 10), groups=10, searchers=2)
+        assert client.most_open == 1
+        assert len(client.calls) == 5
+        assert web_search.REPORT["cost_run_usd"] == pytest.approx(5 * COST_OF_ONE)
+
+    def test_one_searcher_failing_does_not_stop_the_others(self, monkeypatch, capsys):
+        client = GateClient(default=_answer([_posting(URL_A)]), fail_on="Employer 1")
+        rows = _run(monkeypatch, client, now=_utc(5, 21, 10), groups=6, searchers=3)
+        assert len(client.calls) == 6
+        assert sorted(web_search.REPORT["groups"]) == ["g0", "g2", "g3", "g4", "g5"]
+        (failed,) = [s for s in web_search.REPORT["searchers"] if s["stopped"]]
+        assert "HTTP 529" in failed["stopped"] and failed["asked"] >= 1
+        assert "HTTP 529" in web_search.REPORT["stopped"]
+        assert [r["url"] for r in rows] == [URL_A]           # one row: the same link from every group
+        assert web_search.email_line(web_search.REPORT).endswith(
+            "(3 searchers; stopped: the API is overloaded or failing (HTTP 529)).")
+        assert "this searcher stops, the others go on" in capsys.readouterr().out
+
+    def test_more_searchers_than_groups_give_their_reservations_back(self, monkeypatch, tmp_path):
+        client = GateClient(default=_answer([]))
+        _run(monkeypatch, client, now=_utc(5, 21, 10), groups=2, searchers=5)
+        assert len(client.calls) == 2
+        assert web_search.REPORT["stopped"] == ""
+        assert _ledger(tmp_path)["days"]["2026-12-05"]["usd"] == pytest.approx(2 * COST_OF_ONE)
 
 
 # -- dates --------------------------------------------------------------------------------------------
@@ -542,13 +679,13 @@ class TestErrors:
         assert words in capsys.readouterr().out
         assert web_search.email_line(web_search.REPORT).startswith("Web search: 0 searches")
 
-    def test_a_timeout_is_charged_as_a_whole_request(self, monkeypatch, tmp_path):
+    def test_a_timeout_is_booked_at_its_reservation(self, monkeypatch, tmp_path):
         client = FakeClient(APITimeoutError("Request timed out."))
         _run(monkeypatch, client, groups=2)
         assert "timed out" in web_search.REPORT["stopped"]
         day = _ledger(tmp_path)["days"]["2026-12-05"]
-        assert day["usd"] == pytest.approx(web_search.EST_REQUEST_USD_DEFAULT)
-        assert web_search.REPORT["cost_assumed_usd"] == pytest.approx(web_search.EST_REQUEST_USD_DEFAULT)
+        assert day["usd"] == pytest.approx(RESERVE_SONNET)
+        assert web_search.REPORT["cost_assumed_usd"] == pytest.approx(RESERVE_SONNET)
 
     def test_a_refusal_never_crashes_the_run(self, monkeypatch, capsys):
         refusal = _answer(None, results=(), stop="refusal",
@@ -604,10 +741,10 @@ class TestReporting:
         assert web_search.email_line({}) == ""
 
     def test_the_usual_end_of_a_run_is_not_called_a_stop_in_the_email(self, monkeypatch):
-        _run(monkeypatch, FakeClient(default=_answer([])), now=_utc(5, 13, 10), groups=10)
+        _run(monkeypatch, FakeClient(default=_answer([], usage=USAGE_040)), now=_utc(5, 13, 10), groups=10)
         assert web_search.REPORT["stopped"] == "this run's share of the daily cap is used"
         assert web_search.email_line(web_search.REPORT) == \
-            "Web search: 5 searches, $0.95 this run, $0.95 today of the $7.00 daily cap."
+            "Web search: 4 searches, $1.60 this run, $1.60 today of the $9.00 daily cap (1 searcher)."
 
     def _scrape(self, monkeypatch, fake_scrape_all, history=()):
         monkeypatch.setattr(main, "load_seen", lambda: {})
