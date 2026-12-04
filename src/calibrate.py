@@ -10,8 +10,11 @@ Two layers:
   FREE  - expect_dq cases go through scorer._hard_disqualify (deterministic,
           no API). Also run in CI by tests/test_golden.py on every push.
   PAID  - expect_band cases go through the real Haiku scorer per track
-          (~EUR 0.07/run). Manual only:  py -3.11 src/calibrate.py
-          or the 'Calibrate scorer' workflow_dispatch action.
+          (about a cent a run on Claude Haiku 5.5, about EUR 0.07 on Haiku
+          4.5). Manual only:  py -3.11 src/calibrate.py
+          or the 'Calibrate scorer' workflow_dispatch action, whose inputs set
+          the scoring model, thinking and effort (JOBHUNTER_SCORER_MODEL,
+          JOBHUNTER_SCORER_THINKING, JOBHUNTER_SCORER_EFFORT).
 
 Band definitions (score ranges the label maps to):
   high 70-100 | mid 45-69 | low 0-44
@@ -71,8 +74,10 @@ def run_prescreen(rows: list[dict]) -> tuple[int, list[str]]:
 
 def run_llm(rows: list[dict]) -> int:
     """PAID layer: band accuracy of the real per-track Haiku scorer."""
-    from scorer import _score_batch, _TRACK_PROFILES, HAIKU_MODEL
+    from scorer import _score_batch, _TRACK_PROFILES, HAIKU_MODEL, scoring_settings
 
+    # What this run measured (2026-12-04): runs are compared by these settings.
+    print(f"\nScoring model: {scoring_settings()}")
     cases = [g for g in rows if not g.get("expect_dq")]
     by_track: dict[str, list[dict]] = {}
     for g in cases:

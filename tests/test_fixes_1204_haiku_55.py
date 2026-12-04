@@ -16,6 +16,8 @@ instead of Claude Haiku 4.5. What these tests hold:
 5. The price table: both rate cards of Claude Haiku 5.5, with the cache multipliers.
 6. The prompt cache: the cached block and the settings that are part of its key
    stay the same for every group of a run.
+7. The calibration workflow passes the scoring model, thinking and effort to the
+   scorer as its switches, and a calibration run says what it ran with.
 
 All offline: fake clients only, no request to the model or to a job site.
 """
@@ -24,6 +26,7 @@ import json
 import re
 import sys
 import types
+from pathlib import Path
 from types import SimpleNamespace as NS
 
 import pytest
@@ -725,3 +728,51 @@ class TestThePromptCache:
         assert fallback["model"] == H45 and third["model"] == H55
         assert (first["system"], first["thinking"], first["output_config"]) == \
             (third["system"], third["thinking"], third["output_config"])
+
+
+# -- 7. the calibration workflow -------------------------------------------------------------------
+WORKFLOW = Path(__file__).resolve().parent.parent / ".github" / "workflows" / "calibrate.yml"
+INPUTS = {"scorer_model": "JOBHUNTER_SCORER_MODEL", "scorer_thinking": "JOBHUNTER_SCORER_THINKING",
+          "scorer_effort": "JOBHUNTER_SCORER_EFFORT"}
+
+
+class TestTheCalibrationWorkflow:
+    @staticmethod
+    def _workflow():
+        yaml = pytest.importorskip("yaml")
+        return yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+
+    def test_three_optional_inputs_with_empty_defaults(self):
+        wf = self._workflow()
+        on = wf["on"] if "on" in wf else wf[True]           # PyYAML reads the key "on" as True
+        inputs = on["workflow_dispatch"]["inputs"]
+        assert set(INPUTS) <= set(inputs)
+        for name in INPUTS:
+            assert inputs[name]["required"] is False
+            assert inputs[name]["default"] == "" and inputs[name]["type"] == "string"
+
+    def test_the_inputs_reach_the_scorer_as_its_switches(self):
+        steps = self._workflow()["jobs"]["calibrate"]["steps"]
+        (step,) = [s for s in steps if "calibrate.py" in s.get("run", "")]
+        for name, switch in INPUTS.items():
+            assert step["env"][switch] == "${{ inputs.%s }}" % name
+
+    def test_no_input_is_written_into_a_shell_command(self):
+        # The inputs reach the script as environment variables only, never as
+        # text inside a command (the workflow scan flags template injection).
+        for step in self._workflow()["jobs"]["calibrate"]["steps"]:
+            assert "inputs." not in step.get("run", "")
+
+    def test_a_calibration_run_prints_the_settings_it_ran_with(self, monkeypatch, capsys):
+        import calibrate
+        monkeypatch.setattr(scorer, "client", Model(_answer_all))
+        calibrate.run_llm([{"id": "c1", "title": "Werkstudent Data Science", "company": "Acme GmbH",
+                            "location": "Bonn", "description": "Python and SQL. Enrolled student.",
+                            "expect_band": "high", "track": "DS"}])
+        assert f"{H55} (thinking adaptive, effort low)" in capsys.readouterr().out
+
+    def test_the_settings_line_of_each_model(self, switches):
+        assert scorer.scoring_settings() == \
+            f"{H55} (thinking adaptive, effort low); a declined group is asked once on {H45}"
+        sc = switches(JOBHUNTER_SCORER_MODEL=H45, JOBHUNTER_SCORER_EFFORT="medium")
+        assert sc.scoring_settings() == f"{H45} (no thinking field, no effort)"
