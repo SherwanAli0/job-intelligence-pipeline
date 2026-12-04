@@ -4655,7 +4655,8 @@ _LI_REFUSED = (429, 403, 999)
 # Why a search was cut short, in words (run log and digest note).
 _LI_WHY = {"time": "the time for LinkedIn was up", "refused": "LinkedIn refused further requests",
            "error": "requests failed", "long": "a list was longer than planned",
-           "not reached": "not reached"}
+           "not reached": "not reached",
+           "newest": "only the newest results of a search could be read"}
 _li_clock = time.monotonic
 
 # Set by main.node_scrape: title -> does it name tech work? None keeps every pool card.
@@ -5070,8 +5071,7 @@ def scrape_linkedin(with_inbox: bool = True) -> list[dict]:
     # the record that tells which searches only repeat others (2026-11-19).
     found_by: dict[str, set] = {}
     row_known: dict[str, bool] = {}
-    made_here: dict[str, dict] = {}      # url -> the row this read made for it
-    made_by: dict[str, dict] = {}        # url -> the search whose page made that row
+    made_by: dict[str, dict] = {}        # url -> the search whose page made its row (2026-12-04)
     counts: Counter = Counter()
     parts = {"lists": Counter(), "keyword": Counter(), "again": Counter()}  # requests, refused, answered, cards
     texts: Counter = Counter()           # job pages asked like search pages (2026-12-04)
@@ -5251,17 +5251,6 @@ def scrape_linkedin(with_inbox: bool = True) -> list[dict]:
                 1 for c in cards if re.search(r"rhine-westphalia|nordrhein-westfalen", c["location"], re.I))
         for c in new:
             if c["url"] in seen_urls:
-                # A keyword search can meet a posting before the list does
-                # (hours a list gave up are read after the keyword searches'
-                # turn). With the lists first it came from the list and carried
-                # its name (main._board_standing), or the list left it out for
-                # its title and said so.
-                held = made_here.get(c["url"]) if s["pool"] else None
-                if held is not None and "_board" not in held:
-                    if _li_tech_title(c["title"]):
-                        held["_board"] = s["key"]
-                    else:
-                        counts["pool_other"] += 1
                 continue
             if s["pool"] and not _li_tech_title(c["title"]):
                 counts["pool_other"] += 1
@@ -5276,7 +5265,6 @@ def scrape_linkedin(with_inbox: bool = True) -> list[dict]:
                 # planned before, a card not seen yet is new on it.
                 row["_board"] = s["key"]
             row_known[c["url"]] = row["id"] in KNOWN_JOB_IDS
-            made_here[c["url"]] = row
             made_by[c["url"]] = s
             batch.append(row)
         if not new or n_cards < _LI_PAGE_SIZE:
@@ -5302,6 +5290,12 @@ def scrape_linkedin(with_inbox: bool = True) -> list[dict]:
         slept[0] += pace
     publish()
 
+    for s in plan:
+        if s.get("part") == "newest" and s["status"] in _LI_DONE:
+            # Gone on with, its newest results reached the depth: more postings
+            # than that may have come in above the point, so the rest could not be
+            # joined on and the search is not read as far as planned (2026-12-04).
+            s["status"] = "newest"
     cut = [s for s in plan if s["status"] not in _LI_DONE]
     for s in cut:
         s["status"] = s["status"] or halt or "not reached"
@@ -5476,8 +5470,12 @@ def _li_owed_sentences(owed: dict) -> list[str]:
     stretch whose state no email has said yet."""
     def item(name, e, read=False):
         words = name.split("|", 1)[1].capitalize()
-        return (f"'{words}' {_li_hours(e)} hours ({_li_span_text(e['since'], e['until'])}"
-                + (f"; {e['read']} postings of them read" if read and e["read"] else "") + ")")
+        try:
+            span = f"{_li_hours(e)} hours ({_li_span_text(e['since'], e['until'])}"
+        except Exception:               # never lose the sentence over the clock text
+            span = f"the hours from {e.get('since')} to {e.get('until')} ("
+        return (f"'{words}' {span}" + (f"; {e['read']} postings of them read" if read and e.get("read") else "")
+                + ")")
 
     groups = {state: [] for state in _LI_OWED_STATES}
     for name, entries in (owed or {}).items():

@@ -618,6 +618,9 @@ class TestGoingOn:
         mark = _saved(tmp_path)["linkedin|q|search a"]
         assert mark["covered"] == _iso(NOW - timedelta(hours=300)) and mark["looked"] == _iso(later)
         assert "pass" not in mark
+        r = scrapers.LINKEDIN_REPORT                                      # not read as far as planned
+        assert (r["done"], r["cut_short"], r["reasons"]) == (0, 1, {"newest": 1})
+        assert "only the newest results of a search could be read" in scrapers.linkedin_lane_note()
 
     def test_refused_before_its_first_page_the_reading_stays_open(self, lane, monkeypatch, tmp_path):
         p, later, _, _ = self._search(lane, monkeypatch, tmp_path)
@@ -680,6 +683,11 @@ class TestTheWarning:
                       "read": 100, "at": _iso(NOW - timedelta(hours=4)), "state": "lost", "said": "lost"}]}})
         lane(fake=FakeLinkedIn(default=3), pools=(), nrw_only=("Werkstudent",)).run()
         assert scrapers.linkedin_lane_warnings() == []
+
+    def test_a_stretch_that_cannot_be_told_in_clock_time_is_said_all_the_same(self):
+        said = scrapers._li_owed_sentences({"nrw|werkstudent": [
+            {"since": "soon", "until": "later", "read": 40, "at": "", "state": "open", "said": ""}]})
+        assert len(said) == 1 and "'Werkstudent'" in said[0] and "40 postings of them read" in said[0]
 
     def test_with_the_switch_off_the_warning_is_mains(self, lane, monkeypatch, tmp_path):
         _marks(tmp_path, **{"linkedin__nrwq__teilzeit data": 60})
