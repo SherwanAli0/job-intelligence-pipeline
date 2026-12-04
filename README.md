@@ -102,10 +102,12 @@ and removed. Structured outputs constrain each response to valid JSON; they say 
 about whether a score is right, which is what the golden set and `calibrate.py` below
 are for. A retry plus a score-0 default means a bad API moment cannot crash the run. A
 job an answer left out is asked for again in the same run, and a job still without a score
-is left out of `seen_jobs.json` so the next run tries it again, at most three attempts in
-total (`score_retry.json` counts them, the same pattern as the ad-body retry). A retried
-job passes through every filter except the freshness filter: it was fresh when it was
-first found (since 2 December 2026).
+is left out of `seen_jobs.json` so the next runs try it again, at most three attempts in
+total (`score_retry.json` counts them, the same pattern as the ad-body retry). Its row is
+kept too (`score_retry_jobs.json`), so it is judged again even when its source does not
+list it again, and the email names it with its link when it is given up (since 4 December
+2026). A retried job passes through every filter except the freshness filter: it was fresh
+when it was first found (since 2 December 2026).
 
 **A measured scoring pipeline, not vibes.** A hand-labeled golden set
 ([golden/](golden/golden_set.jsonl)) gates the deterministic pre-screen in CI on
@@ -850,8 +852,10 @@ more than seven days before, and the wanted-looking ads found only on LinkedIn f
   2 December the model also named caps it had considered and set aside, and two good jobs were
   lowered from 72 to 35 and from 82 to 50. A cap field without such words, or such words
   without the field, keep the model's score and are counted; words that take a cap back ("would
-  be capped at 20 if ...", "no 35 cap", "the cap does not apply") never count, and the prompt
-  asks for the field only when the cap limited the score. A cap for the place in Germany is
+  be capped at 20 if ...", "no 35 cap", "the cap does not apply") never count, and since 4
+  December a set-aside, a condition or the rule of a cap anywhere in the cap's sentence keeps
+  the score too ("cap at 50 for experience, not applied", "were 2 years required", "cap at 15
+  is for PhD posts"). The prompt asks for the field only when the cap limited the score. A cap for the place in Germany is
   never applied (the filters decide the place), and a cap for German only when the German
   check finds a demand above the profile's level; then the score without the cap is used,
   never a lower one, and the reason says so. The prompt's example that capped an on-site
@@ -867,7 +871,10 @@ more than seven days before, and the wanted-looking ads found only on LinkedIn f
   German language skills are a plus". A phrase-list hit now gives way when a softener ends its
   item, when the level reader reads the German on that line as a plus or at most at the
   profile's level, or when a phrase that names no language states the level of another
-  language. On the 887 texts of the week exactly those five change. The check also reads
+  language. On the 887 texts of the week exactly those five change. Since 4 December a plus or
+  a level counts for German only when it is said of German in German's own clause: "Fluent
+  German required (English is a plus)" and "Fluent German - English B1 is enough" demand
+  German again (on the 887 texts no verdict changes). The check also reads
   wordings it did not know: "Proficiency in German", "sehr gute Ausdrucksfähigkeit in Wort und
   Schrift (Deutsch und Englisch)" and the like, "kommunizierst sicher und überzeugend auf
   Deutsch", "Deutsch (mindestens C1)" and "exceptional written and spoken German". Of the
@@ -902,7 +909,11 @@ more than seven days before, and the wanted-looking ads found only on LinkedIn f
   emailed memory knows a job under its other names, merged copies are marked seen and
   emailed with it, and staffing agencies keep the old company-and-title key only. Among
   7,250 ads of the week 548 groups of copies formed, 140 of them beyond the old key; all 140
-  were read, and none joined two different jobs.
+  were read, and none joined two different jobs. Since 4 December a German and an English
+  title are versions of one ad only when every word has its counterpart, every merged copy
+  leaves an audit row naming the copy it went with, and a role emailed for one town no
+  longer blocks the same title in another town: such an ad goes on, and its row says "Same
+  role emailed before for another site" with the earlier town.
 - **Two tags in the email row.** A German ad whose text says German is not needed gets
   "GERMAN NOT REQUIRED" with those words (24 of 420 German-flagged ads of the week); a score
   that rests on under 800 characters gets "short excerpt: N characters" (all 57 judged Adzuna
@@ -968,6 +979,8 @@ merged into it, so a readable copy of the job is one click away.
 | `JOBHUNTER_MISSED_RUN_HOURS` | hours after the last run record that bring the missed-run line; `0` or `off` switch it off. Set it to 26 if the 17:00 run is ever switched off | 18 |
 | `JOBHUNTER_EXP_CONTEXT` | `off`: every "mehrjährig", "langjährig" or "several years" counts as a requirement again | on |
 | `JOBHUNTER_SCORE_RETRY_EXEMPT` | `off`: jobs retried for a missing score go through the age rule again | on |
+| `JOBHUNTER_SCORE_RETRY_ROWS` | `off`: a job without a score is kept as an id only and tried again only if its source lists it again (as before 4 December) | on |
+| `JOBHUNTER_OTHER_SITE` | `off`: a role emailed for one town blocks the same title in every other town again, and records without a place feed the same-job test (as before 4 December) | on |
 
 Not switchable on purpose: the failure marker and the digest sent for jobs without a score
 (they restore the retry described above), the Personio decoding and its old ids, the audit
@@ -988,10 +1001,13 @@ What the fixes cannot do:
   searches gets its turn about every 25 days and covers at most 48 hours and its first 200
   results. That LinkedIn keeps the order of a stretch between two reads is assumed, not
   measured.
-- **One row per job.** The rule that lets one word in five differ between a German and an
-  English title joined only DLR's pair in the week, and it is the loosest. Ads emailed before
-  this change carry no place, so a copy of such a job under an acronym or in its other
-  language can come once more. A staffing agency the name list misses counts as an employer.
+- **One row per job.** A German and an English title are joined only when every word has
+  its counterpart through a short word list (since 4 December; until then one word in five
+  could differ, and two different jobs of one employer could become one row); a pair worded
+  with words the list does not know stays two rows. Ads emailed before 1 December carry no
+  place, so they block only what the old check blocked (the same company and title key, the
+  loose key, the link): a copy of such a job under another name, role word or language can
+  come once more. A staffing agency the name list misses counts as an employer.
 - **Snippets.** Adzuna rows are still scored on 500 characters: the site refuses this client
   and its API gives no full text. They carry the "short excerpt" tag.
 - **Not recovered.** The four GESIS ads and the three experience drops of the week

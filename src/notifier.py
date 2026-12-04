@@ -182,6 +182,24 @@ def _also_html(j: dict) -> str:
     return f'<br><span style="color:#6b7280;font-size:12px;">Same job {" · ".join(parts)}</span>'
 
 
+def _other_site_html(j: dict) -> str:
+    """The same role was emailed before for another town (main.node_filter,
+    2026-12-04): the row says so, with the earlier town and day. Escaped."""
+    sites = [s for s in (j.get("_other_site") or []) if isinstance(s, dict) and s.get("towns")]
+    if not sites:
+        return ""
+    parts = []
+    for s in sites[:3]:
+        day = str(s.get("date") or "")
+        try:
+            day = date.fromisoformat(day).strftime("%d %b %Y").lstrip("0")
+        except ValueError:
+            pass
+        parts.append(f"{html.escape(str(s['towns']))}" + (f" ({html.escape(day)})" if day else ""))
+    return ('<br><span style="color:#6b7280;font-size:12px;">Same role emailed before for another site: '
+            + "; ".join(parts) + "</span>")
+
+
 def _build_html(jobs: list[dict], warnings: list[str] | None = None,
                 notes: list[str] | None = None, by_hand: list[dict] | None = None) -> str:
     today = date.today().strftime("%d %b %Y")
@@ -306,7 +324,7 @@ def _build_html(jobs: list[dict], warnings: list[str] | None = None,
                 f'<span style="background:{wcol};color:#fff;padding:1px 6px;'
                 f'border-radius:8px;font-size:10px;font-weight:700;margin-right:6px;">{wtxt}</span>'
             )
-        row_notes = _also_html(j)
+        row_notes = _also_html(j) + _other_site_html(j)
         # Shown with the higher score of another copy of the job
         # (main._one_row_per_job); the reason below is this copy's own and can
         # name a cap under that score (2026-12-02).

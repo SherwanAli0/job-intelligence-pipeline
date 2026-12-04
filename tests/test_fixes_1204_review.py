@@ -865,3 +865,175 @@ class TestTheRetryCount:
                       reason=f"{scorer.SCORER_FAILED_PREFIX} no score returned")
         out = main.node_score({"new_jobs": [failed]})
         assert any(failed["url"] in w and "Epsilon GmbH" in w for w in out["health_warnings"])
+
+
+# -- 5. a role emailed for one town, the same title in another town ---------------------------------
+# When the emailed record and the new ad both name a place and the places
+# differ, the ad goes through, and its row says it is the same role at another
+# site, with the earlier town. A record without a place (written before
+# 2026-12-01) blocks what main blocks: the same company and title key, the
+# loose key, the link.
+import notifier
+
+
+def _record(j, at, **kw):
+    rec = main._shown_record(j, "top", at)
+    rec.update(kw)
+    return rec
+
+
+def _old_record(j, at):
+    """A record of the emailed log as written before 2026-12-01: no place, no copies."""
+    return {"key": main._digest_key(j), "url_hash": main._url_hash(j), "title": j["title"], "company": j["company"],
+            "source": j["source"], "shown_at": at}
+
+
+@pytest.fixture
+def emailed_filter(monkeypatch):
+    """node_filter offline over an emailed log of records. Returns (jobs let through, {id: drop note})."""
+    for name in ("JOBHUNTER_SAME_JOB", "JOBHUNTER_OTHER_SITE", "JOBHUNTER_SCORE_RETRY_EXEMPT"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(main, "_fill_missing_bodies", lambda jobs: [])
+    monkeypatch.setattr(main, "_skill_radar", lambda jobs: None)
+    monkeypatch.setattr(config, "is_catchup", lambda today=None: False)
+
+    def run(records, jobs, digested=None):
+        log = "".join(json.dumps(r) + "\n" for r in records)
+        monkeypatch.setattr(main.storage, "read_text",
+                            lambda name: log if str(name).endswith("shown_jobs.jsonl") else None)
+        monkeypatch.setattr(main, "load_digested", lambda: dict(digested or {}))
+        jobs = [dict(j) for j in jobs]
+        main.node_filter({"seen": {}, "all_jobs": jobs})
+        drops = {r["id"]: r.get("why", "") for r in main._RUN_AUDIT if r.get("filter") == "Already-digested filter"}
+        return {j["id"]: j for j in jobs if j["id"] not in drops}, drops
+    return run
+
+
+MUNICH = _job("Werkstudent Data Science (m/w/d) - München", "Acme Analytics GmbH", "München, Germany", "linkedin",
+              "muc", EN, posted_at=_ago(days=60))
+ELSEWHERE = [
+    _job("Werkstudent Data Science (m/w/d) - Köln", "Acme Analytics", "Köln, Germany", "indeed", "koeln", EN),
+    _job("Werkstudent Data Science (m/w/d)", "Acme Analytics", "Bonn, Germany", "indeed", "bonn", EN),
+    _job("Working Student Data Science (f/m/d) in Bonn", "Acme Analytics", "Bonn, Germany", "indeed", "bonn-en", EN),
+]
+
+
+class TestTheSameRoleAtAnotherSite:
+    def test_the_replays_case_goes_through_and_says_where_it_was_emailed(self, emailed_filter):
+        through, drops = emailed_filter([_record(MUNICH, "2026-10-01T09:45:00+00:00")], ELSEWHERE)
+        assert drops == {}
+        for j in ELSEWHERE:
+            site = through[j["id"]]["_other_site"]
+            assert site[0]["towns"] == "München" and site[0]["date"] == "2026-10-01"
+
+    def test_the_email_row_says_so(self, emailed_filter):
+        through, _ = emailed_filter([_record(MUNICH, "2026-10-01T09:45:00+00:00")], ELSEWHERE[:1])
+        html = notifier._build_html([_scored(through["koeln"], 70)])
+        assert "Same role emailed before for another site: München (1 Oct 2026)" in html
+
+    def test_the_same_place_still_blocks(self, emailed_filter):
+        again = _job("Werkstudent Data Science (m/w/d)", "Acme Analytics", "München, Bavaria, Germany", "indeed",
+                     "muc-2", EN)
+        through, drops = emailed_filter([_record(MUNICH, "2026-10-01T09:45:00+00:00")], [again])
+        assert "muc-2" in drops and "same job as" in drops["muc-2"]
+
+    def test_an_ad_that_names_no_place_is_blocked_as_before(self, emailed_filter):
+        vague = _job("Werkstudent Data Science (m/w/d)", "Acme Analytics", "Germany", "indeed", "de", EN)
+        through, drops = emailed_filter([_record(MUNICH, "2026-10-01T09:45:00+00:00")], [vague])
+        assert "de" in drops
+
+    def test_the_same_title_and_key_at_another_site_goes_through(self, emailed_filter):
+        a = _job("Working Student Data Science (m/f/d)", "Acme GmbH", "München, Germany", "linkedin", "a", EN)
+        b = _job("Working Student Data Science (m/f/d)", "Acme GmbH", "Köln, Germany", "linkedin", "b", EN)
+        c = _job("Working Student Data Science (m/f/d)", "Acme GmbH", "München, Germany", "indeed", "c", EN)
+        through, drops = emailed_filter([_record(a, "2026-11-20T09:45:00+00:00")], [b, c],
+                                        digested={main._digest_key(a): "2026-11-20"})
+        assert "b" in through and through["b"]["_other_site"][0]["towns"] == "München"
+        assert "c" in drops
+
+    def test_a_key_of_the_30_day_memory_without_its_record_blocks_as_before(self, emailed_filter):
+        a = _job("Working Student Data Science (m/f/d)", "Acme GmbH", "München, Germany", "linkedin", "a", EN)
+        b = dict(a, id="b", location="Köln, Germany", url="https://example.org/job/b")
+        through, drops = emailed_filter([], [b], digested={main._digest_key(a): "2026-11-20"})
+        assert "b" in drops
+
+    def test_a_site_shown_as_also_in_stays_blocked(self, emailed_filter):
+        dus = _job("Werkstudent KI & Datenanalyse Firmenkundengeschäft (all genders) - Düsseldorf",
+                   "Provinzial Konzern", "Düsseldorf, North Rhine-Westphalia, Germany", "linkedin", "dus", DE)
+        rec = _record(dus, "2026-11-25T09:45:00+00:00", also_places=["Münster"])
+        ms = _job("Werkstudent KI & Datenanalyse Firmenkundengeschäft (all genders) - Münster",
+                  "Provinzial Konzern", "Nordrhein-Westfalen, Münster", "Adzuna", "ms", DE)
+        koeln = dict(ms, id="k", title=ms["title"].replace("Münster", "Köln"), location="Köln, Germany",
+                     url="https://example.org/job/k")
+        through, drops = emailed_filter([rec], [ms, koeln])
+        assert "ms" in drops
+        assert through["k"]["_other_site"][0]["towns"] == "Düsseldorf, Münster"
+
+    def test_a_copy_merged_in_this_run_at_another_site_does_not_block(self, emailed_filter):
+        a = _job("Working Student Data Science (m/f/d)", "Acme GmbH", "München, Germany", "linkedin", "a", EN)
+        kept = _job("Working Student Data Science", "Acme", "Köln, Germany", "Greenhouse", "k", EN,
+                    _also=[main._copy_note(dict(a, id="li", location="Köln, Germany",
+                                                url="https://example.org/job/li"))])
+        through, drops = emailed_filter([_record(a, "2026-11-20T09:45:00+00:00")], [kept])
+        assert "k" in through and through["k"]["_other_site"][0]["towns"] == "München"
+
+    def test_the_link_of_an_emailed_job_always_blocks(self, emailed_filter):
+        moved = dict(MUNICH, id="moved", location="Köln, Germany")
+        through, drops = emailed_filter([_record(MUNICH, "2026-10-01T09:45:00+00:00")], [moved])
+        assert "moved" in drops
+
+    def test_the_switch_blocks_as_before(self, emailed_filter, monkeypatch):
+        monkeypatch.setenv("JOBHUNTER_OTHER_SITE", "off")
+        through, drops = emailed_filter([_record(MUNICH, "2026-10-01T09:45:00+00:00")], ELSEWHERE)
+        assert set(drops) == {"koeln", "bonn", "bonn-en"}
+
+    def test_an_error_in_the_place_rule_leaves_the_keys_blocking(self, emailed_filter, monkeypatch):
+        def broken(*a, **k):
+            raise ValueError("broken")
+        monkeypatch.setattr(main, "_emailed_identity_sites", broken)
+        a = _job("Working Student Data", "X GmbH", "Köln, Germany", "Greenhouse", "a", EN)
+        same = dict(a, id="s", url="https://example.org/job/s")
+        through, drops = emailed_filter([_record(a, "2026-11-20T09:45:00+00:00")], [same])
+        assert "s" in drops
+
+    def test_the_mark_survives_the_last_merge(self, no_kits):
+        site = [{"towns": "München", "date": "2026-10-01"}]
+        de = _scored(_job(DLR_DE, DLR_LI, SANKT_AUGUSTIN, "linkedin", "de", DE), 82, _german_ad=True,
+                     _other_site=site)
+        en = _scored(_job(DLR_EN, DLR_LI, SANKT_AUGUSTIN, "linkedin", "en", EN), 70)
+        (row,) = main.node_rank({"scored": [de, en]})["top"]
+        assert row["id"] == "en" and row["_other_site"] == site
+
+    def test_the_emailed_record_keeps_the_other_sites(self):
+        j = _scored(_job("Werkstudent KI - Düsseldorf", "Provinzial", "Düsseldorf, Germany", "linkedin", "d"), 70,
+                    _also_places=["Münster"])
+        assert main._shown_record(j, "top", "2026-12-04T09:45:00+00:00")["also_places"] == ["Münster"]
+
+
+class TestARecordWithoutAPlaceBlocksWhatMainBlocks:
+    def test_the_replays_case_with_a_record_of_the_old_format_goes_through(self, emailed_filter):
+        through, drops = emailed_filter([_old_record(MUNICH, "2026-10-01T09:45:00+00:00")], ELSEWHERE)
+        assert drops == {} and not any(j.get("_other_site") for j in through.values())
+
+    def test_deloitte_tax_innovation_goes_through(self, emailed_filter):
+        old = _job("Werkstudent Tax Innovation - Garage for Tax & Legal (m/w/d) in Düsseldorf", "Deloitte", "",
+                   "linkedin", "d-old", EN)
+        new = _job("Werkstudent Tax Innovation - Garage for Tax & Legal (m/w/d)", "Deloitte", "Deutschland",
+                   "Deloitte", "d-new", EN)
+        through, drops = emailed_filter([_old_record(old, "2026-08-26T08:27:45+00:00")], [new])
+        assert "d-new" in through and drops == {}
+
+    def test_the_same_key_the_loose_key_and_the_link_still_block(self, emailed_filter):
+        x = _job("Working Student Data", "X GmbH", "Köln, Germany", "Greenhouse", "old", EN)
+        same = dict(x, id="a", url="https://example.org/job/a", location="Bonn, Germany")
+        loose = _job("Working Student Data (m/w/d)", "X AG", "Bonn, Germany", "linkedin", "b", EN)
+        link = dict(x, id="c", title="Working Student Data Platform")
+        through, drops = emailed_filter([_old_record(x, "2026-08-02T08:00:00+00:00")], [same, loose, link])
+        assert set(drops) == {"a", "b", "c"}
+
+    def test_another_spelling_of_a_job_of_the_old_log_is_emailed_once_more(self, emailed_filter):
+        """The cost of following main for records without a place."""
+        x = _job("Working Student Data", "X GmbH", "Köln, Germany", "Greenhouse", "old", EN)
+        respelled = _job("Werkstudent Data", "X", "Köln, Germany", "indeed", "r", DE)
+        through, drops = emailed_filter([_old_record(x, "2026-08-02T08:00:00+00:00")], [respelled])
+        assert "r" in through

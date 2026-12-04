@@ -1038,6 +1038,10 @@ def _one_row_per_job(good: list[dict]) -> list[dict]:
             if c is not kept:
                 _RUN_AUDIT.append(_merged_audit_row(c, kept, "merged into one email row",
                                                     score=c.get("score", 0)))
+        # The row says the role was emailed for another site when any copy did.
+        sites = [s for c in [kept] + group for s in (c.get("_other_site") or [])]
+        if sites:
+            kept["_other_site"] = [s for n, s in enumerate(sites) if s not in sites[:n]][:3]
         if best > kept.get("score", 0):
             kept["_own_score"] = kept.get("score", 0)
             kept["score"] = best
@@ -3111,6 +3115,11 @@ def _shown_record(j: dict, band: str, shown_at: str) -> dict:
     if also:
         rec["also_keys"] = sorted({e["key"] for e in also if e.get("key") and e["key"] != rec["key"]})
         rec["also_url_hashes"] = sorted({_url_hash(e) for e in also if _url_hash(e)} - {rec["url_hash"]})
+    # The other sites of one role shown in this row ("also in Münster"): the
+    # emailed filter counts them as emailed places too (2026-12-04).
+    places = [str(p)[:80] for p in (j.get("_also_places") or []) if p]
+    if places:
+        rec["also_places"] = places
     return rec
 
 
@@ -3364,6 +3373,140 @@ def _emailed_identity(keys, records):
                     return label
         return ""
     return emailed
+
+
+# -- The same role at another site (2026-12-04) ---------------------------------
+# A role emailed for one town blocked the same title of the employer in every
+# other town for good, without a word (the replay check of 4 December 2026:
+# "Werkstudent Data Science - München" emailed blocked "... - Köln" and the
+# same title in Bonn; Deloitte's "Tax Innovation", emailed for Düsseldorf in
+# August, hid the new ad for several sites in November). A job in Köln or Bonn
+# is what the owner wants most. Now, when the emailed record and the new ad
+# both name a place and the places differ, the ad goes on and its row says it
+# is the same role at another site, with the earlier town. A record written
+# before 2026-12-01 carries no place: it blocks what main blocks (the same
+# company and title key, the loose key, the link) and nothing more, so a copy
+# under another name of a job emailed before then can come once more.
+# JOBHUNTER_OTHER_SITE=off blocks as before.
+def _other_site_on() -> bool:
+    return os.environ.get("JOBHUNTER_OTHER_SITE", "on").strip().lower() != "off"
+
+
+_RE_TITLE_TAIL_TEXT = re.compile(r"\s[-–—|]\s|,\s|\s\(|\sin\s")
+
+
+def _title_towns(title: str, location: str = "") -> frozenset:
+    """The towns a title ends with ("... - Köln", "... in Bonn oder Köln"),
+    folded as _place_keys folds them; the same tails _strip_title_tail cuts."""
+    _, towns = _place_lists()
+    places = towns | _place_keys(location)
+    t = _MORE_GENDER_MARKER.sub(" ", _ANY_GENDER_MARKER.sub(" ", _normalize(title)))
+    t = _REQ_ID_TAIL.sub("", t.strip())
+    found: set = set()
+    for _ in range(2):
+        cut = None
+        for cut in _TITLE_TAIL_SEP.finditer(t):
+            pass
+        if cut is None:
+            break
+        tail = _TITLE_TAIL_FILLER.sub(" ", t[cut.end():].strip(" )"))
+        parts = [_fold_place(" ".join(p.split())) for p in _TITLE_TAIL_SPLIT.split(tail) if p.strip()]
+        head = t[:cut.start()].strip(" -–—|,(")
+        if not parts or not head or not all(p in places or p in _TITLE_TAIL_MODE for p in parts):
+            break
+        found |= {_PLACE_ALIAS.get(p, p) for p in parts if p not in _TITLE_TAIL_MODE}
+        t = head
+    return frozenset(found)
+
+
+def _named_places(title: str, location: str) -> frozenset:
+    """The towns an ad names, in its place and at the end of its title."""
+    return _place_keys(location) | _title_towns(title, location)
+
+
+def _record_places(rec: dict):
+    """The towns an emailed record names (its place, its title, the other
+    sites merged into it), or None when it names none: records written
+    before 2026-12-01 carry no place at all."""
+    if not isinstance(rec.get("location"), str):
+        return None
+    places = set(_named_places(str(rec.get("title") or ""), rec["location"]))
+    for p in _str_list(rec.get("also_places")):
+        places |= _place_keys(p)
+    return frozenset(places) or None
+
+
+def _record_site(rec: dict) -> dict:
+    """The earlier town(s) as written and the day, for the email row."""
+    names = []
+    loc = str(rec.get("location") or "")
+    name = next((p.strip() for p in loc.split(",") if _place_keys(p)), "")
+    title = str(rec.get("title") or "")
+    if not name and _title_towns(title, loc):
+        name = _RE_TITLE_TAIL_TEXT.split(title)[-1].strip(" ()")
+    for n in [name] + _str_list(rec.get("also_places")):
+        if n and n not in names:
+            names.append(n)
+    return {"towns": ", ".join(names)[:120], "date": str(rec.get("shown_at") or "")[:10]}
+
+
+def _emailed_sites(records) -> dict:
+    """{company+title key: [(towns or None, site)]} of the emailed log. The
+    key of a copy merged into an emailed job counts with no place: that copy
+    was shown with the job, wherever it is."""
+    sites: dict = {}
+    for rec in records:
+        site = _record_site(rec)
+        key = rec.get("key")
+        if isinstance(key, str) and key:
+            sites.setdefault(key, []).append((_record_places(rec), site))
+        for k in _str_list(rec.get("also_keys")):
+            sites.setdefault(k, []).append((None, site))
+    return sites
+
+
+def _emailed_identity_sites(records):
+    """The identity test of _emailed_identity over the records that name a
+    place only (2026-12-04). Returns a function that gives, for a job, every
+    emailed record it matches: [(towns, label, site)]."""
+    from datetime import date as _date
+    today = _date.today().toordinal()
+    exact: dict = {}
+    by_employer: dict = {}
+    for rec in records:
+        places = _record_places(rec)
+        if places is None:
+            continue                          # a record without a place blocks what main blocks
+        job = {f: str(rec.get(f) or "") for f in ("company", "title", "location", "source", "posted_at")}
+        ident = _ident(job, _iso_day(rec.get("shown_at")))
+        hit = (places, f"{job['title'][:60]} @ {job['company'][:40]}, emailed {str(rec.get('shown_at') or '')[:10]}",
+               _record_site(rec))
+        for key in _exact_keys(ident):
+            if key[0] != "L":
+                exact.setdefault(key, []).append(hit)
+        if ident.place and len(ident.seq) >= 2:
+            for name in [("N", c) for c in ident.names] + [("A", c) for c in ident.acronyms]:
+                by_employer.setdefault(name, []).append((ident, hit))
+
+    def matches(j: dict) -> list:
+        ident = _ident(j, today)
+        out = []
+        for key in _exact_keys(ident):
+            if key[0] != "L":
+                out.extend(exact.get(key, ()))
+        for name in [("N", c) for c in ident.names] + [("A", c) for c in ident.acronyms]:
+            out.extend(hit for other, hit in by_employer.get(name, ()) if _language_copies(ident, other))
+        return out
+    return matches
+
+
+def _site_verdict(sources, here: frozenset):
+    """None to block, or the earlier sites when every emailed record behind a
+    match names a place and none of them is a place of the new ad."""
+    sources = list(sources or [(None, None)])
+    if not here or any(p is None for p, _ in sources) or any(p & here for p, _ in sources):
+        return None
+    return [s for _, s in sources]
 
 
 def _is_fresh_enough(j: dict) -> bool:
@@ -4291,11 +4434,20 @@ def node_filter(state: dict) -> dict:
     # (2026-12-01): the identity of _dedup_cross_source, on top of the keys.
     # The log is read first: a storage outage still stops the run, as above.
     emailed_as = None
+    sites = None                              # the place rule (2026-12-04), see _other_site_on
     if _same_job_on():
         records = _ever_shown_records()
         try:
-            emailed_as = _emailed_identity(blocked, records)
+            if _other_site_on():
+                key_sites = _emailed_sites(records)
+                loose_sites: dict = {}
+                for k in blocked:
+                    loose_sites.setdefault(_loose_from_key(k), []).extend(key_sites.get(k) or [(None, None)])
+                sites = (key_sites, loose_sites, _emailed_identity_sites(records))
+            else:
+                emailed_as = _emailed_identity(blocked, records)
         except Exception as e:                # the keys above still block
+            sites = None
             print(f"[Emailed memory] same-job test off for this run: {type(e).__name__}")
 
     def _same_job_emailed(j: dict) -> str:
@@ -4304,7 +4456,56 @@ def node_filter(state: dict) -> dict:
         except Exception:
             return ""
 
+    def _another_site(j: dict):
+        """None: emailed before, block. False: not emailed. A list of earlier
+        sites: the same role was emailed for other towns only."""
+        key_sites, loose_sites, identity = sites
+        here = _named_places(j.get("title") or "", j.get("location") or "")
+        found, checks = [], []
+        if _digest_key(j) in blocked:
+            checks.append((key_sites.get(_digest_key(j)), here, ""))
+        if _loose_key(j) in blocked_loose:
+            checks.append((loose_sites.get(_loose_key(j)), here, ""))
+        for e in j.get("_also") or []:
+            if not isinstance(e, dict):
+                continue
+            copy_note = f"emailed before as its copy from {e.get('source') or '?'}"
+            if _url_hash(e) in ever_urls:
+                j["_drop_note"] = copy_note
+                return None
+            key = str(e.get("key") or "")
+            copy_here = _place_keys(str(e.get("location") or ""))
+            if key in blocked:
+                checks.append((key_sites.get(key), copy_here, copy_note))
+            elif key and _loose_from_key(key) in blocked_loose:
+                checks.append((loose_sites.get(_loose_from_key(key)), copy_here, copy_note))
+        try:
+            for places, label, site in identity(j):
+                checks.append(([(places, site)], here, f"same job as {label}"))
+        except Exception:
+            pass                              # the keys still block
+        for sources, where, why in checks:
+            earlier = _site_verdict(sources, where)
+            if earlier is None:
+                if why:
+                    j["_drop_note"] = why
+                return None
+            found += [s for s in earlier if s and s not in found]
+        return found[:3] if found else False
+
     def _not_emailed(j: dict) -> bool:
+        if sites is not None:
+            if _url_hash(j) in ever_urls:
+                return False
+            earlier = _another_site(j)
+            if earlier is None:
+                return False
+            if earlier:
+                j["_other_site"] = earlier
+                print(f"  [Emailed memory] {(j.get('title') or '')[:60]} @ {(j.get('company') or '')[:30]}: "
+                      f"the same role was emailed for {earlier[0]['towns']} ({earlier[0]['date']}); "
+                      f"this ad is for {j.get('location') or 'another site'}, so it goes on")
+            return True
         if (_digest_key(j) in blocked or _loose_key(j) in blocked_loose
                 or _url_hash(j) in ever_urls):
             return False
