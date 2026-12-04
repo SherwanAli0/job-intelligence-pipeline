@@ -1505,18 +1505,144 @@ def _cap_taken_back(before: str, after: str) -> bool:
     return bool(_RE_CAP_DENIED_AFTER.search(after))
 
 
+# The whole sentence of a named cap is read as well (2026-12-04). The check of
+# 4 December 2026 wrote 146 reasons that name a cap and set it aside, and the
+# reading above took 113 of them as applied: a denial after "for <why>", after
+# a comma, a dash or a stop was not seen ("cap at 50 for experience, not
+# applied", "the 35 cap was set aside", "cap at 20 requires C1 German which is
+# absent"). With the same number in the cap field a 72 became 35, under the
+# email threshold. In doubt the cap does not count and the score stays.
+#
+# Anywhere in the cap's sentence, words that can only mean that a cap was set
+# aside ("not applied", "does not apply", "no longer applies", "waived",
+# "lifted", "ignored", "overridden", "rather than capping", a bare "no")...
+_RE_CAP_SET_ASIDE = re.compile(
+    r"(?:\bnot|n['’]t)\s+(?:be(?:ing)?\s+|been\s+|yet\s+|really\s+|actually\s+|strictly\s+|even\s+)?"
+    r"(?:appl(?:y|ied|ies|ying|icable)|trigger(?:ed|s)?|enforced|imposed|warranted|justified|invoked|appropriate"
+    r"|binding|in\s+play|a\s+concern|an\s+issue|called\s+for|in\s+effect|in\s+force)\b"
+    r"|\b(?:does|do|did|would|will|should|could|can|may|might)(?:\s+not|n['’]t)\s+(?:\w+\s+)?"
+    r"(?:apply|kick\s+in|come\s+into\s+play|trigger)\b"
+    r"|\bcannot\s+(?:\w+\s+)?(?:apply|kick\s+in|come\s+into\s+play|trigger)\b"
+    r"|\bno\s+longer\s+appl\w*|\bfails?\s+to\s+apply\b|\bnot\s+to\s+apply\b|\bhardly\s+appl\w*"
+    r"|\bn/a\b|\bignor(?:e|ed|es|ing)\b|\bset\s+aside\b|\bwaiv(?:e|ed|es|ing)\b"
+    r"|\blifted\b(?!\s+(?:it\s+|the\s+score\s+)?(?:to|from|by|past|above)\b)|\bremoved\b(?!\s+(?:from\s+)?\d)"
+    r"|\boverrid(?:e|es|den|ing)\b|\boverrul(?:e|ed|es|ing)\b|\b(?:rather|instead)\s+(?:than|of)\b"
+    r"|\bdisregard\w*|\bdropped\b(?!\s+(?:it\s+|the\s+score\s+)?(?:to|from|by)\b)|\bskipped\b|\bmoot\b|\bvoid\b"
+    r"|\bwithdrawn\b|\bcancel(?:l)?ed\b|\bnegated\b|\boffset\s+by\b|\bunnecessary\b|\bunneeded\b|\bunwarranted\b"
+    r"|\bunjustified\b|\bruled\s+out\b|\brejected\b|\bbeside\s+the\s+point\b|\bout\s+of\s+the\s+question\b"
+    r"|\bno\s+bearing\b|\bdecided\s+against\b|\bno\s+need\b|\birrelevant\b|\binapplicable\b|\btoo\s+harsh\b"
+    r"|\b(?:is|are|seems?|would\s+be|looks?)\s+wrong\b|\bwrong\s+here\b"
+    r"|\bscore\s+(?:stays|kept|remains|unchanged)\b|\b(?:stays|kept|remains)\s+at\s+\d|\bkept\s+(?:the\s+)?(?:tier\s+)?score\b"
+    r"|\bnone\b|\bnot\s+here\b|\bno\s*(?=[.,;:!?)\]]|$)|\b(?:both|all|each|either)\s+not\s+met\b"
+    r"|\bnicht\s+(?:anwendbar|angewendet|relevant|n(?:ö|oe)tig|erforderlich)\b|\bgreift\s+nicht\b"
+    r"|\bentf(?:ä|ae)llt\b|\bkein(?:e[nrs]?)?\s+(?:\w+\s+)?cap\b",
+    re.IGNORECASE)
+# ...words that make it a condition or a guess ("would apply if", "were 2
+# years required", "technically", "at worst"), or that call what it would rest
+# on optional...
+_RE_CAP_HEDGE = re.compile(
+    r"\b(?:if|unless|whether|would|could|might|may|should|likely|unlikely|possibly|potentially|perhaps|maybe"
+    r"|probably|arguably|nominally|technically|theoretically|hypothetically|conceivabl[ey])\b"
+    r"|\bin\s+(?:theory|principle)\b|\bat\s+worst\b|\bworst[\s-]+case\b"
+    r"|\bstrict(?:ly)?\s+(?:reading|read|speaking)\b|\bother\s+circumstances\b"
+    r"|\bwere\s+(?:this|it|that|there|the|a|an|\d+|two|three|four|five)\b"
+    r"|\bwere\s+(?:\w+\s+){0,3}?(?:required|mandatory|needed|demanded|asked|necessary)\b|\bhad\s+(?:\w+\s+){0,3}?been\b"
+    r"|\b(?:is|are)\s+(?:only\s+)?(?:optional|desirable|a\s+plus|a\s+wish|nice[\s-]to[\s-]have|preferred)\b"
+    r"|\b(?:desirable|optional|preferred)\s+only\b"
+    r"|\bonly\s+(?:desirable|optional|preferred|a\s+plus|nice[\s-]to[\s-]have|a\s+wish)\b",
+    re.IGNORECASE)
+# Words that also describe the job ("requirements are not met", "the form is
+# excluded", "considered mandatory", "suggests mid-level", "close to Bonn")
+# set a cap aside only right at it. Behind the noun, after a bracket and "for
+# <why>": "cap of 35 for seniority not relevant", "the 35 cap for 3+ years is
+# not relevant here", "cap at 35 excluded", "cap at 20 absent C1 German
+# demand", "cap at 50 for experience does not hold", "a cap of 50 for two
+# years was weighed", "the 50 cap was checked".
+_RE_CAP_ASIDE_BEHIND = re.compile(      # used with .match(text, pos): anchored there
+    r"\s*(?:\([^()]*\)\s*)?,?\s*(?:(?:for|of|on)\s+(?:[\w+/'’-]+\s+){0,5}?)?"
+    r"(?:(?:is|are|was|were|be|been|being)\s+)?"
+    r"(?:(?:not|n['’]t)\s+(?:(?:really|strictly|actually|even|yet)\s+)?"
+    r"(?:relevant|needed|necessary|required|met|reached|used|hit|held|active|valid)"
+    r"|(?:does|do|did)(?:\s+not|n['’]t)\s+(?:hold|bite|bind|fit|matter|count)|cannot\s+(?:hold|bite|bind)"
+    r"|excluded|absent|weighed|considered|checked|examined|evaluated|assessed|reviewed|contemplated|discussed)\b",
+    re.IGNORECASE)
+# In front of it: "above the 35 cap threshold", "clear of the 35 cap",
+# "escaping the 35 cap", "exempt from the 20 cap", "the 2 years suggest a cap
+# at 50", "close to the cap at 50", "nearly capped at 50". The prompt's own
+# words hold the cap: "cannot lift an off-target role above 25-cap".
+_RE_CAP_ASIDE_IN_FRONT = re.compile(
+    r"(?:\babove|\bbeyond|\bshort\s+of(?:\s+triggering)?|\b(?:below|under)\s+the\s+bar\s+(?:for|of)|\bclear\s+of"
+    r"|\boutside\s+(?:the\s+)?scope\s+of|\bescap\w*|\bexempt\s+from|\bfree\s+of|\bavoid\w*"
+    r"|\bsuggest(?:s|ing|ed)?|\bpoints?\s+to(?:wards)?|\bclose\s+to|\bborderline(?:\s+for)?|\bwould\s+mean"
+    r"|\b(?:nearly|almost|hardly|barely))\s+(?:(?:a|an|the|at|to)\s+)?$",
+    re.IGNORECASE)
+_RE_RAISED_TO = re.compile(
+    r"\b(?:lift|lifts|lifting|raise|raises|raising|push|pushes|bring|brings|move|moves|take|takes|get|gets|go"
+    r"|goes|rise|rises|climb|climbs)\b(?:\s+[\w'’-]+){0,4}\s*$",
+    re.IGNORECASE)
+# ...or that state the rule of a cap, not its use, right behind the noun ("cap
+# at 15 is for PhD posts", "cap at 50 requires mandatory years", "cap at 20
+# reserved for C1 German") or in front of it ("a PhD post gets cap at 15").
+# "Capped at 35 for the stack" and "cap 35 for the stack" use the cap.
+_RE_CAP_RULE_AFTER = re.compile(        # used with .match(text, pos): anchored there
+    r"\s+(?:(?:is|are)\s+(?:only\s+)?(?:for|meant\s+for|intended\s+for|reserved\s+for)"
+    r"|only\s+(?:for|applies)|reserved\s+for|meant\s+for|intended\s+for|for\s+(?:required|mandatory|compulsory)"
+    r"|applies\s+(?:only\s+)?to|applies\s+only|requires?|needs?|would\s+need|presupposes|demands)\b",
+    re.IGNORECASE)
+_RE_CAP_RULE_BEFORE = re.compile(r"\b(?:gets?|getting|receives?|earns?)\s+(?:an?\s+|the\s+)?$", re.IGNORECASE)
+# Where a sentence ends: a line break, ";", "!", "?", or a stop before a blank
+# or the end ("2.5 years" and "e.g." go on).
+_RE_SENTENCE_END = re.compile(
+    r"[\n;!?]|(?<!\be\.g)(?<!\bi\.e)(?<!\bz\.b)(?<!\bca)(?<!\bvs)(?<!\bincl)(?<!\bapprox)(?<!\betc)\.(?=\s|$)",
+    re.IGNORECASE)
+# A set-aside that is the whole next sentence belongs to the cap before it:
+# "cap at 50 for experience. Not applied."
+_RE_CAP_SET_ASIDE_NEXT = re.compile(    # used with .match(text, pos): anchored there
+    r"\s*(?:not\s+(?:be(?:ing)?\s+)?(?:appl(?:ied|icable)|trigger(?:ed)?|met|relevant|needed|enforced)|n/a"
+    r"|waived|withdrawn|ignored|set\s+aside|overridden|lifted|removed|dropped|skipped|moot|void|none|no"
+    r"|does\s+not\s+apply|doesn['’]t\s+apply)\s*(?=[.,;:!?]|$)",
+    re.IGNORECASE)
+
+
+def _cap_unclear(text: str, m) -> bool:
+    """Whether the sentence of the cap named at match m does not plainly say
+    that it applied (2026-12-04, see the patterns above)."""
+    ends = list(_RE_SENTENCE_END.finditer(text))
+    start = max([0] + [e.end() for e in ends if e.end() <= m.start()])
+    stop = min([len(text)] + [e.start() for e in ends if e.start() >= m.end()])
+    sentence = text[start:stop]
+    if _RE_CAP_SET_ASIDE.search(sentence) or _RE_CAP_HEDGE.search(sentence):
+        return True
+    front = _RE_CAP_ASIDE_IN_FRONT.search(text, start, m.start())
+    if front and not (front.group(0).lower().startswith(("above", "beyond"))
+                      and _RE_RAISED_TO.search(text, start, front.start())):
+        return True
+    # The noun ("cap at 50", "the 50 cap") can be set aside or stated as a rule
+    # behind it; after the verb ("Capped at 50 for 2 years, not met by the
+    # candidate") such words describe the job.
+    if not m.group(0).lower().startswith("capped"):
+        if (_RE_CAP_ASIDE_BEHIND.match(text, m.end()) or _RE_CAP_RULE_AFTER.match(text, m.end())
+                or _RE_CAP_RULE_BEFORE.search(text, start, m.start())):
+            return True
+    following = next((e for e in ends if e.start() >= m.end()), None)
+    return bool(following and _RE_CAP_SET_ASIDE_NEXT.match(text, following.end()))
+
+
 def _caps_named_in_words(reason) -> frozenset:
     """The prompt's caps a reason says in words applied (2026-12-02):
     "Capped at 20: requires C1 German", "domain cap 20 applies", "CAP AT 50".
     A cap the words take back is not among them ("would be capped at 20 if
-    ...", "no 35 cap", "the 50 cap does not apply"), nor a number that the
-    reason names once as applied and once taken back."""
+    ...", "no 35 cap", "the 50 cap does not apply"), nor one whose sentence
+    sets it aside, makes it a condition or states its rule (2026-12-04,
+    _cap_unclear), nor a number that the reason names once as applied and
+    once taken back."""
     text = reason if isinstance(reason, str) else ""
     said, taken_back = set(), set()
     for m in _RE_CAP_IN_WORDS.finditer(text):
         n = int(m.group(1) or m.group(2))
         if n in _HARD_CAPS:
-            (taken_back if _cap_taken_back(text[:m.start()], text[m.end():]) else said).add(n)
+            gone = _cap_taken_back(text[:m.start()], text[m.end():]) or _cap_unclear(text, m)
+            (taken_back if gone else said).add(n)
     return frozenset(said - taken_back)
 
 
