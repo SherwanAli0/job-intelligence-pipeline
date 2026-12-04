@@ -28,7 +28,8 @@ MAX_HOURS = 168      # the widest window a search is ever asked for
 FORGET_DAYS = 30     # a search that is no longer asked leaves the file
 
 _lock = threading.Lock()
-_marks: dict[str, dict] = {}       # key -> {"covered": iso, "asked": iso}, some: "from", "pass"
+_marks: dict[str, dict] = {}       # key -> {"covered": iso, "asked": iso}, LinkedIn: "from", "pass",
+                                   # "looked", "owed", "again", "turns" (see record)
 _outcomes: dict[str, dict] = {}    # this run only
 _run_start: datetime | None = None
 
@@ -160,10 +161,10 @@ def window_hours_from(key: str, default_hours: int, now: datetime | None = None)
 # ("since"). The next read goes on from there, for the same stretch plus the
 # hours since, instead of from the first page again: started again, such a
 # search took the same first pages in every read that was too short to finish
-# it, and never got further. Read to its end that way it counts as read up to
-# "began", not up to the run that finished it: what was published in between
-# and ranked above the point it went on from was not read, and the next
-# reading covers it.
+# it, and never got further. Since 2026-12-04 a reading is gone on with once:
+# that read reads the search's newest results first and the rest after, and
+# only then does the search count as read (scrapers._li_going_on). A read that
+# cuts it short again closes it ("looked" without "covered").
 def _open_pass(mark: dict) -> tuple[int, datetime, datetime] | None:
     held = mark.get("pass")
     if not isinstance(held, dict):
@@ -211,8 +212,12 @@ def record(key: str, complete: bool, asked_hours: int, why: str = "", **numbers)
     this run's start.
     `continued` (given only for a search that keeps "pass"): True when this run
     went on with a reading an earlier run left unfinished. `pass_read` and
-    `pass_hours`, given when this run read some of it but not to its end: the
-    results read so far and the hours this run asked for."""
+    `pass_hours`, given when this run began a reading it could not finish: the
+    results read and the hours this run asked for. `looked` (2026-12-04): this
+    run finished or closed a look at the search; an open reading ends with it.
+    `owed`, `again` and `turns` (2026-12-04) are kept with the mark as given:
+    the stretches a list gave up, how far reading them again got, and a
+    keyword search's last turns (see scrapers.scrape_linkedin)."""
     with _lock:
         _outcomes[key] = {"complete": bool(complete), "hours": _hours(asked_hours),
                           "why": str(why)[:60], **numbers}
@@ -270,12 +275,11 @@ def _save() -> None:
         for key, row in _outcomes.items():
             mark = _marks.setdefault(key, {})
             begun = _resume_from(mark, start) if "restart" in row else None
-            held = _open_pass(mark) if row.get("continued") else None
-            if held is not None and held[1] > start:
-                held = None                 # begun after this run started: not a reading this run went on with
             if row["complete"]:
-                # Finished a reading an earlier run began: read up to that start.
-                mark["covered"] = held[1].isoformat(timespec="seconds") if held is not None else stamp
+                # Read as far as planned in this run: a reading an earlier run
+                # began counts only together with its newest results, read in
+                # this run as well (2026-12-04), so this run's start holds too.
+                mark["covered"] = stamp
             elif _parse(mark.get("covered")) is None:
                 # First try, not finished: the stretch it could not cover
                 # starts where its window started.
@@ -290,16 +294,21 @@ def _save() -> None:
                         mark["from"] = begun.isoformat(timespec="seconds")
             if "continued" in row:
                 read = row.get("pass_read")
-                if row["complete"]:
+                if row["complete"] or row.get("looked"):
                     mark.pop("pass", None)
-                elif isinstance(read, int) and not isinstance(read, bool) and read > 0:
-                    if held is not None:
-                        began, since = held[1], held[2]
-                    else:                   # a new reading, begun in this run
-                        began, since = start, start - timedelta(hours=_hours(row.get("pass_hours")))
-                    mark["pass"] = {"read": read, "began": began.isoformat(timespec="seconds"),
-                                    "since": since.isoformat(timespec="seconds")}
+                elif not row["continued"] and isinstance(read, int) and not isinstance(read, bool) and read > 0:
+                    # a new reading, begun in this run
+                    since = start - timedelta(hours=_hours(row.get("pass_hours")))
+                    mark["pass"] = {"read": read, "began": stamp, "since": since.isoformat(timespec="seconds")}
                 # Nothing of it read in this run: an unfinished reading stays as it was.
+            if row.get("looked"):
+                mark["looked"] = stamp
+            for name in ("owed", "again", "turns"):
+                if name in row:
+                    if row[name]:
+                        mark[name] = row[name]
+                    else:
+                        mark.pop(name, None)
             mark["asked"] = stamp
             if row["complete"]:
                 for name in KEPT_NUMBERS:
