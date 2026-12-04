@@ -671,10 +671,11 @@ class TestFailedRequests:
         assert len(l.run()) == 12
         assert fake.starts("Werkstudent", NRW) == [0, 0, 10]
 
-    # Since 1 December 2026 a list whose request failed is asked again at once
-    # (test_fixes_1201_linkedin.py): its second request is the second request
-    # of the read. With JOBHUNTER_LINKEDIN_SHARE=off the other list comes between.
-    @pytest.mark.parametrize("share,again", [("", 2), ("off", 3)])
+    # From 1 to 4 December 2026 a list whose request failed was asked again at
+    # once; since 4 December the other list comes between again with the switch
+    # on as well (test_fixes_1204_linkedin.py): the second request of the failing
+    # list is the third request of the read in both states.
+    @pytest.mark.parametrize("share,again", [("", 3), ("off", 3)])
     def test_cards_that_cannot_be_read_are_not_the_end_of_a_search(self, lane, tmp_path, monkeypatch,
                                                                    share, again):
         # LinkedIn changes its page: ten cards, no title, no link. Counted as
@@ -941,15 +942,24 @@ class TestTheNoteAndTheWarning:
     def test_no_lane_no_note(self):
         assert scrapers.linkedin_lane_note() == ""
 
-    def test_a_search_unread_for_longer_than_the_freshness_rule_is_a_warning(self, lane, tmp_path):
+    # Since 4 December 2026 (test_fixes_1204_linkedin.py) a list says the hours
+    # past its 48 that it can no longer read; the sentence below is the switch off.
+    @pytest.mark.parametrize("share", ["off", ""])
+    def test_a_search_unread_for_longer_than_the_freshness_rule_is_a_warning(self, lane, tmp_path, monkeypatch,
+                                                                            share):
+        monkeypatch.setenv("JOBHUNTER_LINKEDIN_SHARE", share)
         _marks(tmp_path, linkedin__nrw__werkstudent=60, linkedin__de__werkstudent=20)
         fake = FakeLinkedIn(default=3)
         fake.refuse_from = 1
         lane(fake=fake).run()
         (warning,) = scrapers.linkedin_lane_warnings()
-        assert "1 searches (1 of them full lists)" in warning
-        assert "more than 48 hours (longest: 60 h)" in warning
-        assert "too old for the freshness rule" in warning
+        if share == "off":
+            assert "1 searches (1 of them full lists)" in warning
+            assert "more than 48 hours (longest: 60 h)" in warning
+            assert "too old for the freshness rule" in warning
+        else:                           # 62 hours asked for, 48 can be: 14 lost
+            assert "'Werkstudent' 14 hours" in warning and "lost" in warning
+            assert "freshness rule" in warning
 
     def test_one_bad_run_is_no_warning(self, lane):
         fake = FakeLinkedIn(default=3)

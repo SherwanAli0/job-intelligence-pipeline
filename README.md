@@ -886,17 +886,31 @@ more than seven days before, and the wanted-looking ads found only on LinkedIn f
 
 **LinkedIn** ([scrapers.py](src/scrapers.py), [sweep.py](src/sweep.py))
 
-- **The keyword searches get half of every read.** A read gets 23 to 64 answered requests
-  (median 38), and the two NRW lists took them first. Lists and keyword searches now take
-  turns by answered pages; a refused request is asked again for the same part, and the two
-  lists share their half evenly.
-- **A keyword search goes on where a read stopped**, from one page before, for the same
-  stretch plus the hours since. From 24 to 30 November 278 of 727 keyword pages (38%) went
-  to reads that were cut short and read again from page one later.
-- **A list cut short after 50 cards starts afresh** with the hours since that read. Its window
-  had grown with every read (24, 30, 33, 37 hours) and brought back the same first cards. The
-  warning names such a list and when it was last read to its end, says that its rest is not
-  asked again, and no longer counts the seven part-time keyword searches as full lists.
+- **The lists ask only for their new hours, and they go first.** A list cut short after 50
+  cards starts afresh with the hours since that read: its window had grown with every read
+  (24, 30, 33, 37 hours) and brought back the same first cards. Since 4 December the hours it
+  could not read are kept with its mark, named in the next email (also when a LinkedIn-only
+  read gave them up) with the hours and the postings of them read, and read again before the
+  keyword searches while they are within the list's 48 hours: from their start to now, from
+  one page before the fewest postings read. The email then says they were read again, or
+  that they were lost; so are hours older than the 48 hours. (The first version of 1 December
+  gave the keyword searches half of every read and dropped what a list did not reach without
+  a word; with 17% refused the lists then kept 77% of their postings against 99%.)
+- **Job pages are asked like search pages** (4 December): one request each, the lane's
+  pause, after a refusal the lane's wait (60, 120, 240 s) and no quick second ask; and once
+  LinkedIn has refused in a read, a job page waits until the read's requests so far come no
+  faster than search requests at the slowest pace with that read's waits. The version of
+  1 December sent about twice the requests of a read.
+- **A keyword search cut short goes on in the next read**, since 4 December its newest results
+  first; when they end before 200, the rest is read from one page before where it stopped to
+  200 plus that many. Only then does it count as read; otherwise it waits behind the others.
+  From 24 to 30 November 278 of 727 keyword pages (38%) went to reads that were cut short and
+  read again from page one later.
+- **The warning counts the keyword searches not read as far as planned in the last 48 hours**
+  and clears when every one of them was read in that time; it gives no "longest" figure any
+  more and no longer counts the seven part-time keyword searches as full lists. The run
+  statistics keep for every keyword search its last ten turns and the postings no other search
+  or list found in them (`linkedin_lane.only_here`), to decide which searches can go.
 
 **One row per job** ([main.py](src/main.py), [notifier.py](src/notifier.py))
 
@@ -971,7 +985,7 @@ merged into it, so a readable copy of the job is one click away.
 | `JOBHUNTER_GERMAN_PHRASES` | `old`: a phrase-list hit decides alone, as before 2 December; the new wordings are left out too | read |
 | `JOBHUNTER_GERMAN_WORDINGS` | `off`: the German check leaves out the wordings added on 2 December | on |
 | `JOBHUNTER_DOMAIN_TITLE` | `old`: a domain word in the title drops the ad whatever else the title names | the new rule |
-| `JOBHUNTER_LINKEDIN_SHARE` | `off`: lists first, list windows since the last complete read, every keyword search from page one | on |
+| `JOBHUNTER_LINKEDIN_SHARE` | `off`: the lane as before 1 December: list windows since the last complete read, every keyword search from page one, job pages with the quick second ask, main's marks and warning | on |
 | `JOBHUNTER_SAME_JOB` | `off`: only the old company-and-title key joins copies (no last merge, no same-job test for emailed jobs) | on |
 | `JOBHUNTER_ROW_TAGS` | `off`: neither email tag | on |
 | `JOBHUNTER_WEB_PAGE_FILTER` | `off`: web-search lists and search pages pass, JobLeads rows keep the scraper's place | on |
@@ -996,11 +1010,14 @@ What the fixes cannot do:
   holds. The reason is read in English wordings only, and in doubt the model's score stays.
   The counters in `run_stats.jsonl` (`scoring`, among them `cap_unconfirmed` and
   `cap_mismatch`) show these cases.
-- **LinkedIn from one address.** What a list cut short did not reach is not asked again:
-  roughly 16 ads a day that only the lists would bring, an estimate. Each of the 112 keyword
-  searches gets its turn about every 25 days and covers at most 48 hours and its first 200
-  results. That LinkedIn keeps the order of a stretch between two reads is assumed, not
-  measured.
+- **LinkedIn from one address.** With about a third of the requests refused the keyword
+  searches cannot keep up in any order: each needed its 20 pages since 24 November, 2,240
+  requests for one round of the 112 against about 40 answered a read, so a busy read leaves
+  them nothing after the lists, and the warning says so. Hours a list gave up are read again
+  only when a read has time after the lists' new hours; at that rate many are said as lost.
+  Once LinkedIn refuses, a job page costs more time than before. That LinkedIn keeps the
+  order of a stretch between two reads is assumed, not measured: reading given-up hours
+  again and the keyword searches' going on rest on it.
 - **One row per job.** A German and an English title are joined only when every word has
   its counterpart through a short word list (since 4 December; until then one word in five
   could differ, and two different jobs of one employer could become one row); a pair worded
@@ -1021,10 +1038,13 @@ What the fixes cannot do:
   by hand, most of them not wanted. A removed board that comes back is not checked by
   anything. The missed-run limit has to follow the schedule.
 
-Measured in tests: 1,330 new tests in ten files, each first run against the code before its
+Measured in tests: 1,378 new tests in eleven files, each first run against the code before its
 change: [tests/test_fixes_1201_scoring.py](tests/test_fixes_1201_scoring.py) (73, 59 failed
 there), [tests/test_fixes_1201_cap_kinds.py](tests/test_fixes_1201_cap_kinds.py) (94, 56),
-[tests/test_fixes_1201_linkedin.py](tests/test_fixes_1201_linkedin.py) (76, 61),
+[tests/test_fixes_1201_linkedin.py](tests/test_fixes_1201_linkedin.py) (76, 61; 37 of them
+changed on 4 December for the order above),
+[tests/test_fixes_1204_linkedin.py](tests/test_fixes_1204_linkedin.py) (48, 38 failed on the
+version of 1 December),
 [tests/test_fixes_1201_one_row.py](tests/test_fixes_1201_one_row.py) (140, 72),
 [tests/test_fixes_1201_rows_and_boards.py](tests/test_fixes_1201_rows_and_boards.py) (103, 91),
 [tests/test_fixes_1201_feeds_and_filters.py](tests/test_fixes_1201_feeds_and_filters.py) (86,
@@ -1034,8 +1054,9 @@ branches merged without the last changes),
 and [tests/test_fixes_1201_cap_agreement.py](tests/test_fixes_1201_cap_agreement.py) (213, 187),
 and for the fixes of 4 December [tests/test_fixes_1204_review.py](tests/test_fixes_1204_review.py)
 (475, 326). The tests that passed there guard what must not change. Seven existing tests in six
-files were changed on purpose, each for a rule above, and on 4 December three tests of the
-new files of 1 and 2 December for the rules of that day. The figures from real ads come from the
+files were changed on purpose, each for a rule above, and on 4 December four more in two files
+(the LinkedIn order and job pages, each still checking the old behaviour with the switch off) and
+three tests of the new files of 1 and 2 December for the rules of that day. The figures from real ads come from the
 saved state of the week, read again offline; no test asks the model or a job site. Not
 measured: a production run with these changes, and a calibration run of the final prompt
 and cap rule (the run of 2 December came before the cap rule above).
