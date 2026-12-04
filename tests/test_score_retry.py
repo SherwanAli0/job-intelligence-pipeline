@@ -68,12 +68,14 @@ class TestRetryCounter:
         assert main._score_retry_update([]) == set()
         assert not (tmp_path / "score_retry.json").exists()
 
-    def test_unwritable_state_falls_back_to_marking_seen(self, monkeypatch):
+    def test_unwritable_state_keeps_the_jobs_unseen(self, monkeypatch):
+        """Since 2026-12-04: the email has said the job stays unseen, and a job
+        marked seen is never looked at again (it was marked seen until then)."""
         def boom(name, text):
             raise OSError("no space")
         monkeypatch.setattr(main.storage, "read_text", lambda name: None)
         monkeypatch.setattr(main.storage, "write_text", boom)
-        assert main._score_retry_update(["a"]) == set()
+        assert main._score_retry_update(["a"]) == {"a"}
 
 
 class TestPersist:

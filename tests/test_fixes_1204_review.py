@@ -47,6 +47,13 @@ def _scored(j, score, **kw):
     return dict(j, score=score, reason="Tier 1 match", _track=kw.pop("_track", "AI"), **kw)
 
 
+@pytest.fixture(autouse=True)
+def _own_audit(monkeypatch):
+    """Each test gets its own run audit: rows left in the module's list would be
+    written to the working folder by a later test that persists a run."""
+    monkeypatch.setattr(main, "_RUN_AUDIT", [])
+
+
 @pytest.fixture
 def no_kits(monkeypatch):
     monkeypatch.setattr(application_kit, "enrich_with_kits", lambda top, persist=True: None)
@@ -657,3 +664,204 @@ class TestAPlusSaidOfSomethingElse:
     ])
     def test_a_soft_german_next_to_another_languages_demand_stays_soft(self, german, line):
         assert not german(line)
+
+
+# -- 4. a job the model left without a score, whose source does not list it again ---------------------
+# The sources asked by time window (JobSpy, Arbeitsagentur, Adzuna, the second
+# run of a day) do not list a job again. Kept as an id only, such a job was
+# never judged and never named. Its row is now kept for the next runs.
+import copy
+import os
+import re
+from types import SimpleNamespace as NS
+
+
+def _model(score_of):
+    """A fake model: score_of(title) gives the score, or None to leave the job out of the answer."""
+    calls = []
+
+    class _Messages:
+        @staticmethod
+        def create(**kw):
+            calls.append(kw)
+            titles = re.findall(r"^\[\d+\] Title: (.*)$", kw["messages"][0]["content"], re.M)
+            entries = [{"index": i, "score": score_of(t), "reason": "Tier 1 match"}
+                       for i, t in enumerate(titles) if score_of(t) is not None]
+            return NS(content=[NS(type="text", text=json.dumps({"scores": entries}))], stop_reason="end_turn",
+                      usage=None)
+    return NS(messages=_Messages(), calls=calls)
+
+
+@pytest.fixture
+def world(monkeypatch):
+    """The real graph and nodes; every state file in memory, a fake model, no network."""
+    import graph
+    import metrics
+    import notifier
+    import scorer
+    import sweep
+    store = {}
+
+    def key(name):
+        return os.path.basename(str(name))
+
+    monkeypatch.setattr(main.storage, "read_text", lambda name: store.get(key(name)))
+    monkeypatch.setattr(main.storage, "write_text", lambda name, text: store.__setitem__(key(name), text))
+    monkeypatch.setattr(main.storage, "append_line",
+                        lambda name, line: store.__setitem__(key(name), store.get(key(name), "") + line + "\n"))
+    monkeypatch.setattr(main, "_fill_missing_bodies", lambda jobs: [])
+    monkeypatch.setattr(main, "_skill_radar", lambda jobs: None)
+    monkeypatch.setattr(main, "add_to_notion", lambda top: None)
+    monkeypatch.setattr(config, "is_catchup", lambda today=None: False)
+    monkeypatch.setattr(application_kit, "enrich_with_kits", lambda top, persist=True: None)
+    monkeypatch.setattr(metrics, "publish", lambda **kw: None)
+    monkeypatch.setattr(sweep, "save", lambda: None)
+    monkeypatch.setattr(sweep, "begin", lambda: None)
+    monkeypatch.setattr(scorer.time, "sleep", lambda s: None)
+    for name in ("JOBHUNTER_SCORE_RETRY_ROWS", "JOBHUNTER_SCORE_RETRY_EXEMPT", "JOBHUNTER_SCORE_REASK",
+                 "JOBHUNTER_SAME_JOB", "DISABLE_BATCH_API"):
+        monkeypatch.delenv(name, raising=False)
+    emails = []
+
+    def send(jobs, warnings=None, notes=None, by_hand=None):
+        emails.append({"jobs": [j["id"] for j in jobs], "warnings": list(warnings or []),
+                       "html": notifier._build_html(jobs, warnings, notes, by_hand)})
+        return True
+    monkeypatch.setattr(main, "send_email", send)
+
+    def run(rows, score_of):
+        monkeypatch.setattr(main, "scrape_all", lambda: copy.deepcopy(rows))
+        monkeypatch.setattr(scorer, "client", _model(score_of))
+        before = len(emails)
+        graph.build_graph({"scrape": main.node_scrape, "filter": main.node_filter, "score": main.node_score,
+                           "rank": main.node_rank, "notify": main.node_notify,
+                           "persist": main.node_persist}).invoke({"dry_run": False}, {"recursion_limit": 25})
+        return emails[-1] if len(emails) > before else None
+
+    run.store = store
+    run.seen = lambda: json.loads(store.get("seen_jobs.json") or "{}")
+    return run
+
+
+GONE = _job("Working Student MLOps (m/f/d)", "Epsilon GmbH", BONN, "indeed", "gone-1", EN * 2,
+            posted_at=_ago(hours=5))
+OTHERS = [_job("Intern NLP Research (m/f/d)", "Eta GmbH", BONN, "indeed", "o1", EN * 2, posted_at=_ago(hours=5)),
+          _job("Working Student Computer Vision (m/f/d)", "Theta GmbH", BONN, "indeed", "o2", EN * 2,
+               posted_at=_ago(hours=5)),
+          _job("Working Student Data Platform (m/f/d)", "Iota GmbH", BONN, "indeed", "o3", EN * 2,
+               posted_at=_ago(hours=5))]
+
+
+def _leaves_out(title):
+    return lambda t: None if t == title else 70
+
+
+class TestAJobWithoutAScoreIsJudgedAgainOrNamed:
+    def test_it_is_judged_in_the_next_run_although_its_source_does_not_list_it(self, world):
+        first = world([GONE, OTHERS[0]], _leaves_out(GONE["title"]))
+        assert first["jobs"] == ["o1"] and "gone-1" not in world.seen()
+        second = world([OTHERS[1]], lambda t: 70)            # the source asked by time window lists only o2
+        assert sorted(second["jobs"]) == ["gone-1", "o2"]
+        assert "gone-1" in world.seen()
+        assert json.loads(world.store["score_retry.json"]) == {}
+
+    def test_after_its_last_attempt_it_is_named_with_title_company_and_link(self, world):
+        out = _leaves_out(GONE["title"])
+        world([GONE, OTHERS[0]], out)
+        world([OTHERS[1]], out)
+        third = world([OTHERS[2]], out)
+        named = [w for w in third["warnings"] if "not tried again" in w]
+        assert named and GONE["title"] in named[0] and "Epsilon GmbH" in named[0] and GONE["url"] in named[0]
+        assert GONE["url"] in third["html"]
+        assert "gone-1" in world.seen()
+        assert json.loads(world.store["score_retry.json"]) == {}
+        assert json.loads(world.store["score_retry_jobs.json"]) == {}
+
+    def test_the_email_says_the_next_runs_try_it_also_unlisted(self, world):
+        first = world([GONE, OTHERS[0]], _leaves_out(GONE["title"]))
+        assert any("also if the source no longer lists" in w for w in first["warnings"])
+
+    def test_the_kept_row_is_bounded(self, world):
+        big = dict(GONE, description=EN * 200, _track="AI", _private_note="x")
+        world([big, OTHERS[0]], _leaves_out(GONE["title"]))
+        (row,) = json.loads(world.store["score_retry_jobs.json"]).values()
+        assert row["id"] == "gone-1" and row["url"] == GONE["url"] and row["title"] == GONE["title"]
+        assert len(row["description"]) == main._SCORE_RETRY_TEXT_CHARS
+        assert "_track" not in row and "_private_note" not in row and "score" not in row
+
+    def test_the_switch_keeps_ids_only(self, world, monkeypatch):
+        monkeypatch.setenv("JOBHUNTER_SCORE_RETRY_ROWS", "off")
+        world([GONE, OTHERS[0]], _leaves_out(GONE["title"]))
+        assert "score_retry_jobs.json" not in world.store
+        second = world([OTHERS[1]], lambda t: 70)
+        assert second["jobs"] == ["o2"] and "gone-1" not in world.seen()
+
+    def test_a_job_its_source_lists_again_is_read_from_the_source(self, world):
+        world([GONE, OTHERS[0]], _leaves_out(GONE["title"]))
+        fresh = dict(GONE, description=EN * 3 + " New text.")
+        second = world([fresh], lambda t: 70)
+        assert second["jobs"] == ["gone-1"]
+
+    def test_a_job_seen_meanwhile_is_not_brought_back(self, world):
+        world([GONE, OTHERS[0]], _leaves_out(GONE["title"]))
+        seen = world.seen()
+        seen["gone-1"] = "2026-12-04"
+        world.store["seen_jobs.json"] = json.dumps(seen)
+        second = world([OTHERS[1]], lambda t: 70)
+        assert second["jobs"] == ["o2"]
+
+
+class TestTheRetryCount:
+    @pytest.fixture
+    def files(self, monkeypatch):
+        store = {}
+        monkeypatch.setattr(main.storage, "read_text", lambda name: store.get(os.path.basename(str(name))))
+        monkeypatch.setattr(main.storage, "write_text",
+                            lambda name, text: store.__setitem__(os.path.basename(str(name)), text))
+        monkeypatch.delenv("JOBHUNTER_SCORE_RETRY_ROWS", raising=False)
+        return store
+
+    def test_a_copy_kept_under_another_id_goes_on_counting(self, files):
+        files["score_retry.json"] = json.dumps({"li": 1})
+        job = dict(_job("Working Student Data", id="in"), _merged_ids=["li"])
+        assert main._score_retry_update([job]) == {"in"}
+        assert json.loads(files["score_retry.json"]) == {"in": 2}
+        files["score_retry.json"] = json.dumps({"li": main._SCORE_RETRY_MAX - 1})
+        assert main._score_retry_update([job]) == set()
+
+    def test_ids_alone_are_counted_as_before(self, files):
+        assert main._score_retry_update(["a", "b"]) == {"a", "b"}
+        assert json.loads(files["score_retry.json"]) == {"a": 1, "b": 1}
+
+    def test_a_retry_file_that_cannot_be_written_keeps_the_jobs_unseen(self, files, monkeypatch):
+        def boom(name, text):
+            raise OSError("no space")
+        monkeypatch.setattr(main.storage, "write_text", boom)
+        assert main._score_retry_update([_job("Working Student Data", id="a")]) == {"a"}
+
+    @pytest.mark.parametrize("raw", ['["a", "b"]', "7", '"text"', '{"a": {"n": 1}}', '{"a": "2"}', "null", "{not json"])
+    def test_old_or_odd_retry_files_do_not_stop_a_run(self, files, raw):
+        files["score_retry.json"] = raw
+        files["score_retry_jobs.json"] = raw
+        assert main._score_retry_update([_job("Working Student Data", id="a")]) in ({"a"}, set())
+        assert isinstance(main._score_retry_rows({}, []), list)
+
+    def test_kept_rows_come_back_when_the_count_cannot_be_read(self, files):
+        row = main._retry_row(_job("Working Student MLOps", "Epsilon GmbH", id="w1"))
+        files["score_retry_jobs.json"] = json.dumps({"w1": row})
+        files["score_retry.json"] = "{not json"
+        assert [r["id"] for r in main._score_retry_rows({}, [])] == ["w1"]
+        files["score_retry.json"] = json.dumps({"other": 1})          # readable: its count is gone
+        assert main._score_retry_rows({}, []) == []
+
+    def test_when_the_count_cannot_be_read_every_job_without_a_score_is_named(self, monkeypatch):
+        import scorer
+        def down(name):
+            raise OSError("down")
+        monkeypatch.setattr(main.storage, "read_text", down)
+        monkeypatch.setattr(main, "score_jobs", lambda jobs: jobs)
+        monkeypatch.setattr(main, "_RUN_AUDIT", [])
+        failed = dict(_job("Working Student MLOps", "Epsilon GmbH", id="f1"), score=0,
+                      reason=f"{scorer.SCORER_FAILED_PREFIX} no score returned")
+        out = main.node_score({"new_jobs": [failed]})
+        assert any(failed["url"] in w and "Epsilon GmbH" in w for w in out["health_warnings"])
