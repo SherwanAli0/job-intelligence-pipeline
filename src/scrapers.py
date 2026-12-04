@@ -6824,8 +6824,13 @@ def scrape_all() -> list[dict]:
     # is switched off, and the slow sources until their hours have passed. They
     # are not called at all, and the run says why.
     import source_cadence
-    source_cadence.begin()
-    skip = source_cadence.plan([s.__name__ for s in scrapers_in_order], brave_max_queries=_BRAVE_MAX_QUERIES)
+    try:
+        source_cadence.begin()
+        skip = source_cadence.plan([s.__name__ for s in scrapers_in_order], brave_max_queries=_BRAVE_MAX_QUERIES)
+    except Exception as e:                   # a refinement: on any fault every source is asked
+        print(f"  [Plan] could not work out which sources to leave out ({type(e).__name__}): all are asked")
+        skip = {}
+        source_cadence.SKIPPED.clear()
     scrapers_in_order = [s for s in scrapers_in_order if s.__name__ not in skip]
     _ABANDONED.clear()
     with _BOARDS_LOCK:
@@ -6844,7 +6849,10 @@ def scrape_all() -> list[dict]:
         jobs, timed_out = _run_scraper_guarded(scraper)
         if not timed_out:
             _boards_done(scraper.__name__)       # its result is taken: its boards were read
-            source_cadence.done(scraper.__name__)   # a slow source read in time waits its hours again
+            try:
+                source_cadence.done(scraper.__name__)   # a slow source read in time waits its hours again
+            except Exception:
+                pass
         if timed_out:
             print(f"  [{scraper.__name__}] TIMED OUT after {SCRAPER_TIMEOUT_SECONDS}s "
                   f"\u2014 abandoned, continuing with the other sources")

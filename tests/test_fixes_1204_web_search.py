@@ -750,6 +750,17 @@ class TestSlowSources:
         scrapers.scrape_all()
         assert {"scrape_adzuna", "scrape_remotive", "scrape_jobicy", "scrape_workday_cxs"} <= set(ran)
 
+    def test_a_fault_in_the_plan_asks_every_source(self, monkeypatch, capsys):
+        monkeypatch.setattr(source_cadence, "_utcnow", lambda: _utc(5))
+
+        def broken(*args, **kwargs):
+            raise RuntimeError("a bug")
+        monkeypatch.setattr(source_cadence, "plan", broken)
+        ran = _stub_every_scraper(monkeypatch)
+        scrapers.scrape_all()
+        assert {"scrape_brave_search", "scrape_adzuna", "scrape_workday_cxs"} <= set(ran)
+        assert "all are asked" in capsys.readouterr().out
+
     @pytest.mark.parametrize("value,hours", [("0", 0.0), ("6", 6.0), ("soon", 10.0), ("-2", 0.0), ("", 10.0)])
     def test_the_switch(self, monkeypatch, value, hours):
         monkeypatch.setenv("JOBHUNTER_SLOW_SOURCE_HOURS", value)

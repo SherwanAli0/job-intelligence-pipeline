@@ -67,10 +67,13 @@ RUN_HOURS_DEFAULT = 2.0
 # to filter search results, and a report of up to 20 postings.
 MAX_TOKENS = 20000
 # No automatic retries: a request that timed out may still have been carried
-# out, and a second one would be paid twice. The next run tries again.
-REQUEST_TIMEOUT_SECONDS = 300.0
-# No new request after this long, so the source ends well within the time the
-# run waits for its background sources.
+# out, and a second one would be paid twice. The next run tries again. The
+# timeout is the SDK's own default, ten minutes: a slow answer that is cut off
+# is paid for all the same.
+REQUEST_TIMEOUT_SECONDS = 600.0
+# No new request after this long, and no page read either, so the source ends
+# within the time the run waits for its background sources (the scrape of the
+# other sources plus BACKGROUND_JOIN_SECONDS, 30 minutes).
 TIME_LIMIT_SECONDS = 25 * 60
 # What a request is reckoned at until three have been paid for (an estimate;
 # see the notes on the cost model), and the limits on the reckoning.
@@ -137,18 +140,35 @@ GROUPS = (
 ) + tuple({"id": f"queries-{n + 1}", "queries": list(scrapers._WEB_QUERIES[i:i + 8])}
           for n, i in enumerate(range(0, len(scrapers._WEB_QUERIES), 8)))
 
-SYSTEM_PROMPT = """You find job postings on the web for one person and report them with the report_postings tool.
-
-The person is a master's student in AI and data science who lives near Bonn, Germany. Wanted: working-student (Werkstudent), internship (Praktikum), student-assistant (studentische Hilfskraft, HiWi), part-time and junior or entry-level roles in AI, machine learning, data science, data analysis or data engineering. Place: North Rhine-Westphalia (for example Bonn, Cologne, Düsseldorf, Aachen, Essen, Dortmund), or remote or hybrid within Germany; internships anywhere in Germany. Language: ads in English, or German ads that do not ask for German above B1. Leave out roles that ask for several years of experience, senior and lead roles, theses, PhD positions, apprenticeships (Ausbildung) and dual study places.
-
-How to work:
-- Search with the web_search tool. Prefer the employers' own career pages and their applicant tracking systems.
-- Report single job postings that are open now and were published in the last few days. Do not report search pages, lists of jobs, job alerts, news articles or salary pages.
-- The url of a posting must be a link that appeared in your search results, copied exactly. Never build, shorten or guess a link.
-- Do not report postings on linkedin.com, indeed.com, xing.com, stepstone.de or glassdoor.
-- For each posting give the job title as the ad gives it; the employer; the place as stated, or remote or hybrid with the country; the link; the date the posting was published as YYYY-MM-DD when the search result states it, otherwise an empty string (not the date a page was updated); and a short, neutral summary of what the search result says about the role: tasks, requirements, languages, hours and place, at most 1,000 characters.
-- Report at most 20 postings.
-- When you have finished searching, call report_postings once with every posting you found, or with an empty list if you found none."""
+SYSTEM_PROMPT = "\n".join([
+    "You find job postings on the web for one person and report them with the report_postings tool.",
+    "",
+    "The person is a master's student in AI and data science who lives near Bonn, Germany. Wanted: "
+    "working-student (Werkstudent), internship (Praktikum), student-assistant (studentische Hilfskraft, "
+    "HiWi), part-time and junior or entry-level roles in AI, machine learning, data science, data analysis "
+    "or data engineering. Place: North Rhine-Westphalia (for example Bonn, Cologne, Düsseldorf, Aachen, "
+    "Essen, Dortmund), or remote or hybrid within Germany; internships anywhere in Germany. Language: ads "
+    "in English, or German ads that do not ask for German above B1. Leave out roles that ask for several "
+    "years of experience, senior and lead roles, theses, PhD positions, apprenticeships (Ausbildung) and "
+    "dual study places.",
+    "",
+    "How to work:",
+    "- Search with the web_search tool. Prefer the employers' own career pages and their applicant "
+    "tracking systems.",
+    "- Report single job postings that are open now and were published in the last few days. Do not "
+    "report search pages, lists of jobs, job alerts, news articles or salary pages.",
+    "- The url of a posting must be a link that appeared in your search results, copied exactly. Never "
+    "build, shorten or guess a link.",
+    "- Do not report postings on linkedin.com, indeed.com, xing.com, stepstone.de or glassdoor.",
+    "- For each posting give the job title as the ad gives it; the employer; the place as stated, or "
+    "remote or hybrid with the country; the link; the date the posting was published as YYYY-MM-DD when "
+    "the search result states it, otherwise an empty string (not the date a page was updated); and a "
+    "short, neutral summary of what the search result says about the role: tasks, requirements, "
+    "languages, hours and place, at most 1,000 characters.",
+    "- Report at most 20 postings.",
+    "- When you have finished searching, call report_postings once with every posting you found, or "
+    "with an empty list if you found none.",
+])
 
 REPORT_TOOL = {
     "name": "report_postings",
@@ -194,12 +214,12 @@ REPORT: dict = {}
 
 # -- switches -------------------------------------------------------------------------
 def active(now: datetime | None = None) -> tuple[bool, str]:
-    """(True, "") while web search may send requests, else (False, why)."""
+    """(True, "") while web search may send requests, else (False, a short why)."""
     if os.environ.get("JOBHUNTER_WEB_SEARCH_UNTIL", "").strip().lower() == "off":
-        return False, "switched off (JOBHUNTER_WEB_SEARCH_UNTIL=off)"
+        return False, "switched off"
     until = source_cadence.env_day("JOBHUNTER_WEB_SEARCH_UNTIL", UNTIL_DEFAULT)
     if source_cadence.berlin_today(now) > until:
-        return False, f"it runs only until {until.isoformat()} (Berlin date)"
+        return False, f"only until {until.isoformat()}"
     return True, ""
 
 
@@ -546,7 +566,7 @@ def run(now: datetime | None = None) -> list[dict]:
 
     on, why = active(now)
     if not on:
-        print(f"{tag} sends nothing: {why}")
+        print(f"{tag} sends nothing: {why} (JOBHUNTER_WEB_SEARCH_UNTIL, a Berlin date)")
         source_cadence.SKIPPED[SOURCE] = why
         return []
     REPORT["active"] = True
@@ -625,6 +645,7 @@ def run(now: datetime | None = None) -> list[dict]:
             save_budget(state)
         except Exception as e:
             spent["write_failed"] = True
+            REPORT["stopped"] = REPORT["stopped"] or "the budget file could not be written"
             print(f"{tag} the budget file could not be written ({type(e).__name__}): no further request this run")
 
     def affordable() -> str:

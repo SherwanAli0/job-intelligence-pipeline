@@ -201,8 +201,8 @@ def plan(names, now: datetime | None = None, brave_max_queries: int = 0) -> dict
         SKIPPED[BRAVE_SOURCE] = why
     hours = slow_hours()
     details = []
-    for source, scrapers in SLOW_SOURCES.items():
-        present = [s for s in scrapers if s in names]
+    for source, readers in SLOW_SOURCES.items():
+        present = [s for s in readers if s in names]
         if not present:
             continue
         read = last(f"slow|{source}")
