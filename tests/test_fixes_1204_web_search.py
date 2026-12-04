@@ -196,8 +196,16 @@ class TestTheRequest:
         assert "Employer 0" in text and "2026-12-05" in text
         system = client.calls[0]["system"]
         for word in ("Werkstudent", "internship", "part-time", "junior", "machine learning",
-                     "North Rhine-Westphalia", "B1"):
+                     "North Rhine-Westphalia"):
             assert word in system
+
+    def test_the_german_level_comes_from_the_private_facts(self, monkeypatch):
+        import config
+        monkeypatch.setitem(config.CANDIDATE_FACTS, "german_level", "Z9")
+        assert "German ads that do not ask for German above Z9" in web_search.system_prompt()
+        monkeypatch.setitem(config.CANDIDATE_FACTS, "german_level", " ")
+        assert "German ads that do not ask for fluent German" in web_search.system_prompt()
+        assert "<LANGUAGE_RULE>" not in web_search.system_prompt()
 
 
 # -- what is kept -----------------------------------------------------------------------------
@@ -594,6 +602,12 @@ class TestReporting:
         assert web_search.email_line(report) == ("Web search: 1 search, $0.57 this run, $2.10 today of the "
                                                  "$7.00 daily cap (stopped: the day's cap is reached).")
         assert web_search.email_line({}) == ""
+
+    def test_the_usual_end_of_a_run_is_not_called_a_stop_in_the_email(self, monkeypatch):
+        _run(monkeypatch, FakeClient(default=_answer([])), now=_utc(5, 13, 10), groups=10)
+        assert web_search.REPORT["stopped"] == "this run's share of the daily cap is used"
+        assert web_search.email_line(web_search.REPORT) == \
+            "Web search: 5 searches, $0.95 this run, $0.95 today of the $7.00 daily cap."
 
     def _scrape(self, monkeypatch, fake_scrape_all, history=()):
         monkeypatch.setattr(main, "load_seen", lambda: {})

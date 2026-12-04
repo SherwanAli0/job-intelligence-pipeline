@@ -2,10 +2,10 @@
 web_search.py - web search through the Claude API (source "ClaudeWebSearch"),
 in place of Brave until 13 December 2026.
 
-The owner's decision of 4 December 2026: until 13 December no Brave, the free
-sources and his Max subscription, a full run with web search every two hours,
-"linkedin xing indeed and all of them + google search and big companies".
-This module is the web search of that decision.
+The owner's decision of 4 December 2026: until 13 December no Brave, only the
+free sources and the Claude API, and a full run with web search every two
+hours over all the job boards, the open web and the large employers. This
+module is the web search of that decision.
 
 One request per group of searches: the model claude-opus-5-5 runs the web
 search server tool (its current version, with dynamic filtering) and hands
@@ -84,6 +84,8 @@ MAX_POSTINGS = 25                   # read from one answer at most (the prompt a
 MIN_PAGE_CHARS = 500                # less page text than this: listed by hand (main._WEB_MIN_CHARS)
 REFUSALS_PER_RUN = 2
 KEEP_DAYS = 14
+# The usual end of a run that sent requests: not a fault, so not in the email line.
+_SHARE_USED = "this run's share of the daily cap is used"
 
 # US dollars per million tokens (platform.claude.com pricing, 4 December 2026).
 # A refused request can be finished by a fallback model at its own prices; a
@@ -140,17 +142,20 @@ GROUPS = (
 ) + tuple({"id": f"queries-{n + 1}", "queries": list(scrapers._WEB_QUERIES[i:i + 8])}
           for n, i in enumerate(range(0, len(scrapers._WEB_QUERIES), 8)))
 
-SYSTEM_PROMPT = "\n".join([
-    "You find job postings on the web for one person and report them with the report_postings tool.",
+# The instructions hold search policy only (roles, places, the language rule);
+# the German level comes from the private candidate facts when the request is
+# built (system_prompt), as in the scorer: the source holds no candidate facts.
+_LANGUAGE_RULE = "<LANGUAGE_RULE>"
+_SYSTEM_PROMPT = "\n".join([
+    "You find job postings on the web and report them with the report_postings tool.",
     "",
-    "The person is a master's student in AI and data science who lives near Bonn, Germany. Wanted: "
-    "working-student (Werkstudent), internship (Praktikum), student-assistant (studentische Hilfskraft, "
-    "HiWi), part-time and junior or entry-level roles in AI, machine learning, data science, data analysis "
-    "or data engineering. Place: North Rhine-Westphalia (for example Bonn, Cologne, Düsseldorf, Aachen, "
-    "Essen, Dortmund), or remote or hybrid within Germany; internships anywhere in Germany. Language: ads "
-    "in English, or German ads that do not ask for German above B1. Leave out roles that ask for several "
-    "years of experience, senior and lead roles, theses, PhD positions, apprenticeships (Ausbildung) and "
-    "dual study places.",
+    "Wanted: working-student (Werkstudent), internship (Praktikum), student-assistant (studentische "
+    "Hilfskraft, HiWi), part-time and junior or entry-level roles in AI, machine learning, data science, "
+    "data analysis or data engineering, for a student who lives near Bonn, Germany. Place: North "
+    "Rhine-Westphalia (for example Bonn, Cologne, Düsseldorf, Aachen, Essen, Dortmund), or remote or hybrid "
+    "within Germany; internships anywhere in Germany. Language: ads in English, or " + _LANGUAGE_RULE + ". "
+    "Leave out roles that ask for several years of experience, senior and lead roles, theses, PhD "
+    "positions, apprenticeships (Ausbildung) and dual study places.",
     "",
     "How to work:",
     "- Search with the web_search tool. Prefer the employers' own career pages and their applicant "
@@ -169,6 +174,19 @@ SYSTEM_PROMPT = "\n".join([
     "- When you have finished searching, call report_postings once with every posting you found, or "
     "with an empty list if you found none.",
 ])
+
+
+def system_prompt() -> str:
+    """The instructions with the language rule filled in from config.CANDIDATE_FACTS."""
+    try:
+        import config
+        level = str(config.CANDIDATE_FACTS.get("german_level") or "").strip()
+    except Exception:
+        level = ""
+    rule = (f"German ads that do not ask for German above {level}" if level
+            else "German ads that do not ask for fluent German")
+    return _SYSTEM_PROMPT.replace(_LANGUAGE_RULE, rule)
+
 
 REPORT_TOOL = {
     "name": "report_postings",
@@ -284,7 +302,7 @@ def build_request(group: dict, today: date) -> dict:
     return {
         "model": MODEL,
         "max_tokens": MAX_TOKENS,
-        "system": SYSTEM_PROMPT,
+        "system": system_prompt(),
         "messages": [{"role": "user", "content": _user_prompt(group, today)}],
         "tools": [_search_tool(), copy.deepcopy(REPORT_TOOL)],
         "output_config": {"effort": effort()},
@@ -655,7 +673,7 @@ def run(now: datetime | None = None) -> list[dict]:
         if day["usd"] + est > cap:
             return "the day's cap is reached"
         if spent["run"] + est > share:
-            return "this run's share of the daily cap is used"
+            return _SHARE_USED
         return ""
 
     def send(client, request):
@@ -811,7 +829,8 @@ def _row(posting, links: dict, kept_links: set, dropped: dict, now: datetime, st
 
 
 def email_line(report: dict) -> str:
-    """"Web search: N searches, $X this run, $Y today of the $Z daily cap." ("" when not active)."""
+    """"Web search: N searches, $X this run, $Y today of the $Z daily cap." ("" when not
+    active), with what stopped it unless that was the usual end of the run's share."""
     if not report or not report.get("active"):
         return ""
     n = _int(report.get("searches"))
@@ -819,4 +838,4 @@ def email_line(report: dict) -> str:
             f"this run, ${float(report.get('cost_today_usd') or 0):.2f} today of the "
             f"${float(report.get('daily_cap_usd') or 0):.2f} daily cap")
     stopped = report.get("stopped")
-    return line + (f" (stopped: {stopped})." if stopped else ".")
+    return line + (f" (stopped: {stopped})." if stopped and stopped != _SHARE_USED else ".")

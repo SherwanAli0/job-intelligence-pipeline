@@ -1113,9 +1113,9 @@ What these changes cannot do:
   it sends nothing. If it is ever removed from `scrape_all`, its name belongs in
   `main._RETIRED_SOURCES`, or the registry check reports it as dead.
 
-Measured in tests: 110 new tests in
+Measured in tests: 112 new tests in
 [tests/test_fixes_1204_web_search.py](tests/test_fixes_1204_web_search.py). Run against
-the code before the change with the two new modules in place, 81 failed; the 29 that
+the code before the change with the two new modules in place, 82 failed; the 30 that
 passed test those modules alone, and without them no test of the file can run. No
 existing test was changed, and no test asks the API or a job site.
 
