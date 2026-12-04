@@ -41,10 +41,15 @@ TOKEN_USAGE: dict = {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0,
 # the default 5,000 characters per ad a request stays under 45,000 tokens; ten
 # long page texts with JOBHUNTER_SNIPPET_CHARS near its top of 20,000 can pass
 # the step, so _record_usage prices each request on its own card.
+# Claude Sonnet 5.5 (2026-12-04, when it is the scoring model): 2 / 10 USD on
+# one card, cache writes at the usual 1.25x and 2x ($2.50 and $4), but cache
+# reads at $0.10 per million, 0.05 of the input price ("cache_read" below
+# overrides the 0.1x multiplier for that model only).
 _PRICES = {
     "claude-haiku-4-5-20251001": {"in": 1.00, "out": 5.00},
     "claude-haiku-5-5": {"in": 0.10, "out": 0.50},
     "claude-haiku-5-5|long": {"in": 0.50, "out": 2.50},
+    "claude-sonnet-5-5": {"in": 2.00, "out": 10.00, "cache_read": 0.10},
 }
 _LONG_PROMPT_FROM = {"claude-haiku-5-5": 100_000}    # a longer prompt is billed on the "|long" card
 _DEFAULT_PRICE = {"in": 3.00, "out": 15.00}
@@ -115,7 +120,7 @@ def estimated_cost_usd() -> float:
         w5m = max(0, int(u.get("cache_write", 0) or 0) - w1h)
         total += (u["in"] / 1e6) * p["in"] * discount
         total += (u["out"] / 1e6) * p["out"] * discount
-        total += (u["cache_read"] / 1e6) * p["in"] * _CACHE_READ_MULT * discount
+        total += (u["cache_read"] / 1e6) * p.get("cache_read", p["in"] * _CACHE_READ_MULT) * discount
         total += (w5m / 1e6) * p["in"] * _CACHE_WRITE_5M_MULT * discount
         total += (w1h / 1e6) * p["in"] * _CACHE_WRITE_1H_MULT * discount
     return round(total, 4)
@@ -208,7 +213,17 @@ def _env_choice(name: str, default: str, allowed: tuple) -> str:
 # own model and stays on Claude Haiku 4.5.
 HAIKU_45_MODEL = "claude-haiku-4-5-20251001"
 HAIKU_55_MODEL = "claude-haiku-5-5"
-HAIKU_MODEL = _env_choice("JOBHUNTER_SCORER_MODEL", HAIKU_55_MODEL, (HAIKU_55_MODEL, HAIKU_45_MODEL))
+# Claude Sonnet 5.5 can score as well (2026-12-04), with the request of Claude
+# Haiku 5.5: adaptive thinking, the effort switch, the answer read from its text
+# blocks and a declined group asked once on the fallback model. Two things
+# differ, both from its migration notes: thinking switched off is sent as
+# "between_tools" (its "disabled" is refused with a 400), and its cache reads
+# cost 0.05 of the input price, not 0.1 (_PRICES).
+SONNET_55_MODEL = "claude-sonnet-5-5"
+_EFFORT_MODELS = (HAIKU_55_MODEL, SONNET_55_MODEL)    # think adaptively and take an effort level
+# The name stays HAIKU_MODEL: main.py and calibrate.py import it as the scoring model.
+HAIKU_MODEL = _env_choice("JOBHUNTER_SCORER_MODEL", HAIKU_55_MODEL,
+                          (HAIKU_55_MODEL, SONNET_55_MODEL, HAIKU_45_MODEL))
 # Thinking and effort on Claude Haiku 5.5, which thinks adaptively unless told
 # otherwise. Where Haiku 4.5 ran without thinking, the docs advise leaving
 # thinking adaptive and choosing a lower effort rather than switching it off:
@@ -217,7 +232,8 @@ HAIKU_MODEL = _env_choice("JOBHUNTER_SCORER_MODEL", HAIKU_55_MODEL, (HAIKU_55_MO
 # classification on this model, and it stays closest to the thinking-free
 # judging that the prompt and the golden set were tuned on. The calibration
 # workflow compares the levels ("medium" is the model's own default). Neither
-# field goes to Claude Haiku 4.5, which rejects effort.
+# field goes to Claude Haiku 4.5, which rejects effort. Both switches apply to
+# Claude Sonnet 5.5 too, whose notes name "low" for classification as well.
 SCORER_THINKING = _env_choice("JOBHUNTER_SCORER_THINKING", "adaptive", ("adaptive", "disabled"))
 SCORER_EFFORT = _env_choice("JOBHUNTER_SCORER_EFFORT", "low", ("low", "medium", "high", "xhigh", "max"))
 # Claude Haiku 5.5 runs safety classifiers that can decline a request
@@ -239,9 +255,11 @@ BATCH_SIZE = 10
 # 2026-12-04: on Claude Haiku 5.5 thinking counts toward this limit and the
 # same text counts as about 30% more tokens (some 4,600 for ten full
 # verdicts), so the default there is 16,000, the most a request that is not
-# streamed should ask for. Claude Haiku 4.5 keeps 4,096.
+# streamed should ask for. The same holds for Claude Sonnet 5.5 (its tokens
+# count like Claude Sonnet 5's, also about 30% more than Haiku 4.5's). Claude
+# Haiku 4.5 keeps 4,096.
 SCORE_MAX_TOKENS = _env_int("JOBHUNTER_SCORE_MAX_TOKENS",
-                            16000 if HAIKU_MODEL == HAIKU_55_MODEL else 4096, 1000, 16000)
+                            16000 if HAIKU_MODEL in _EFFORT_MODELS else 4096, 1000, 16000)
 
 # Mean Haiku score per batch from the last run - a drift signal for
 # run_stats.jsonl. If batch means trend up or down over weeks with a stable
@@ -371,29 +389,43 @@ def _thinking_kwargs(model: str) -> dict:
         return {"thinking": {"type": "disabled"}}
     if model == HAIKU_55_MODEL:
         return {"thinking": {"type": SCORER_THINKING}}
+    if model == SONNET_55_MODEL:
+        # "disabled" is a 400 on Claude Sonnet 5.5; its lowest setting is
+        # "between_tools", no thinking before the answer (scoring calls no
+        # tool). Only this model accepts that value: the fallback model gets
+        # the request of its own model, never this field.
+        return {"thinking": {"type": "between_tools" if SCORER_THINKING == "disabled" else SCORER_THINKING}}
     return {}
 
 
-def _output_config(model: str) -> dict:
-    """output_config of a scoring request (2026-12-04): the answer schema as
-    before, plus the effort on Claude Haiku 5.5 (structured outputs carry over
-    to that model, thinking or not). Other models get the old object as it is."""
-    if model != HAIKU_55_MODEL:
-        return _OUTPUT_CONFIG
-    # Thinking switched off above effort high is refused with a 400, which
-    # would leave every job of a run without a score: hold effort at high then.
-    effort = SCORER_EFFORT
-    if SCORER_THINKING == "disabled" and effort in ("xhigh", "max"):
-        effort = "high"
-    return {**_OUTPUT_CONFIG, "effort": effort}
+def _effort(model: str):
+    """The effort a scoring request to `model` names (2026-12-04), or None for
+    a model that takes no effort. Thinking switched off above effort high is
+    refused with a 400 on both models that take one, which would leave every
+    job of a run without a score: effort is held at high then."""
+    if model not in _EFFORT_MODELS:
+        return None
+    if SCORER_THINKING == "disabled" and SCORER_EFFORT in ("xhigh", "max"):
+        return "high"
+    return SCORER_EFFORT
+
+
+def _output_config(model: str, base: dict | None = None) -> dict:
+    """output_config of a request (2026-12-04): `base` (the answer schema of
+    scoring by default) plus the effort on the models that take one
+    (structured outputs carry over to them, thinking or not). Other models get
+    the base object as it is."""
+    base = _OUTPUT_CONFIG if base is None else base
+    effort = _effort(model)
+    return base if effort is None else {**base, "effort": effort}
 
 
 def scoring_settings(model: str = "") -> str:
     """The scoring model and its settings in one line, for the log of a run and
     of a calibration run (2026-12-04)."""
     model = model or HAIKU_MODEL
-    if model == HAIKU_55_MODEL:
-        text = f"{model} (thinking {SCORER_THINKING}, effort {_output_config(model)['effort']})"
+    if model in _EFFORT_MODELS:
+        text = f"{model} (thinking {_thinking_kwargs(model)['thinking']['type']}, effort {_effort(model)})"
     else:
         text = f"{model} (no thinking field, no effort)"
     fallback = _fallback_model(model)

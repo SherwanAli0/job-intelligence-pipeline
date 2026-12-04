@@ -110,7 +110,8 @@ def _verdicts(entries):
 
 class Model:
     """messages.create for the scorer. `reply(model, titles, n)` gives a list of
-    (title, score) pairs to answer with (score None: left out), or "refusal"."""
+    (title, score) pairs to answer with (score None: left out), "refusal", or a
+    whole response."""
 
     def __init__(self, reply):
         self.calls = []
@@ -124,6 +125,8 @@ class Model:
                 got = reply(kw["model"], titles, len(outer.calls))
                 if got == "refusal":
                     return _refusal()
+                if isinstance(got, NS):
+                    return got
                 score_of = dict(got)
                 return _verdicts([{"index": i, "score": score_of[t], "reason": "Tier 1 match"}
                                   for i, t in enumerate(titles) if score_of.get(t) is not None])
@@ -558,3 +561,223 @@ class TestSlowSourcesAndTheLinkedInLane:
         finally:
             source_cadence.SKIPPED.clear()
             source_cadence.begin(now)
+
+
+# -- 7. scoring on Claude Sonnet 5.5 through the same switch ----------------------------------------
+# The owner may choose Claude Sonnet 5.5 for scoring. Through JOBHUNTER_SCORER_MODEL it gets the
+# request of Claude Haiku 5.5: adaptive thinking, the effort switch, no sampling field, the answer
+# read from its text blocks, a declined group asked once on the fallback model with that model's own
+# request. Its migration notes add two things: thinking switched off is "between_tools" ("disabled"
+# is a 400 on this model, and only this model takes "between_tools"), and cache reads cost $0.10 per
+# million, 0.05 of the input price.
+import importlib
+from pathlib import Path
+
+SAMPLING = ("temperature", "top_p", "top_k")
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def _schema_format():
+    return {"type": "json_schema", "schema": scorer._SCORE_SCHEMA}
+
+
+@pytest.fixture
+def on_sonnet(monkeypatch):
+    """The scorer as JOBHUNTER_SCORER_MODEL=claude-sonnet-5-5 sets it up (the first test below
+    checks that the switch gives exactly these values)."""
+    for name, value in (("HAIKU_MODEL", S55), ("SCORE_MAX_TOKENS", 16000), ("SCORER_THINKING", "adaptive"),
+                        ("SCORER_EFFORT", "low"), ("SCORER_FALLBACK_MODEL", H45)):
+        monkeypatch.setattr(scorer, name, value)
+
+
+class BatchModel(Model):
+    """Model plus messages.batches: `entry(params)` gives each entry's message."""
+
+    def __init__(self, entry, reply):
+        super().__init__(reply)
+        outer = self
+        self.requests = []
+
+        class _Batches:
+            def create(self, requests):
+                outer.requests = requests
+                return NS(id="batch_1", processing_status="in_progress")
+
+            def retrieve(self, batch_id):
+                return NS(id=batch_id, processing_status="ended")
+
+            def results(self, batch_id):
+                for r in outer.requests:
+                    yield NS(custom_id=r["custom_id"], result=NS(type="succeeded", message=entry(r["params"])))
+
+            def cancel(self, batch_id):
+                pass
+        self.messages.batches = _Batches()
+
+
+class TestScoringOnClaudeSonnet55:
+    def test_the_switch_chooses_it_with_room_for_thinking(self, monkeypatch):
+        for name in ("JOBHUNTER_SCORER_THINKING", "JOBHUNTER_SCORER_EFFORT", "JOBHUNTER_SCORER_FALLBACK_MODEL",
+                     "JOBHUNTER_SCORE_MAX_TOKENS"):
+            monkeypatch.delenv(name, raising=False)
+        monkeypatch.setenv("JOBHUNTER_SCORER_MODEL", "Claude-Sonnet-5-5 ")
+        try:
+            importlib.reload(scorer)
+            assert (scorer.HAIKU_MODEL, scorer.SCORE_MAX_TOKENS) == (S55, 16000)
+            assert (scorer.SCORER_THINKING, scorer.SCORER_EFFORT, scorer.SCORER_FALLBACK_MODEL) == (
+                "adaptive", "low", H45)
+            assert scorer.scoring_settings() == (f"{S55} (thinking adaptive, effort low); "
+                                                 f"a declined group is asked once on {H45}")
+        finally:
+            monkeypatch.delenv("JOBHUNTER_SCORER_MODEL")
+            importlib.reload(scorer)
+
+    def test_the_whole_direct_request(self, on_sonnet, monkeypatch):
+        jobs = [_ad(0), _ad(1)]
+        expected = {
+            "model": S55, "max_tokens": 16000,
+            "system": [{"type": "text", "text": scorer._system_prompt("profile"),
+                        "cache_control": {"type": "ephemeral"}}],
+            "messages": [{"role": "user", "content": scorer._build_prompt(jobs)}],
+            "output_config": {"format": _schema_format(), "effort": "low"},
+            "thinking": {"type": "adaptive"},
+        }
+        model = Model(_everyone(70))
+        monkeypatch.setattr(scorer, "client", model)
+        scorer._score_batch(jobs, model=S55, cv_profile="profile")
+        assert model.calls == [expected]
+        assert [j["score"] for j in jobs] == [70, 70] and {j["_scored_by"] for j in jobs} == {S55}
+
+    def test_the_whole_batch_request(self, on_sonnet, monkeypatch):
+        jobs = [_ad(0), _ad(1)]
+        expected = {
+            "model": S55, "max_tokens": 16000,
+            "system": [{"type": "text", "text": scorer._system_prompt("profile"),
+                        "cache_control": {"type": "ephemeral", "ttl": "1h"}}],
+            "messages": [{"role": "user", "content": scorer._build_prompt(jobs)}],
+            "output_config": {"format": _schema_format(), "effort": "low"},
+            "thinking": {"type": "adaptive"},
+        }
+        monkeypatch.setattr(scorer, "_BATCH_POLL_SECONDS", 0)
+        fake = BatchModel(lambda params: _verdicts([{"index": i, "score": 74, "reason": "Tier 1 match"}
+                                                    for i in range(len(_titles(params)))]), _everyone(70))
+        monkeypatch.setattr(scorer, "client", fake)
+        assert scorer._score_groups_via_batch_api([(jobs, S55, "profile")]) is True
+        assert [r["params"] for r in fake.requests] == [expected]
+        assert fake.calls == [] and [j["score"] for j in jobs] == [74, 74]
+
+    @pytest.mark.parametrize("thinking,effort,sent_thinking,sent_effort", [
+        ("adaptive", "low", "adaptive", "low"), ("adaptive", "medium", "adaptive", "medium"),
+        ("adaptive", "high", "adaptive", "high"), ("adaptive", "xhigh", "adaptive", "xhigh"),
+        ("adaptive", "max", "adaptive", "max"),
+        ("disabled", "low", "between_tools", "low"), ("disabled", "medium", "between_tools", "medium"),
+        ("disabled", "high", "between_tools", "high"), ("disabled", "xhigh", "between_tools", "high"),
+        ("disabled", "max", "between_tools", "high")])
+    def test_thinking_and_effort_as_the_switches_say(self, on_sonnet, monkeypatch, thinking, effort,
+                                                      sent_thinking, sent_effort):
+        monkeypatch.setattr(scorer, "SCORER_THINKING", thinking)
+        monkeypatch.setattr(scorer, "SCORER_EFFORT", effort)
+        model = Model(_everyone(70))
+        monkeypatch.setattr(scorer, "client", model)
+        scorer._score_batch([_ad(0)], model=S55, cv_profile="profile")
+        (kw,) = model.calls
+        assert kw["thinking"] == {"type": sent_thinking}             # never "disabled": a 400 on this model
+        assert kw["output_config"] == {"format": _schema_format(), "effort": sent_effort}
+        assert not set(SAMPLING) & set(kw) and "fallbacks" not in kw
+        assert kw["messages"][-1]["role"] == "user"                  # no prefill
+        assert scorer.scoring_settings(S55).startswith(f"{S55} (thinking {sent_thinking}, effort {sent_effort})")
+
+    def test_the_answer_is_read_from_its_text_blocks_never_from_thinking(self, on_sonnet, monkeypatch):
+        jobs = [_ad(0), _ad(1)]
+        decoy = json.dumps({"scores": [{"index": 0, "score": 5, "reason": "decoy"},
+                                       {"index": 1, "score": 5, "reason": "decoy"}]})
+        real = json.dumps({"scores": [{"index": 0, "score": 81, "reason": "Tier 1 match"},
+                                      {"index": 1, "score": 64, "reason": "Tier 2 match"}]})
+        cut = len(real) // 2
+        answer = NS(content=[NS(type="thinking", thinking=decoy, signature="c2ln"),
+                             NS(type="text", text=real[:cut]), NS(type="text", text=real[cut:])],
+                    stop_reason="end_turn", usage=None)
+        monkeypatch.setattr(scorer, "client", Model(lambda m, titles, n: answer))
+        scorer._score_batch(jobs, model=S55, cv_profile="profile")
+        assert [j["score"] for j in jobs] == [81, 64]
+
+    def test_a_refusal_goes_once_to_the_fallback_with_the_fallbacks_own_request(self, on_sonnet, monkeypatch,
+                                                                              capsys):
+        monkeypatch.setattr(scorer, "SCORER_THINKING", "disabled")      # between_tools on Sonnet 5.5
+        monkeypatch.setattr(scorer, "SCORER_EFFORT", "medium")
+        refused = NS(content=[], stop_reason="refusal", usage=None,
+                     stop_details=NS(type="refusal", category="reasoning_extraction", explanation=None))
+        jobs = [_ad(0), _ad(1)]
+        model = Model(lambda m, titles, n: refused if m == S55 else [(t, 61) for t in titles])
+        monkeypatch.setattr(scorer, "client", model)
+        scorer._score_batch(jobs, model=S55, cv_profile="profile")
+        first, second = model.calls
+        assert first["model"] == S55 and first["thinking"] == {"type": "between_tools"}
+        assert second["model"] == H45 and "thinking" not in second     # between_tools goes to Sonnet 5.5 only
+        assert second["output_config"] == scorer._OUTPUT_CONFIG and "effort" not in second["output_config"]
+        assert [j["score"] for j in jobs] == [61, 61] and {j["_scored_by"] for j in jobs} == {H45}
+        assert (scorer.SCORE_CHECKS["refused"], scorer.SCORE_CHECKS["fallback"]) == (1, 1)
+        assert "declined to answer (reasoning_extraction)" in capsys.readouterr().out
+
+    def test_with_the_fallback_off_a_refusal_is_asked_again_on_sonnet(self, on_sonnet, monkeypatch):
+        monkeypatch.setattr(scorer, "SCORER_FALLBACK_MODEL", "off")
+        model = Model(lambda m, titles, n: "refusal" if n == 1 else [(t, 58) for t in titles])
+        monkeypatch.setattr(scorer, "client", model)
+        jobs = [_ad(0)]
+        scorer._score_batch(jobs, model=S55, cv_profile="profile")
+        assert model.models() == [S55, S55] and jobs[0]["score"] == 58
+
+    def test_a_declined_batch_entry_is_scored_directly_then_on_the_fallback(self, on_sonnet, monkeypatch):
+        monkeypatch.setattr(scorer, "_BATCH_POLL_SECONDS", 0)
+        jobs = [_ad(0), _ad(1)]
+        fake = BatchModel(lambda params: _refusal(),
+                          lambda m, titles, n: "refusal" if m == S55 else [(t, 63) for t in titles])
+        monkeypatch.setattr(scorer, "client", fake)
+        assert scorer._score_groups_via_batch_api([(jobs, S55, "profile")]) is True
+        assert fake.models() == [S55, H45]
+        assert [j["score"] for j in jobs] == [63, 63] and scorer.SCORE_CHECKS["refused"] == 2
+
+    def test_a_run_scores_every_group_on_sonnet_and_archives_its_name(self, world, monkeypatch):
+        monkeypatch.setattr(scorer, "HAIKU_MODEL", S55)
+        mail = world(OTHERS, _everyone(71))
+        assert sorted(mail["jobs"]) == ["o0", "o1", "o2"]
+        assert set(world.model.models()) == {S55}
+        archived = [json.loads(line) for k, v in world.store.items() if k.startswith("scored_")
+                    for line in v.splitlines() if line]
+        assert archived and {r["model"] for r in archived} == {S55}
+
+
+class TestThePriceOfClaudeSonnet55:
+    def test_direct_requests_at_its_prices(self, usage):
+        scorer._record_usage(S55, usage(input_tokens=100_000, output_tokens=20_000,
+                                        cache_read_input_tokens=50_000, cache_creation_input_tokens=10_000))
+        # $2 and $10 per million, a cache read $0.10, a 5-minute cache write $2.50
+        assert scorer.estimated_cost_usd() == pytest.approx(0.2 + 0.2 + 0.005 + 0.025)
+
+    def test_batch_requests_at_half_price_with_the_one_hour_write(self, usage):
+        scorer._record_usage(S55, usage(input_tokens=100_000, output_tokens=20_000,
+                                        cache_read_input_tokens=50_000, cache_creation_input_tokens=10_000),
+                             batched=True)
+        assert scorer.estimated_cost_usd() == pytest.approx((0.2 + 0.2 + 0.005 + 0.04) / 2)
+
+    def test_one_card_however_long_the_prompt(self, usage):
+        scorer._record_usage(S55, usage(input_tokens=150_000))
+        assert scorer.estimated_cost_usd() == pytest.approx(0.30)
+        assert list(scorer.TOKEN_USAGE["by_model"]) == [S55]
+
+    def test_the_other_models_keep_their_cache_read_price(self, usage):
+        scorer._record_usage(H45, usage(cache_read_input_tokens=1_000_000))
+        scorer._record_usage(H55, usage(cache_read_input_tokens=90_000))     # under Haiku 5.5's long card
+        assert scorer.estimated_cost_usd() == pytest.approx(0.10 + 0.0009)
+
+    def test_the_web_search_and_the_scoring_price_it_alike(self):
+        s, w = scorer._PRICES[S55], web_search.PRICES[S55]
+        assert (s["in"], s["out"], s["cache_read"]) == (w["in"], w["out"], w["read"])
+        assert (s["in"] * scorer._CACHE_WRITE_5M_MULT, s["in"] * scorer._CACHE_WRITE_1H_MULT) == (w["w5m"], w["w1h"])
+
+    def test_the_calibration_workflow_offers_it(self):
+        import yaml
+        flow = yaml.safe_load((ROOT / ".github" / "workflows" / "calibrate.yml").read_text(encoding="utf-8"))
+        inputs = (flow.get("on") or flow.get(True))["workflow_dispatch"]["inputs"]
+        assert S55 in inputs["scorer_model"]["description"]
+        assert "between_tools" in inputs["scorer_thinking"]["description"]

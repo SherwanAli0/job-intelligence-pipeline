@@ -9,9 +9,10 @@ judged before it decides which jobs you ever see.
 Two layers:
   FREE  - expect_dq cases go through scorer._hard_disqualify (deterministic,
           no API). Also run in CI by tests/test_golden.py on every push.
-  PAID  - expect_band cases go through the real Haiku scorer per track
-          (about a cent a run on Claude Haiku 5.5, about EUR 0.07 on Haiku
-          4.5). Manual only:  py -3.11 src/calibrate.py
+  PAID  - expect_band cases go through the real scorer per track (about
+          a cent a run on Claude Haiku 5.5, about EUR 0.07 on Haiku 4.5,
+          15 to 40 US cents on Claude Sonnet 5.5). Manual only:
+          py -3.11 src/calibrate.py
           or the 'Calibrate scorer' workflow_dispatch action, whose inputs set
           the scoring model, thinking and effort (JOBHUNTER_SCORER_MODEL,
           JOBHUNTER_SCORER_THINKING, JOBHUNTER_SCORER_EFFORT).

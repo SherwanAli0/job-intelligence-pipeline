@@ -1,26 +1,26 @@
 name: Calibrate scorer
 
 # Manual only - the LLM layer costs about a cent a run on Claude Haiku 5.5
-# (about EUR 0.07 on Haiku 4.5). Run it before merging any edit to the scoring
-# prompt in scorer.py, and compare band accuracy. The three inputs (2026-12-04)
-# choose the scoring model, its thinking and its effort for one run, so each
-# setting can be measured on a pushed branch; left empty, the scorer's own
-# defaults apply.
+# (about EUR 0.07 on Haiku 4.5, 15 to 40 US cents on Claude Sonnet 5.5). Run
+# it before merging any edit to the scoring prompt in scorer.py, and compare
+# band accuracy. The three inputs (2026-12-04) choose the scoring model, its
+# thinking and its effort for one run, so each setting can be measured on a
+# pushed branch; left empty, the scorer's own defaults apply.
 on:
   workflow_dispatch:
     inputs:
       scorer_model:
-        description: "Scoring model: empty for the default (claude-haiku-5-5), or claude-haiku-4-5-20251001"
+        description: "Scoring model: empty for the default (claude-haiku-5-5), or claude-sonnet-5-5, or claude-haiku-4-5-20251001"
         required: false
         default: ""
         type: string
       scorer_thinking:
-        description: "Thinking on Claude Haiku 5.5: empty for the default (adaptive), or disabled"
+        description: "Thinking on Claude Haiku 5.5 and Sonnet 5.5: empty for the default (adaptive), or disabled (sent as between_tools to Sonnet 5.5)"
         required: false
         default: ""
         type: string
       scorer_effort:
-        description: "Effort on Claude Haiku 5.5: empty for the default (low), or medium, high, xhigh, max"
+        description: "Effort on Claude Haiku 5.5 and Sonnet 5.5: empty for the default (low), or medium, high, xhigh, max"
         required: false
         default: ""
         type: string
