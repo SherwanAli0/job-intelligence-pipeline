@@ -246,21 +246,26 @@ class TestJobPages:
         monkeypatch.setattr(scrapers, "_enrich_jobspy_descriptions", spy)
         return pauses
 
-    def test_job_pages_never_ask_faster_than_the_search_requests_of_the_read(self, lane, monkeypatch,
-                                                                            tmp_path):
+    def test_after_a_refusal_job_pages_are_held_to_search_requests_at_the_slowest_pace(self, lane, monkeypatch,
+                                                                                       tmp_path):
         l, timed = self._one_list(lane, monkeypatch, tmp_path, cards=45)
         timed.refuse_search = lambda n: n == 2
         pauses = self._pauses(monkeypatch)
         l.run()
-        # 40 cards after five search requests that cost 4 + 60 + 6 + 6 s and the pause
-        # of 6 s after the fifth, still to come: 16.4 s each, and so is every job page
-        per_search = (4 + 60 + 6 + 6 + 6) / 5
-        assert pauses[:40] == pytest.approx([per_search] * 40)
-        assert pauses[40:] == [6.0] * 5             # the read is no faster than that already
-        assert len(timed.log) - 1 <= (timed.log[-1][0] - timed.log[0][0]) / min(pauses)
+        # 40 cards after five search requests (4 + 60 + 6 + 6 s so far, and the pause
+        # of 6 s after the fifth still to come). Once LinkedIn has refused, a request
+        # may cost no less than the slowest pace plus its share of the waits,
+        # 12 + 60 / 5 = 24 s: the five search requests and the first job page should
+        # have taken 6 x 24 s, so that page waits for what is missing, the rest 24 s.
+        per_request = scrapers._LI_PACE_MAX + 60 / 5
+        assert pauses[0] == pytest.approx(6 * per_request - (4 + 60 + 6 + 6 + 6))
+        assert pauses[1:40] == pytest.approx([per_request] * 39)
+        # the last five come after a sixth search request (now 12 + 60 / 6 = 22 s a
+        # request): the forty before them paid for four of them, the fifth waits for
+        # what is missing (51 x 22 - (88 + 62 + 39 x 24 + 4 x 6) = 12 s)
+        assert pauses[40:] == pytest.approx([6.0, 6.0, 6.0, 6.0, 12.0])
 
-    def test_while_a_list_is_behind_job_pages_are_held_to_the_slowest_pace_after_a_refusal(
-            self, lane, monkeypatch, tmp_path):
+    def test_while_a_list_has_hours_to_read_again_the_same_bound_holds(self, lane, monkeypatch, tmp_path):
         timed = Timed()
         timed.add("Werkstudent", NRW, 45, NOW - timedelta(hours=5, minutes=30), NOW - timedelta(minutes=10))
         timed.add("Werkstudent", NRW, 200, NOW - timedelta(hours=30), NOW - timedelta(hours=7), seed=2)

@@ -120,8 +120,9 @@ class TestTheJobTextsComeOneAtATime:
         pauses = [kw["linkedin_pause"] for kw in l.describe_settings]
         if share == "off":
             assert pauses[0] == 6.0                             # the first batch came after the refusal
-        else:                                                   # no less: what a search request cost
-            assert pauses[0] >= 6.0 and pauses[0] == pytest.approx((4.0 + 60 + 6.0) / 3)
+        else:       # no less: three search requests at the slowest pace with their wait, 12 + 60 / 3 s each
+            assert pauses[0] >= 6.0 and pauses[0] == pytest.approx(4 * (scrapers._LI_PACE_MAX + 60 / 3)
+                                                                   - (4.0 + 60 + 6.0))
 
     def test_the_texts_stop_when_the_lanes_time_is_up(self, lane, monkeypatch):
         l = lane(fake=FakeLinkedIn(Werkstudent__nrw=45))

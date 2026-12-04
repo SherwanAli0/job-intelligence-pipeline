@@ -890,9 +890,10 @@ more than seven days before, and the wanted-looking ads found only on LinkedIn f
   gave the keyword searches half of every read and dropped what a list did not reach without
   a word; with 17% refused the lists then kept 77% of their postings against 99%.)
 - **Job pages are asked like search pages** (4 December): one request each, the lane's
-  pause, after a refusal the lane's wait (60, 120, 240 s) and no quick second ask; and a job
-  page waits until the read's requests so far come no faster than its search requests did.
-  The version of 1 December sent about twice the requests of a read.
+  pause, after a refusal the lane's wait (60, 120, 240 s) and no quick second ask; and once
+  LinkedIn has refused in a read, a job page waits until the read's requests so far come no
+  faster than search requests at the slowest pace with that read's waits. The version of
+  1 December sent about twice the requests of a read.
 - **A keyword search cut short goes on in the next read**, since 4 December its newest results
   first; when they end before 200, the rest is read from one page before where it stopped to
   200 plus that many. Only then does it count as read; otherwise it waits behind the others.

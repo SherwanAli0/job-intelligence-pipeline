@@ -5060,10 +5060,6 @@ def scrape_linkedin(with_inbox: bool = True) -> list[dict]:
                  continued=bool(going_on))
     again = [a for a in (_li_again_plan(s, owed.get(s["key"]) or [], now, max(base, _LI_POOL_HOURS))
                          for s in plan if keep and s["pool"]) if a]
-    # A list that gave up hours it has not read again yet: the lists-first lane
-    # would be reading its growing window here, cards it has seen, and so asks
-    # few job pages; the job pages of this read are charged more (page_text).
-    behind = bool(again)
 
     started = _li_clock()
     seen_urls: set[str] = {r["url"] for r in waiting}
@@ -5094,18 +5090,19 @@ def scrape_linkedin(with_inbox: bool = True) -> list[dict]:
         rarely refused, made a read that finds more new cards send more
         requests a minute (a check of 4 December: twice the requests of a
         read). So a job page waits until the read's requests so far, this one
-        included, come no faster than its search requests did on average,
-        their pauses and waits included. While a list is behind (`behind`) the
-        lists-first lane re-reads cards it has seen and asks hardly any job
-        pages, and its pace grows faster (it sends more search requests in the
-        same time): once LinkedIn has refused in such a read, the search request
-        the job page is held to is one at the slowest pace with this read's
-        waits. Without refusals all of this is the lane's pause, as before.
-        False: the lane stops."""
+        included, come no faster than its search requests did on average. Once
+        LinkedIn has refused in the read, that is a search request at the
+        slowest pace plus the read's waits: the lists-first lane sends more
+        search requests in the same time, so its pace grows faster, and while
+        its lists are behind it re-reads cards it has seen and asks hardly any
+        job pages (simulations of 4 December: with the read's own average
+        instead, 17% refused and the lists behind, a read sent up to 209
+        requests against its 164). Without refusals all of this is the lane's
+        pause, as before. False: the lane stops."""
         nonlocal pace, streak, halt, clean, top
         while True:
             searches = max(1, counts["requests"])
-            if behind and (slept[1] or texts["refused"]):
+            if slept[1] or texts["refused"]:     # LinkedIn has refused in this read
                 per_request = _LI_PACE_MAX + slept[1] / searches
             else:
                 per_request = (slept[0] + pending[0]) / searches
