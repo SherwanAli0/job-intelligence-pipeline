@@ -203,7 +203,7 @@ the repository.
 | [handler.py](src/handler.py) / [storage.py](src/storage.py) | AWS entrypoint, S3 state and the overlap claim guard |
 | [secrets_loader.py](src/secrets_loader.py) / [metrics.py](src/metrics.py) | SSM secrets into the environment; optional CloudWatch metrics |
 | [robots.py](src/robots.py) / [robots_audit.py](src/robots_audit.py) | robots.txt rules every scraper request is checked against, and the audit that lists what they do not allow |
-| [tests/](tests/) | 3,337 offline tests (`pytest --collect-only -q`, 2026-12-02), run on every push to `main` and every pull request |
+| [tests/](tests/) | 3,812 offline tests (`pytest --collect-only -q`, 2026-12-04), run on every push to `main` and every pull request |
 | [data/](data/) | The two state files the rollback workflow commits: a snapshot from July 2026, production state lives in S3 |
 | [examples/](examples/) | Fictional profile file that shows the schema of the private one |
 | [aws/](aws/) | Task, schedule and IAM definitions, and `run-now.ps1` for a manual run |
@@ -1021,7 +1021,7 @@ What the fixes cannot do:
   by hand, most of them not wanted. A removed board that comes back is not checked by
   anything. The missed-run limit has to follow the schedule.
 
-Measured in tests: 855 new tests in nine files, each first run against the code before its
+Measured in tests: 1,330 new tests in ten files, each first run against the code before its
 change: [tests/test_fixes_1201_scoring.py](tests/test_fixes_1201_scoring.py) (73, 59 failed
 there), [tests/test_fixes_1201_cap_kinds.py](tests/test_fixes_1201_cap_kinds.py) (94, 56),
 [tests/test_fixes_1201_linkedin.py](tests/test_fixes_1201_linkedin.py) (76, 61),
@@ -1031,9 +1031,11 @@ there), [tests/test_fixes_1201_cap_kinds.py](tests/test_fixes_1201_cap_kinds.py)
 33), [tests/test_fixes_1201_combined.py](tests/test_fixes_1201_combined.py) (26, 10 on the
 branches merged without the last changes),
 [tests/test_fixes_1201_german_wordings.py](tests/test_fixes_1201_german_wordings.py) (44, 16)
-and [tests/test_fixes_1201_cap_agreement.py](tests/test_fixes_1201_cap_agreement.py) (213, 187).
-The tests that passed there guard what must not change. Six existing tests in five files
-were changed on purpose, each for a rule above. The figures from real ads come from the
+and [tests/test_fixes_1201_cap_agreement.py](tests/test_fixes_1201_cap_agreement.py) (213, 187),
+and for the fixes of 4 December [tests/test_fixes_1204_review.py](tests/test_fixes_1204_review.py)
+(475, 326). The tests that passed there guard what must not change. Seven existing tests in six
+files were changed on purpose, each for a rule above, and on 4 December three tests of the
+new files of 1 and 2 December for the rules of that day. The figures from real ads come from the
 saved state of the week, read again offline; no test asks the model or a job site. Not
 measured: a production run with these changes, and a calibration run of the final prompt
 and cap rule (the run of 2 December came before the cap rule above).
@@ -1104,7 +1106,7 @@ not been re-measured.
 
 | Figure | Value | Measured | Source |
 |---|---|---|---|
-| Offline tests | 3,337 collected, run in CI on every push | 2026-12-02 | `pytest --collect-only -q`, Python 3.11, `constraints.txt` |
+| Offline tests | 3,812 collected, run in CI on every push | 2026-12-04 | `pytest --collect-only -q`, Python 3.11, `constraints.txt` |
 | Configured company boards | 317 distinct slugs + 43 Workday tenants | 2026-12-02 | [config.py](src/config.py) |
 | Postings scraped per run | 8,589 to 9,019 before dedup, 7,415 to 7,776 after | 2026-07-19 and 07-20 (4 runs) | [run_stats.jsonl](data/run_stats.jsonl) |
 | Posting IDs in seen-state | 26,501 | 2026-07-20 snapshot | [seen_jobs.json](data/seen_jobs.json) |

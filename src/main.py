@@ -860,9 +860,11 @@ def _text_judged(j: dict) -> bool:
 
 
 def _copy_note(j: dict) -> dict:
-    """What the email row and the emailed memory keep of a merged copy."""
+    """What the email row and the emailed memory keep of a merged copy (the
+    title since 2026-12-04, for a town that only the title names)."""
     return {"id": j.get("id") or "", "key": _digest_key(j), "url": j.get("url") or "",
-            "source": j.get("source") or "", "location": j.get("location") or ""}
+            "source": j.get("source") or "", "location": j.get("location") or "",
+            "title": (j.get("title") or "")[:160]}
 
 
 def _merged_note(j: dict) -> dict:
@@ -917,14 +919,20 @@ def _merge_copies(kept: dict, group: list[dict], identity: bool = True) -> None:
             seen.add(mark)
             also.append(e)
     kept["_also"] = also
-    # One role at several sites: the other places, for the email row.
-    here = _place_keys(kept.get("location") or "")
+    # One role at several sites: the other places, for the email row. The
+    # towns a title ends with count too (2026-12-04): Fever's "Event
+    # Coordinator - <town>" ads all said "Remote, Germany" and became one row
+    # with no word about the other towns.
+    here = _named_places(str(kept.get("title") or ""), str(kept.get("location") or ""))
     places = []
     for e in also:
-        loc = str(e.get("location") or "")
-        keys = _place_keys(loc)
-        # The town as written: "Nordrhein-Westfalen, Münster" -> "Münster".
+        loc, title = str(e.get("location") or ""), str(e.get("title") or "")
+        keys = _named_places(title, loc)
+        # The town as written: "Nordrhein-Westfalen, Münster" -> "Münster";
+        # from the title when the place names none.
         name = next((p.strip() for p in loc.split(",") if _place_keys(p)), "")
+        if not name and _title_towns(title, loc):
+            name = _RE_TITLE_TAIL_TEXT.split(title)[-1].strip(" ()")
         if keys and not keys & here and name and name not in places:
             places.append(name)
             here = here | keys
@@ -1896,8 +1904,12 @@ def _german_demand_words(body: str) -> str:
         import scorer
         own = scorer._candidate_german_rank()
         rank, wording = evidence.required_level(body, "german")
+        # The level is the code's reading when the words state none ("sehr gute
+        # Ausdrucksfähigkeit ... (Deutsch und Englisch)" reads as C1): the note
+        # says so (2026-12-04).
         if rank > own and wording:
-            return f'German {_CEFR.get(rank, "above B1")} demanded: "{wording}"'
+            return (f'German {_CEFR.get(rank, "above B1")} demanded: "{wording}"'
+                    + ("" if re.search(r"\b[abc][12]\b", wording, re.I) else _READ_LEVEL))
         hit = scorer._german_demand_hit(body)
         if hit is None:
             return ""
@@ -1910,11 +1922,15 @@ def _german_demand_words(body: str) -> str:
         hi = cut if hi < len(body) and cut != -1 else hi
         quote = " ".join(body[lo:hi].split())
         if level and level[0] in _CEFR:
-            return f'German {_CEFR[level[0]]} demanded: "{quote}"'
+            return (f'German {_CEFR[level[0]]} demanded: "{quote}"'
+                    + ("" if re.search(r"\b[abc][12]\b", phrase, re.I) else _READ_LEVEL))
         return f'German demanded, no level stated: "{quote}"'
     except Exception:
         pass
     return ""
+
+
+_READ_LEVEL = " (level read from the words)"     # the audit note is cut at 200 characters
 
 
 # -- Werkstudent mode: student roles only, commutable from Bonn or DE-remote --
@@ -3294,8 +3310,9 @@ def _ever_shown_keys() -> set[str]:
     keys: set[str] = set()
     for rec in _ever_shown_records():
         # also_keys: the copies of the job merged into the emailed one (2026-12-01).
+        # Text only: a line whose key was a number stopped the run (2026-12-04).
         for k in [rec.get("key")] + _str_list(rec.get("also_keys")):
-            if k:
+            if k and isinstance(k, str):
                 keys.add(k)
     return keys
 
@@ -3307,7 +3324,7 @@ def _ever_shown_url_hashes() -> set[str]:
     out: set[str] = set()
     for rec in _ever_shown_records():
         for h in [rec.get("url_hash")] + _str_list(rec.get("also_url_hashes")):
-            if h:
+            if h and isinstance(h, str):
                 out.add(h)
     return out
 

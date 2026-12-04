@@ -1,8 +1,20 @@
-"""Findings of the independent check of 4 December 2026 on the fixes of 1 and 2 December.
+"""Findings of the independent checks of 4 December 2026 on the fixes of 1 and 2 December.
 
 1. Two different jobs of one employer whose German and English titles were one
    word apart were merged as language versions, and one of them was marked seen
    without a verdict, an audit row or a link.
+2. A reason that names a cap and sets it aside was read as saying the cap
+   applied, and a 72 with that cap in the cap field became 35.
+3. A German demand above the candidate's level was missed when a plus said of
+   something else stood on its line.
+4. A job the model left without a score was kept as an id only: when its source
+   did not list it again it was never judged and never named.
+5. A role emailed for one town blocked the same title in every other town, for
+   good and without a word.
+6. Smaller findings: a score that is no whole number stopped the run, a number
+   as a key of the emailed log stopped it too, old fields went into the email
+   unescaped, towns named only in titles were not said, a level read from the
+   words was given as the ad's.
 
 No test asks the model or a job site: storage is held in memory and the model
 is a fake.
@@ -1037,3 +1049,96 @@ class TestARecordWithoutAPlaceBlocksWhatMainBlocks:
         respelled = _job("Werkstudent Data", "X", "Köln, Germany", "indeed", "r", DE)
         through, drops = emailed_filter([_old_record(x, "2026-08-02T08:00:00+00:00")], [respelled])
         assert "r" in through
+
+
+# -- 6. smaller findings ----------------------------------------------------------------------------
+class TestAScoreThatIsNoWholeNumber:
+    """It stopped the run further on; it now counts as left out (asked again,
+    then retried), "72" and 72.0 read as 72, and a score is held to 0..100."""
+
+    @pytest.fixture
+    def judge(self, monkeypatch):
+        import scorer
+        for key in list(scorer.SCORE_CHECKS):
+            monkeypatch.setitem(scorer.SCORE_CHECKS, key, 0)
+        monkeypatch.setattr(scorer.time, "sleep", lambda s: None)
+        monkeypatch.delenv("DISABLE_BATCH_API", raising=False)
+
+        def run(score):
+            entry = {"index": 0, "reason": "Tier 1 match"}
+            if score != "MISSING":
+                entry["score"] = score
+            calls = []
+
+            class _M:
+                @staticmethod
+                def create(**kw):
+                    calls.append(kw)
+                    return NS(content=[NS(type="text", text=json.dumps({"scores": [entry]}))],
+                              stop_reason="end_turn", usage=None)
+            monkeypatch.setattr(scorer, "client", NS(messages=_M()))
+            j = _job("Working Student Data Science", id="s1")
+            out = scorer.score_jobs([j])
+            return out[0]
+        run.scorer = scorer
+        return run
+
+    @pytest.mark.parametrize("score", [None, 72.5, [72], True, "MISSING", "seventy", {"v": 72}])
+    def test_it_counts_as_left_out(self, judge, score):
+        j = judge(score)
+        assert j["reason"].startswith(judge.scorer.SCORER_FAILED_PREFIX)
+
+    @pytest.mark.parametrize("score,shown", [("72", 72), (72.0, 72), (150, 100), (-5, 0), (0, 0), (100, 100)])
+    def test_a_number_is_read_and_held_to_the_scale(self, judge, score, shown):
+        assert judge(score)["score"] == shown
+
+
+class TestAnEmailedLogLineOfTheWrongShape:
+    def test_a_key_that_is_a_number_does_not_stop_the_run(self, monkeypatch):
+        lines = [json.dumps({"key": 5, "url_hash": 7}), json.dumps({"key": "a::b", "url_hash": "h"})]
+        monkeypatch.setattr(main.storage, "read_text", lambda name: "\n".join(lines) + "\n")
+        assert main._ever_shown_keys() == {"a::b"}
+        assert main._ever_shown_url_hashes() == {"h"}
+
+
+class TestEveryValueInTheEmailIsEscaped:
+    X = '<script>alert(1)</script>"><img src=x onerror=1>'
+
+    def test_the_old_fields_of_a_row_and_the_run_notes(self):
+        j = _scored(_job(self.X, self.X, self.X, "linkedin", "x"), 70, salary=self.X, contact=self.X,
+                    missing_keywords=[self.X], cv_hint=self.X, app_kit=[{"q": self.X, "a": self.X}])
+        j["reason"] = self.X
+        html = notifier._build_html([j], notes=[self.X])
+        assert "<script>" not in html and "<img src=x" not in html
+
+    def test_a_link_that_is_not_http_is_no_link(self):
+        j = _scored(_job("Working Student Data", "Acme", BONN, "linkedin", "x"), 70, url="javascript:alert(1)")
+        by_hand = [dict(_job("Werkstudent KI", "DLR", BONN, "DLR", "b"), url="javascript:alert(2)")]
+        html = notifier._build_html([j], by_hand=by_hand)
+        assert "javascript:" not in html
+        assert "Working Student Data" in html and "Werkstudent KI" in html
+
+    def test_an_ampersand_still_reads_as_one(self):
+        j = _scored(_job("Working Student AI & Data", "Acme", BONN, "linkedin", "x"), 70)
+        assert "Working Student AI &amp; Data" in notifier._build_html([j])
+
+
+class TestTownsThatOnlyTheTitleNames:
+    def test_one_role_in_several_towns_says_where_else(self):
+        rows = [_job(f"Event Coordinator - {town}", "Fever", "Remote, Germany", "linkedin", f"f{n}", EN)
+                for n, town in enumerate(("Berlin", "Hamburg", "München"))]
+        (kept,) = main._dedup_cross_source(rows)
+        others = {"Berlin", "Hamburg", "München"} - {kept["title"].split(" - ")[1]}
+        assert set(kept["_also_places"]) == others
+        rec = main._shown_record(_scored(kept, 70), "top", "2026-12-04T09:45:00+00:00")
+        assert set(rec["also_places"]) == others
+
+
+class TestTheEnglishFilterNoteSaysWhenTheLevelIsRead:
+    def test_a_wording_without_a_level(self):
+        note = main._german_demand_words("Dein Profil: Python und SQL. Sehr gute Deutschkenntnisse in Wort und Schrift.")
+        assert note.startswith('German C1 demanded: "') and note.endswith("(level read from the words)")
+
+    def test_a_wording_with_its_level(self):
+        note = main._german_demand_words("Dein Profil: Python und SQL. Deutschkenntnisse auf C1-Niveau.")
+        assert note.startswith('German C1 demanded: "') and "read from the words" not in note

@@ -1899,6 +1899,21 @@ def _check_cap(j: dict, score, reason: str, cap, kind=None, uncapped=None):
     return score
 
 
+def _whole_score(value):
+    """The score of an answer entry as a whole number from 0 to 100, or None
+    when it is none: missing, null, true or false, a fraction, a list, text
+    that is no number."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, float) and value.is_integer():
+        value = int(value)
+    elif isinstance(value, str) and re.fullmatch(r"\s*\d{1,3}\s*", value):
+        value = int(value)
+    if not isinstance(value, int):
+        return None
+    return max(0, min(100, value))
+
+
 def _apply_scores(batch: list[dict], raw: str) -> set:
     """Parse a scoring response (structured output or legacy fenced JSON) and
     write score/reason/tailoring fields onto the batch in place. Returns the
@@ -1918,6 +1933,14 @@ def _apply_scores(batch: list[dict], raw: str) -> set:
         idx = item.get("index") if isinstance(item, dict) else None
         if not _is_int(idx) or not 0 <= idx < len(batch):
             continue
+        # A score that is no whole number stopped the run further on (a sum, a
+        # sort, a "%3d" in the log); a missing one counted as 0 and true as 1.
+        # Such an entry now counts as left out, so the job is asked again and
+        # then retried; 72.0 and "72" read as 72, and a score is held to 0..100
+        # (2026-12-04).
+        score = _whole_score(item.get("score"))
+        if score is None:
+            continue
         j = batch[idx]
         reason = item.get("reason")
         if not isinstance(reason, str) or not reason.strip():
@@ -1926,7 +1949,7 @@ def _apply_scores(batch: list[dict], raw: str) -> set:
             reason = "(no reason given)"
         for key in ("cap", "_score_before_cap", "cap_kind", "uncapped_score", "cap_refused"):
             j.pop(key, None)                # a new verdict replaces an earlier one whole
-        j["score"] = _check_cap(j, item.get("score", 0), reason, item.get("cap"),
+        j["score"] = _check_cap(j, score, reason, item.get("cap"),
                                 item.get("cap_kind"), item.get("uncapped_score"))
         if j.get("cap_refused") and "_score_before_cap" in j:
             kind = "German" if j["cap_kind"] == "german" else j["cap_kind"]
