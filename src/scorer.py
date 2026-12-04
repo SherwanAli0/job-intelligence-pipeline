@@ -795,6 +795,11 @@ def _phrase_hit_stands(d_low: str, text, start: int, end: int, phrase: str, cand
         demands = evidence.language_demands(near)
         if any(d["lang"] == "german" and not d["soft"] and d["rank"] > candidate for d in demands):
             return True
+        # German's level as a plus counts only when the plus is German's own
+        # ("English is a plus - C1 level German" demands C1; 2026-12-04).
+        if (any(d["lang"] == "german" and d["soft"] and d["label"] == level and d["rank"] > candidate
+                for d in demands) and evidence.mentions_of(near) == 1 and not _plus_is_germans(near)):
+            return True
         # The reader gives the level to a language: English's, or German's as a plus.
         return not any(d["label"] == level for d in demands)
     soft = _RE_SOFT_RIGHT_BEHIND.match(src, end)
@@ -805,9 +810,139 @@ def _phrase_hit_stands(d_low: str, text, start: int, end: int, phrase: str, cand
     demands = [d for d in evidence.language_demands(near) if d["lang"] == "german"]
     if not demands or any(not d["soft"] and d["rank"] > candidate for d in demands):
         return True
+    if _level_borrowed(near, candidate, demands):
+        return True
     # Every reading is a plus or at most the candidate's level. Without capital letters a
     # "plus" may be the heading of the next item, so only the level counts then.
-    return not spelled and any(d["soft"] for d in demands)
+    if not spelled:
+        return any(d["soft"] for d in demands)
+    # A plus for a level above the candidate's counts only when it is German's
+    # own (2026-12-04, _plus_is_germans).
+    return any(d["soft"] and d["rank"] > candidate for d in demands) and not _plus_is_germans(near)
+
+
+# A plus belongs to the demand it is said of (2026-12-04). The level reader
+# calls a German demand soft when a softener stands anywhere in its comma
+# clause, also when it is said of another language or another item, so the
+# reading above lost demands that the phrase list alone had kept: "Fluent
+# German required (English is a plus)", "Fluent German and English is a plus",
+# "Sehr gute Deutschkenntnisse | Englischkenntnisse wünschenswert", "English is
+# a plus - C1 level German" (656 of 10,206 lines written for the check of 4
+# December 2026). A plus now counts for German only when it is tied to German
+# in German's own clause: behind it with nothing but the words of the demand
+# in between ("German native-level skills are highly welcome", "German (B2) is
+# a plus", "Fluent German - a plus"), or with another language that shares it
+# ("Deutsch- und Englischkenntnisse sind von Vorteil", "German and English
+# skills are a plus"); in front, opening the clause ("Idealerweise sehr gute
+# Deutschkenntnisse") or leading into German ("... und idealerweise sehr gute
+# Deutschkenntnisse"); or the reader's other signs: a denial in front, German
+# or English, a "Nice to have" heading above.
+_TIE_WORDS = frozenset("""
+is are ist sind was were war waren ware would be been being will also auch zwar very highly most strongly really
+sehr gern gerne definitely considered as als a an ein eine einen einem language languages sprache sprachen skill
+skills knowledge kenntnisse sprachkenntnisse level niveau native fluent fluency proficient proficiency written
+spoken verbal oral writing speaking wort schrift schriftlich mundlich minimum mindestens min at least in both
+beide beiden strong big great huge definite real clear nice additional further distinct gross grosse grosses
+grosser grossen absolute absolutely certainly business professional good gut gute guten gutes guter excellent
+advanced working full near mother tongue
+""".split())
+_RE_TIE_LEVEL = re.compile(r"^(?:[abc][12]|" + evidence._DEMAND_LEVEL_ALT + r")$")
+_RE_TIE_TOKEN = re.compile(r"[a-z0-9]+")
+_RE_TIE_COORD = re.compile(r"^(?:und|and|oder|or|sowie)$")
+_RE_TIE_BREAK = re.compile(r"[.;!?\n]")
+_RE_TIE_CLAUSE = re.compile(r"[.;!?\n,|()\[\]]|\s[-–—]\s")
+# Softeners that point to what follows: an adverb, or a heading with a colon.
+_RE_TIE_AHEAD = re.compile(
+    r"(?:\b(?:idealerweise|im idealfall|ideally|vorzugsweise|preferably|gerne?|optionally)\b"
+    r"|(?:" + evidence._SOFT + r")\s*:)")
+
+
+def _tie_word(w: str) -> bool:
+    return w in _TIE_WORDS or bool(_RE_TIE_LEVEL.match(w))
+
+
+# A level belongs to the language it is said of, too: the reader lets German
+# share the level of the language behind it across a spaced dash as across the
+# hyphen of "Deutsch- und Englischkenntnisse", so "Fluent German - English B1
+# is enough" read as German at B1 (2026-12-04). Read on German's own clause
+# (up to " - " or "|"), a demand above the candidate's level stands. Brackets
+# stay part of the clause: "Very good German skills (minimum B1)" is B1.
+_RE_LEVEL_CLAUSE = re.compile(r"[.;!?\n|]|\s[-–—]\s")
+
+
+def _level_borrowed(near: str, candidate: int, demands: list) -> bool:
+    """`demands`: the reader's German demands on all of `near`."""
+    t = evidence._demand_text(near)
+    hits = [m for m in evidence._RE_DEMAND_MENTION.finditer(t) if evidence._DEMAND_FORMS[m.group(1)] == "german"]
+    if len(hits) != 1:
+        return False
+    m = hits[0]
+    start = max([0] + [c.end() for c in _RE_LEVEL_CLAUSE.finditer(t, 0, m.start())])
+    stop = next((c.start() for c in _RE_LEVEL_CLAUSE.finditer(t, m.end())), len(t))
+    if (start, stop) == (0, len(t)):
+        return False                    # nothing to cut: the reading above stands
+    own = [d for d in evidence.language_demands(t[start:stop]) if d["lang"] == "german"]
+    if any(not d["soft"] and d["rank"] > candidate for d in own):
+        return True
+    # German's own clause names no level and the one read for it is another
+    # language's: the hit's own words are the demand ("Proficiency in German -
+    # English B1 is enough").
+    return not own and any(evidence._DEMAND_FORMS.get(w.group(1)) not in (None, "german")
+                           for d in demands for w in evidence._RE_DEMAND_MENTION.finditer(d["quote"]))
+
+
+def _plus_is_germans(near: str) -> bool:
+    """Is the plus the level reader read for the German named once in `near`
+    German's own? See the comment above."""
+    t = evidence._demand_text(near)
+    hits = [m for m in evidence._RE_DEMAND_MENTION.finditer(t) if evidence._DEMAND_FORMS[m.group(1)] == "german"]
+    if len(hits) != 1:
+        return True                     # the reader's verdict stands where German is not named once
+    m = hits[0]
+    if evidence.german_or_english(t, m.start(), m.end()) or evidence._under_soft_heading(t, m.start()):
+        return True
+    floor = max([0] + [b.end() for b in _RE_TIE_BREAK.finditer(t, 0, m.start())])
+    comma = t.rfind(",", floor, m.start())
+    if evidence._RE_NEGATED.search(t[(comma + 1) if comma != -1 else floor:m.start()]):
+        return True                     # "keine fliessenden Deutschkenntnisse"
+    # In front, in German's own clause.
+    clause_start = max([0] + [c.end() for c in _RE_TIE_CLAUSE.finditer(t, 0, m.start())])
+    front = t[clause_start:m.start()]
+    if evidence._RE_SOFT_START.search(front):
+        return True
+    segment = evidence._RE_COORD_SPLIT.split(front)[-1]
+    for soft in _RE_TIE_AHEAD.finditer(segment):
+        if all(_tie_word(w) for w in _RE_TIE_TOKEN.findall(segment[soft.end():])):
+            return True
+    # Behind: the first softener on German's line, joined to German by nothing
+    # but the words of the demand or a language that shares the plus.
+    line_end = t.find("\n", m.end())
+    line_end = len(t) if line_end == -1 else line_end
+    soft = evidence._RE_SOFT_BEHIND.search(t, m.end(), line_end)
+    if not soft or _RE_TIE_BREAK.search(t, m.end(), soft.start()) or re.match(r"\s*:", t[soft.end():]):
+        return False
+    gap = t[m.end():soft.start()]
+    words = _RE_TIE_TOKEN.findall(gap)
+    other = [i for i, w in enumerate(words) if w in evidence._DEMAND_FORMS and evidence._DEMAND_FORMS[w] != "german"]
+    if not other:
+        return all(_tie_word(w) or (_RE_TIE_COORD.match(w) and 0 < i < len(words) - 1
+                                    and _tie_word(words[i - 1]) and _tie_word(words[i + 1]))
+                   for i, w in enumerate(words))
+    # Another language between German and the plus shares it only as one
+    # group: "Deutsch- und Englischkenntnisse", "Deutsch/Englisch", "Deutsch
+    # und Englischkenntnisse", "German and English skills are a plus"; never
+    # with "is": "Fluent German and English is a plus" is English's plus.
+    k = other[0]
+    if len(other) > 1 or not (k == 1 and _RE_TIE_COORD.match(words[0]) or k == 0 and "/" in gap.split(words[0])[0]):
+        return False
+    rest = words[k + 1:]
+    if any(w in ("is", "ist", "was", "war") for w in rest) or not all(_tie_word(w) for w in rest):
+        return False
+    hyphen = bool(re.match(r"\s*-", gap)) or k == 0
+    fused = m.group(1) == "deutsch" and words[k].endswith("kenntnisse")
+    plural = any(w in ("are", "sind", "were", "waren") for w in rest)
+    shared_noun = bool(rest) and rest[0] in ("skills", "kenntnisse", "knowledge", "language", "sprachkenntnisse")
+    return hyphen or fused or plural or shared_noun
 
 
 def _candidate_german_rank() -> int:

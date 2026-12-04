@@ -532,3 +532,128 @@ class TestACapTheReasonSetsAsideKeepsTheScore:
         reason = ("CAP AT 20 also applies: role restricts to Maschinenbau/Mechatronik/Informatik, and the candidate "
                   "is Computer Engineering (B.Sc.) — 'oder vergleichbar' likely covers him, but JD shows no evidence")
         assert 20 not in scoring._caps_named_in_words(reason)
+
+
+# -- 3. a plus said of something else -----------------------------------------------------------------
+# A softener softens only the demand it is said of: the same language, the same
+# clause. Lines as one requirement of an English ad, the candidate's German at B1.
+PRE = ("We are looking for a working student in data science. You will build pipelines with Python.\n"
+       "Requirements:\n- Python and SQL\n- ")
+SUF = "\n- Enrolled student\nWe offer flexible hours."
+
+
+@pytest.fixture
+def german(monkeypatch):
+    import scorer
+    for name in ("JOBHUNTER_GERMAN_PHRASES", "JOBHUNTER_GERMAN_WORDINGS"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setitem(scorer.CANDIDATE_FACTS, "german_level", "B1")
+
+    def demand(line):
+        text = PRE + line + SUF
+        return bool(scorer._requires_fluent_german(text.lower(), text))
+    demand.scorer = scorer
+    return demand
+
+
+# The lists of the check's constructed lines (27 German demands, 21 other clauses, 9 joins).
+HARD_DE = ["Fluent German", "Fluent German required", "German C1", "German (C1) required", "German at C2 level",
+           "Native German speaker", "Very good German skills", "Good German skills", "German B2",
+           "Very good German skills (minimum B2)", "German (min. C1)", "Business fluent German", "Proficiency in German",
+           "Excellent German", "C1 level German", "German skills at B2 level", "Fließende Deutschkenntnisse",
+           "Sehr gute Deutschkenntnisse", "Gute Deutschkenntnisse", "Deutsch C1", "Deutsch (C1)",
+           "Deutschkenntnisse auf C1-Niveau", "Verhandlungssichere Deutschkenntnisse", "Deutsch mindestens B2",
+           "Muttersprache Deutsch", "Deutsch fließend in Wort und Schrift", "Sehr gute Deutschkenntnisse (mindestens C1)"]
+OTHER_PLUS = ["English is a plus", "Spanish desirable", "English optional", "SAP knowledge is a plus",
+              "experience with Tableau is desirable", "a driving licence is an advantage",
+              "Englischkenntnisse wünschenswert", "Französisch ist ein Plus", "Erfahrung mit Power BI wünschenswert",
+              "Preferred Qualifications: SAP", "Wünschenswert: SAP", "Idealerweise Erfahrung mit SQL"]
+JOINS = [", ", "; ", ". ", "\n- ", " - ", " and ", " (", " | ", " "]
+# A heading or an adverb that opens the clause covers what follows it in that
+# clause: "Wünschenswert: SAP and Business fluent German" asks for German as a
+# wish. Read soft on purpose (the check counted such lines as demands).
+OPENS_THE_CLAUSE = ("Preferred Qualifications: SAP", "Wünschenswert: SAP", "Idealerweise Erfahrung mit SQL")
+
+
+class TestAPlusSaidOfSomethingElse:
+    def test_the_checks_lines_keep_every_phrase_list_demand(self, german):
+        scorer = german.scorer
+        missed, n = [], 0
+        for a in HARD_DE:
+            alone = PRE + a + SUF
+            if scorer._german_demand_hit(alone.lower(), alone) is None:
+                continue                # read by the level reader alone: not this rule
+            for b in OTHER_PLUS:
+                for join in JOINS:
+                    close = ")" if join == " (" else ""
+                    for line in (a + join + b + close, b + join + a + close):
+                        if line.startswith(b) and join in (" and ", " ") and b in OPENS_THE_CLAUSE:
+                            continue
+                        n += 1
+                        if not german(line):
+                            missed.append(line)
+        assert n > 3000 and missed == []
+
+    @pytest.mark.parametrize("line", [
+        "Fluent German required (English is a plus)",
+        "Fluent German and English is a plus",
+        "Fluent German required - SAP knowledge is a plus",
+        "Native German speaker (Spanish desirable)",
+        "German C1 | English optional",
+        "Very good German skills (minimum B2) and experience with Tableau is desirable",
+        "Sehr gute Deutschkenntnisse | Englischkenntnisse wünschenswert",
+        "Verhandlungssichere Deutschkenntnisse - Erfahrung mit Power BI wünschenswert",
+        "Gute Deutschkenntnisse (a driving licence is an advantage)",
+        "Fluent German English is a plus",
+        "English is a plus - C1 level German",
+        "English is a plus - Business fluent German",
+        "Fluent German and English optional",
+        "Fluent German and Englischkenntnisse wünschenswert",
+    ])
+    def test_the_checks_examples_are_demands(self, german, line):
+        assert german(line)
+
+    @pytest.mark.parametrize("line", [
+        "Fluent German - English B1 is enough",
+        "Business fluent German - English (B1)",
+        "Sehr gute Deutschkenntnisse - Englisch B1",
+        "Native German speaker | English B1 is enough",
+        "Proficiency in German - English B1 is enough",
+    ])
+    def test_the_level_of_another_language_behind_a_dash_is_not_germans(self, german, line):
+        assert german(line)
+
+    @pytest.mark.parametrize("line", [
+        # the five soft wordings of the week to 1 December
+        "German native-level skills are highly welcome",
+        "Fluency in German desirable",
+        "Very good German skills (minimum B1)",
+        "Fluent English required (minimum C1 level). German language skills are a plus",
+        # a plus that is German's own
+        "German and English skills are a plus",
+        "Sehr gute Deutsch- und Englischkenntnisse wünschenswert",
+        "Deutsch und Englischkenntnisse wünschenswert",
+        "Fluent German (C1) is a plus",
+        "German native-level skills would be an asset",
+        "Business fluent German is a strong plus",
+        "Fluent German - a plus",
+        "Ideally fluent German",
+        "Plus: fluent German",
+        "Idealerweise sehr gute Deutschkenntnisse",
+        "Erfahrung mit SQL und idealerweise sehr gute Deutschkenntnisse",
+        "German or English at C1 level",
+        "No fluent German required",
+        # a heading or adverb that opens the clause covers what follows
+        "Wünschenswert: SAP and Business fluent German",
+        "Idealerweise Erfahrung mit SQL and C1 level German",
+    ])
+    def test_a_plus_that_is_germans_own_stays_soft(self, german, line):
+        assert not german(line)
+
+    @pytest.mark.parametrize("line", [
+        "German is a plus - Fluent English required", "Deutsch von Vorteil | Sehr gute Englischkenntnisse",
+        "German skills desirable (English C1)", "Deutschkenntnisse wünschenswert - Englisch C1",
+        "German is optional and Excellent English", "Fluent English required (German welcome)",
+    ])
+    def test_a_soft_german_next_to_another_languages_demand_stays_soft(self, german, line):
+        assert not german(line)
