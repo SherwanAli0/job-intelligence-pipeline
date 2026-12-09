@@ -205,7 +205,7 @@ the repository.
 | [handler.py](src/handler.py) / [storage.py](src/storage.py) | AWS entrypoint, S3 state and the overlap claim guard |
 | [secrets_loader.py](src/secrets_loader.py) / [metrics.py](src/metrics.py) | SSM secrets into the environment; optional CloudWatch metrics |
 | [robots.py](src/robots.py) / [robots_audit.py](src/robots_audit.py) | robots.txt rules every scraper request is checked against, and the audit that lists what they do not allow |
-| [tests/](tests/) | 4,305 offline tests (`pytest --collect-only -q`, 2026-12-09), run on every push to `main` and every pull request |
+| [tests/](tests/) | 4,355 offline tests (`pytest --collect-only -q`, 2026-12-10), run on every push to `main` and every pull request |
 | [data/](data/) | The two state files the rollback workflow commits: a snapshot from July 2026, production state lives in S3 |
 | [examples/](examples/) | Fictional profile file that shows the schema of the private one |
 | [aws/](aws/) | Task, schedule and IAM definitions, and `run-now.ps1` for a manual run |
@@ -1282,15 +1282,66 @@ the sections of 2 and 4 December above (the sentences that say "since 4 December
   the robots guard's answer when robots.txt disallows the address or cannot be reached,
   leaves the employer alone at once; it used to end only that search, and every further
   search met the same answer. The later text fetch no longer asks a refused page again two
-  seconds later, and it asks nothing more of a host that refused in the run (LinkedIn
-  included, also for 403 and 999) or of a Workday employer that refused the reader; a 500
-  keeps its one paced second ask. An ad
+  seconds later, and it asks nothing of a Workday employer that refused the reader; a 500
+  keeps its one paced second ask. (This fix first had it ask nothing more of any host that
+  refused in the run; the last part of the day below waits such a host out instead.) An ad
   without text kept its retry count only when it failed in that very run, so a run that left
   Workday out (four of five two-hourly runs) erased every Workday entry, and 159 Workday ads
   came back more than three times. An entry now keeps its count when its source was left
   out, when its employer's list did not answer or was cut short, or when its site refused so
   that its page was not asked, for up to 14 days (`body_retry_from.json` says where each
   entry comes from); the three attempts still end every ad whose page was asked.
+
+**The last part of 9 December: refusals waited out, rows without text kept**
+
+- **The later text fetch waits a refusing host out** ([scrapers.py](src/scrapers.py)). Left
+  alone after its first refusal, a host had none of its other pages asked there: on the task
+  logs of 4 to 9 December that would have left about 197 of the 258 LinkedIn pages LinkedIn
+  answered in the text fetch unasked, and those ads came back only if a scrape listed them
+  again, which LinkedIn ads rarely do. Now a host that refuses (429, 451 or 503; LinkedIn also
+  403 and 999) is asked nothing for 60 seconds after its first refusal, 120 after its second
+  and 240 after its third (the LinkedIn lane's waits; a longer Retry-After counts, up to 240).
+  The refused page goes to the end of that host's queue, and the pages of other hosts go on
+  meanwhile. The fourth refusal, a waiting budget of 480 seconds spent with nothing else to
+  ask, or the text fetch's limit of 900 seconds leaves the host alone for the run, and a
+  Workday employer that refused the reader is still not asked (its ads come back with the
+  next list). LinkedIn pages go one at a time at the pace the lane ended with (12 seconds in
+  every run of those days; slower after a refusal, never under 3), where they went two at a
+  time half a second apart. No page is asked more often than before: twice at most, and never
+  with more requests than the old fetch sent for it (that fetch asked a refused page again two
+  seconds later and a LinkedIn page again a second after an empty answer); a refused page is
+  never asked again at once. Why these limits: the runs of 4 to 9 December took 43 minutes at
+  most, the LinkedIn lane 40 of them and the filters with the text fetch about two, so even a
+  text fetch at its limit ends a run about an hour before the next two-hourly slot; 480
+  seconds lets one host wait out all three pauses and one more host its first.
+- **No caller asks a refused page again at once** ([scrapers.py](src/scrapers.py)). JobSpy's
+  Indeed pages, the Brave and DuckDuckGo page reads, the web search's page reads and the
+  LinkedIn guest search asked a refused page again two seconds later, and a refused XING page
+  was read a second time at once. Such a page is now left for later: the later text fetch asks
+  it under the rules above, and a row still without text is kept (next point). A 500, 502 or
+  504 keeps its one paced second ask.
+- **Rows without their ad text are kept** ([main.py](src/main.py),
+  [notifier.py](src/notifier.py)). A row whose text could not be fetched (refused, failed, out
+  of time, or never asked) was kept as an id only and came back only when a source listed it
+  again. A row that has passed every check that does not need the text (the filters before
+  the English filter, which drops it for lack of text) is now kept whole in
+  `body_retry_jobs.json` beside `body_retry.json`, like the rows of jobs without a score. The
+  next runs add it after the source counts, so it counts neither as its source delivering nor
+  in the dead-source checks, and before the merge of copies, so a copy listed again joins it;
+  their text fetch asks its page again, also in a run that leaves its source out. Once it has
+  its text it goes through every filter and to the model like any row; a row is never scored
+  without its text. When its attempts end (three failed asks, or for a page its site would not
+  answer, the 14 days of the Workday fix) it goes to the email's list to check by hand, at the
+  top, with its link and the note "Its ad text could not be fetched, so it has no score", and
+  is marked seen once listed; rows past the list's 15 places stay kept for the next email. The
+  email warns when more than five rows go by hand in one run. A run's statistics count them
+  under `text_retry`: kept rows back in the run and how many got their text, rows kept, rows
+  listed by hand, rows kept as ids only, and what the text fetch waited for and left. The file
+  is read and written through [storage.py](src/storage.py) like every state file, under the
+  state prefix in S3, and ignored by git for a local run. There is no list of state files to
+  extend: each file is read and saved under its own name, and the files added on 4 and 9 December
+  (`score_retry_jobs.json`, `body_retry_from.json`, `web_search_budget.json`,
+  `source_reads.json`) are handled the same way.
 
 **Where the parts meet.** On 4 December the list to check by hand got the note "Same role
 emailed before for another site" that scored rows show. On 9 December: a job kept for a
@@ -1318,7 +1369,12 @@ one; and no email warning for ads that wait for their text.
 | `JOBHUNTER_SCORE_RETRY_TEXT` | `off`: a kept job listed again without the ad's text goes on without it | on |
 | `JOBHUNTER_OTHER_SITE` | `off`: a role emailed for one town blocks the same title in every other town again | on |
 | `JOBHUNTER_WORKDAY_LINK_SITE` | `off`: the old Workday links (without the site; the older source with `/job/` twice) | on |
-| `JOBHUNTER_REFUSALS_LEFT_ALONE` | `off`: single Workday ads asked after a refusal, a 451 ends only that search, and the later text fetch asks a refused page again after 2 s and goes on asking a host that refused | on |
+| `JOBHUNTER_REFUSALS_LEFT_ALONE` | `off`: single Workday ads asked after a refusal, a 451 ends only that search, and the later text fetch and every other page read ask a refused page again after 2 s and go on asking a host that refused (the next two switches then do nothing) | on |
+| `JOBHUNTER_TEXT_FETCH_WAIT` | `off`: the later text fetch leaves a host alone for the run after its first refusal and asks LinkedIn two pages at a time, half a second apart, as in the first Workday fix | on |
+| `JOBHUNTER_REFUSED_PAGE_LATER` | `off`: the other page reads (JobSpy's Indeed pages, Brave, DuckDuckGo, the web search, the LinkedIn guest search) ask a refused page again after 2 s | on |
+| `JOBHUNTER_TEXT_WAIT_SECONDS` | the later text fetch's waiting budget: seconds spent waiting with nothing else to ask | 480 |
+| `JOBHUNTER_TEXT_FETCH_SECONDS` | the most the whole later text fetch may take, LinkedIn's pace included; pages not asked by then wait for the next run | 900 |
+| `JOBHUNTER_BODY_RETRY_ROWS` | `off`: an ad without text is kept as an id only, comes back only when a source lists it again, and is dropped when its attempts end | on |
 | `JOBHUNTER_BODY_RETRY_KEEP_COUNT` | `off`: an ad without text keeps its count only when it failed in this run, and every failure counts | on |
 | `JOBHUNTER_WEB_SEARCH_UNTIL` | last Berlin date with web search; `off` switches it off at once | 2026-12-13 |
 | `JOBHUNTER_WEB_SEARCH_DAILY_USD` | daily cap in US dollars for web search; `0` sends nothing | 7.0 |
@@ -1369,19 +1425,33 @@ What the changes cannot do:
   December stay, and "Wenn du auf Deutsch sicher kommunizierst, ist das ein Plus" and "Du
   verständigst dich gut auf Deutsch" are still read as demands by the level reader. The new
   wordings were checked on nine days of ads.
-- **Fewer Workday texts.** The reader's own pace (six employers at once, 0.3 seconds
-  between list pages, 0.15 between single ads) brings refusals in every run. Under the
-  refusals of 4 to 9 December nearly every employer refused its list in every run, so the
-  reader would get about 2 ad texts a read instead of about 52; the other ads wait without
-  text, their counts kept, for a read in which their employer answers. None of the 23 new
-  Workday ads judged in those days reached 45. Slowing the reader, and skipping the
-  full-time pass's list for an employer the base pass left alone (about half of the list
-  refusals), are the owner's decisions.
-- **Fewer LinkedIn texts in the later text fetch.** After the first refusal of a run no
-  LinkedIn page is asked there; of the 258 pages LinkedIn answered there from 4 to 9
-  December, an estimated 197 came after the first refusal of their run. Those ads keep their
-  count, but they come back only when a source lists them again. A kept row for ads without
-  text, like the one for ads without a score, would close this.
+- **Fewer Workday texts from the reader.** The reader's own pace (six employers at once, 0.3
+  seconds between list pages, 0.15 between single ads) brings refusals in every run. Under
+  the refusals of 4 to 9 December nearly every employer refused its list in every run, so the
+  reader would get about 2 ad texts a read instead of about 52. The other ads are kept with
+  their rows, and the following runs ask their pages through the working link, also the runs
+  that leave Workday out; an employer that refuses every time has its ads listed by hand
+  after 14 days. None of the 23 new Workday ads judged in those days reached 45. Slowing the
+  reader, and skipping the full-time pass's list for an employer the base pass left alone
+  (about half of the list refusals), are the owner's decisions.
+- **A longer text fetch.** LinkedIn pages at the lane's pace and the waits make the later
+  text fetch longer: on the task logs of 4 to 9 December, in the 26 runs where LinkedIn refused
+  there, a bound of 12 seconds a page plus the waits gives about 9 minutes for LinkedIn's
+  pages (median; at most the 900-second limit), where the whole step took about a minute.
+  Pages not asked within the limit are kept for the next run. A run's `text_retry.text_fetch`
+  says how long it took. Fifteen more minutes of the task (0.5 vCPU, 2 GB) cost under a cent
+  a run; no request goes to the model API for this.
+- **Rows without text are still judged on title and place.** Before the English filter a row
+  without its text is checked for tech work in its title, for a place in Germany and for the
+  focus area on its title and place alone. A row outside North Rhine-Westphalia whose title
+  and place name no remote or hybrid work (internships excepted), or whose title names no tech
+  work, is dropped there and kept as an id only, as before (`text_retry.ids_only`). From 4 to 9
+  December 51 rows, 19 jobs, reached the English filter without their text, nearly all from
+  Workday, whose links were broken then.
+- **A kept row can be a closed ad**: it fails its three asks and is then listed by hand. And
+  a kept row and a copy of the same job under another title spelling are joined only by the
+  loose key before the filters, so an email can show the copy with a score and the kept row
+  in the list to check by hand.
 - **Once, after the change,** every Workday row gets a new id, because its link changed: in
   the first Workday read the listed Workday ads count as new once. Those with text are
   judged again (cents); ads emailed before stay blocked by the emailed memory.
@@ -1400,7 +1470,11 @@ Measured in tests: [tests/test_fixes_1209_score_keys.py](tests/test_fixes_1209_s
 (36, 34 failed on the scorer before), [tests/test_fixes_1209_german.py](tests/test_fixes_1209_german.py)
 (87, 37), [tests/test_fixes_1209_workday.py](tests/test_fixes_1209_workday.py) (42, 29),
 [tests/test_fixes_1209_combined.py](tests/test_fixes_1209_combined.py) (17, 2 failed on the
-code without the change where the parts meet), and for 4 December
+code without the change where the parts meet), [tests/test_fixes_1209_text_fetch.py](tests/test_fixes_1209_text_fetch.py)
+(50, 41 failed on the code before the last part: the waits, the pace, no page asked more often
+than by the old fetch, no quick second ask, and kept rows over several runs through the real
+nodes, to their text or to the list by hand, with the state files saved and read through S3),
+and for 4 December
 [tests/test_fixes_1204_haiku_55.py](tests/test_fixes_1204_haiku_55.py) (71; 48 of its first
 65 failed on the code before) and [tests/test_fixes_1204_combined.py](tests/test_fixes_1204_combined.py)
 (61: 18 where the four changes meet, 24 for Claude Sonnet 5.5 and 19 for the owner's
@@ -1412,7 +1486,10 @@ test of a score without the cap above 100 now expects it unused (the old expecta
 with `JOBHUNTER_SCORE_CAP_RAISE=old`); eight web-search tests built on a $9 day set it and
 keep every number, and the cap's own tests expect $7; the Claude Haiku 5.5 tests choose
 that model by the switch; a Workday test hands the full-time pass the link with the site;
-and a fake model name in one test. The full suite: 4,303 passed, 1 skipped, and 2 errors
+a fake model name in one test; eleven tests of the text fetch, the quick second ask, the slow
+lane of two and the ids-only retry run with the new switch that keeps that behaviour set to
+`off`, every assertion kept; and the expected keys of a run's statistics gained
+`text_retry`. The full suite: 4,353 passed, 1 skipped, and 2 errors
 that happen on Windows only (an environment variable longer than Windows allows); every
 module in [src/](src/) imports in a fresh interpreter. On the saved state of 4 to 9
 December, read again offline: of the 739 jobs the model judged since 4 December 13:30, 12
@@ -1488,7 +1565,7 @@ not been re-measured.
 
 | Figure | Value | Measured | Source |
 |---|---|---|---|
-| Offline tests | 4,305 collected, run in CI on every push | 2026-12-09 | `pytest --collect-only -q`, Python 3.11, `constraints.txt` |
+| Offline tests | 4,355 collected, run in CI on every push | 2026-12-10 | `pytest --collect-only -q`, Python 3.11, `constraints.txt` |
 | Configured company boards | 317 distinct slugs + 43 Workday tenants | 2026-12-02 | [config.py](src/config.py) |
 | Postings scraped per run | 8,589 to 9,019 before dedup, 7,415 to 7,776 after | 2026-07-19 and 07-20 (4 runs) | [run_stats.jsonl](data/run_stats.jsonl) |
 | Posting IDs in seen-state | 26,501 | 2026-07-20 snapshot | [seen_jobs.json](data/seen_jobs.json) |
