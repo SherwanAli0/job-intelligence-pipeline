@@ -1224,7 +1224,7 @@ _RE_SENTENCE_PLUS = re.compile(
 _RE_CLAUSE_STOP = re.compile(r"[,.;:!?\n•|]")
 # A plus said right behind a minimum level, the bracket closed or not: "(mindestens B2) ist ein Plus".
 _RE_PLUS_RIGHT_BEHIND = re.compile(
-    r"\s*\)?\s*(?:(?:is|are|ist|sind|w(?:ä|ae)ren?|would\s+be)\s+)?(?:(?:a|an|ein|eine)\s+)?"
+    r"\s*(?:\)\s*)?(?:(?:is|are|ist|sind|w(?:ä|ae)ren?|would\s+be)\s+)?(?:(?:a|an|ein|eine)\s+)?"
     r"(?:(?:big|great|huge|gro(?:ß|ss)e[rs]?)\s+)?(?:plus|vorteil|von\s+vorteil|advantage\w*|bonus|asset"
     r"|w(?:ü|ue)nschenswert|desirable|preferred|optional|nice[\s-]to[\s-]have|welcome|willkommen)\b")
 # English joined to the German right in front of it: "- und Englisch", "and English", "als auch in Englisch".
@@ -1299,7 +1299,7 @@ _RE_GLUED_SOFT_HEADING = re.compile(
     r"|Pluspunkte?|Ideally|Idealerweise|W(?:ü|ue)nschenswert|Von Vorteil|Vorteilhaft|Gerne|Hilfreich|Helpful"
     r"|Beneficial|Advantageous|Erw(?:ü|ue)nscht|What would be (?:great|nice))\b"
     r"(?:[ \t]*:)?(?:[ \t]+(?:are|is|sind|ist|w(?:ä|ae)ren?|would be|qualifications?|skills?|experience"
-    r"|kenntnisse|qualifikationen|points?|au(?:ß|ss)erdem|zudem))*[ \t]*:?[ \t]+[A-ZÄÖÜ])")
+    r"|kenntnisse|qualifikationen|points?|au(?:ß|ss)erdem|zudem))*(?:[ \t]*:)?[ \t]+[A-ZÄÖÜ])")
 # Words that join a plus word to the line before it: then it is a plus said of that line.
 _SOFT_JOINS = frozenset("""is are was were be been being ist sind war waren wäre wären waere waeren a an ein
                            eine einen very highly most sehr als as would also auch definitely considered really""".split())
