@@ -1,10 +1,15 @@
 """Scoring on Claude Haiku 5.5 (4 December 2026).
 
-The owner's decision of 4 December 2026: the ads are scored by Claude Haiku 5.5
-instead of Claude Haiku 4.5. What these tests hold:
+The owner's first decision of 4 December 2026 was to score the ads with Claude
+Haiku 5.5. His later decision that day made Claude Haiku 4.5 the default again
+(in the calibration runs Haiku 5.5 scored a wanted junior job too low in some
+runs); Claude Haiku 5.5 stays a choice of the switch, and these tests choose it
+with the switch, as a schedule would. What they hold:
 
-1. The model is a switch (JOBHUNTER_SCORER_MODEL). claude-haiku-4-5-20251001 gives
-   back the request of before, field for field. The application kit keeps its model.
+1. The model is a switch (JOBHUNTER_SCORER_MODEL), Claude Haiku 4.5 by default.
+   claude-haiku-4-5-20251001 gives back the request of before, field for field. The
+   application kit asks the scoring model (by default Claude Haiku 4.5; the other
+   models are tested in test_fixes_1204_combined.py).
 2. The request on Claude Haiku 5.5, on the direct route, the batch route and the
    halves and second questions: thinking and effort as their switches say, no
    sampling field, the answer schema as before, room for thinking and the answer.
@@ -141,12 +146,20 @@ class BatchModel(Model):
 
 @pytest.fixture(autouse=True)
 def _offline(monkeypatch):
-    monkeypatch.setattr(scorer.time, "sleep", lambda *_: None)
-    monkeypatch.setattr(scorer, "_BATCH_POLL_SECONDS", 0)
     for name in SWITCHES + ("JOBHUNTER_SCORE_REASK", "JOBHUNTER_SNIPPET_CHARS", "DISABLE_BATCH_API"):
         monkeypatch.delenv(name, raising=False)
+    # Claude Haiku 5.5 chosen with the switch, the scorer read again as a run
+    # starts (2026-12-04: the default is Claude Haiku 4.5 since the owner's
+    # later decision that day). Read again without it afterwards.
+    monkeypatch.setenv("JOBHUNTER_SCORER_MODEL", H55)
+    importlib.reload(scorer)
+    monkeypatch.setattr(scorer.time, "sleep", lambda *_: None)
+    monkeypatch.setattr(scorer, "_BATCH_POLL_SECONDS", 0)
     for key in list(scorer.SCORE_CHECKS):
         monkeypatch.setitem(scorer.SCORE_CHECKS, key, 0)
+    yield
+    monkeypatch.delenv("JOBHUNTER_SCORER_MODEL", raising=False)
+    importlib.reload(scorer)
 
 
 @pytest.fixture
@@ -209,8 +222,14 @@ def _archived(monkeypatch, jobs) -> list[dict]:
 
 # -- 1. the model is a switch -----------------------------------------------------------
 class TestTheModelSwitch:
-    def test_the_ads_are_scored_by_claude_haiku_5_5_by_default(self):
+    def test_the_switch_scores_the_ads_on_claude_haiku_5_5(self):
         assert scorer.HAIKU_MODEL == H55
+
+    def test_the_default_is_claude_haiku_4_5_again(self, switches):
+        # The owner's later decision of 4 December 2026 (2026-12-04).
+        sc = switches(JOBHUNTER_SCORER_MODEL="")
+        assert (sc.HAIKU_MODEL, sc.SCORE_MAX_TOKENS) == (H45, 4096)
+        assert sc.scoring_settings() == f"{H45} (no thinking field, no effort)"
 
     def test_score_jobs_sends_every_group_to_the_chosen_model(self, monkeypatch):
         fake = Model(_answer_all)
@@ -228,14 +247,15 @@ class TestTheModelSwitch:
     def test_empty_switches_mean_the_defaults(self, switches):
         # The calibration workflow passes an input left empty as an empty variable.
         sc = switches(**{name: "" for name in SWITCHES})
-        assert (sc.HAIKU_MODEL, sc.SCORER_THINKING, sc.SCORER_EFFORT) == (H55, "adaptive", "low")
+        # The default model is Claude Haiku 4.5 since the owner's later decision of 4 December.
+        assert (sc.HAIKU_MODEL, sc.SCORER_THINKING, sc.SCORER_EFFORT) == (H45, "adaptive", "low")
         assert sc.SCORER_FALLBACK_MODEL == H45
-        assert sc.SCORE_MAX_TOKENS == 16000
+        assert sc.SCORE_MAX_TOKENS == 4096
 
     def test_an_unknown_model_keeps_the_default_and_says_so(self, switches, capsys):
         # A typo in the task definition must not leave every job of a run without a score.
         sc = switches(JOBHUNTER_SCORER_MODEL="claude-haiku-5")
-        assert sc.HAIKU_MODEL == H55
+        assert sc.HAIKU_MODEL == H45                      # the default since the owner's later decision
         assert "JOBHUNTER_SCORER_MODEL" in capsys.readouterr().out
 
     def test_the_room_for_an_answer_leaves_space_for_thinking(self):
@@ -244,7 +264,10 @@ class TestTheModelSwitch:
     def test_the_room_switch_still_decides(self, switches):
         assert switches(JOBHUNTER_SCORE_MAX_TOKENS="6000").SCORE_MAX_TOKENS == 6000
 
-    def test_the_application_kit_keeps_claude_haiku_4_5(self, monkeypatch):
+    def test_the_application_kit_asks_claude_haiku_4_5_by_default(self, monkeypatch, switches):
+        # The kit asks the scoring model since the owner's later decision of 4 December;
+        # by default that is Claude Haiku 4.5 with the request of before.
+        switches(JOBHUNTER_SCORER_MODEL="")
         sent = []
 
         class FakeMessages:

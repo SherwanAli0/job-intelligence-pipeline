@@ -27,7 +27,7 @@ gives no ad text puts the row on the list to check by hand, because the
 model's summary of a search result is never scored as if it were the ad. The
 rows then take the pipeline's own web-search checks (main._WEB_SEARCH_SOURCES).
 
-Money: a daily cap in US dollars (JOBHUNTER_WEB_SEARCH_DAILY_USD, default 9),
+Money: a daily cap in US dollars (JOBHUNTER_WEB_SEARCH_DAILY_USD, default 7),
 kept per Berlin date in web_search_budget.json in the state bucket and spread
 over the day's remaining runs. Before a request starts, its highest likely
 cost is reserved (max_request_usd); it starts only when the run's share and
@@ -69,7 +69,7 @@ TOOL_TYPE = "web_search_20260209"
 FALLBACK_BETA = "server-side-fallback-2026-07-01"
 BUDGET_FILE = "web_search_budget.json"
 UNTIL_DEFAULT = date(2026, 12, 13)
-DAILY_USD_DEFAULT = 9.0
+DAILY_USD_DEFAULT = 7.0           # the owner's cap of 4 December 2026 (9.0 until then)
 SEARCHERS_DEFAULT = 5
 SEARCHERS_LIMIT = 10
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
@@ -140,8 +140,8 @@ USER_LOCATION = {"type": "approximate", "city": "Bonn", "region": "North Rhine-W
                  "country": "DE", "timezone": "Europe/Berlin"}
 
 # Rotated across runs, the group searched longest ago first. Twelve groups:
-# at the default $9 a day a simulated day of twelve runs pays for 29 requests
-# at $0.30 each and 15 at $0.58 (a whole reservation), so every group is
+# at the default $7 a day a simulated day of twelve runs pays for 22 requests
+# at $0.30 each and 12 at $0.58 (a whole reservation), so every group is
 # searched at least once a day.
 GROUPS = (
     {"id": "bonn-post-telekom", "place": "Bonn",

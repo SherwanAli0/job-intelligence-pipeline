@@ -205,12 +205,15 @@ def _env_choice(name: str, default: str, allowed: tuple) -> str:
 
 
 # -- The scoring model (2026-12-04) --------------------------------------------
-# The owner's decision of 4 December 2026: the ads are scored by Claude Haiku
-# 5.5 (0.10 / 0.50 USD per million tokens against 1 / 5 for Haiku 4.5).
-# JOBHUNTER_SCORER_MODEL=claude-haiku-4-5-20251001 brings back the model of
-# before with its request exactly: no thinking field, no effort, 4,096 tokens
-# of room. Only the scoring follows the switch: the application kit names its
-# own model and stays on Claude Haiku 4.5.
+# JOBHUNTER_SCORER_MODEL chooses the model that scores the ads. The default is
+# Claude Haiku 4.5, with its request exactly as before: no thinking field, no
+# effort, 4,096 tokens of room. The owner's decision of 4 December 2026: in the
+# calibration runs Claude Haiku 5.5 scored a wanted junior job too low in some
+# runs, so the proven model stays the default; until 13 December the two-hourly
+# schedule passes claude-sonnet-5-5 (with JOBHUNTER_SCORER_EFFORT=medium), and
+# the usual schedules after it score with the default again. Claude Haiku 5.5
+# (0.10 / 0.50 USD per million tokens against 1 / 5) stays a choice. The
+# application kit asks the same model (application_kit.py).
 HAIKU_45_MODEL = "claude-haiku-4-5-20251001"
 HAIKU_55_MODEL = "claude-haiku-5-5"
 # Claude Sonnet 5.5 can score as well (2026-12-04), with the request of Claude
@@ -222,8 +225,8 @@ HAIKU_55_MODEL = "claude-haiku-5-5"
 SONNET_55_MODEL = "claude-sonnet-5-5"
 _EFFORT_MODELS = (HAIKU_55_MODEL, SONNET_55_MODEL)    # think adaptively and take an effort level
 # The name stays HAIKU_MODEL: main.py and calibrate.py import it as the scoring model.
-HAIKU_MODEL = _env_choice("JOBHUNTER_SCORER_MODEL", HAIKU_55_MODEL,
-                          (HAIKU_55_MODEL, SONNET_55_MODEL, HAIKU_45_MODEL))
+HAIKU_MODEL = _env_choice("JOBHUNTER_SCORER_MODEL", HAIKU_45_MODEL,
+                          (HAIKU_45_MODEL, HAIKU_55_MODEL, SONNET_55_MODEL))
 # Thinking and effort on Claude Haiku 5.5, which thinks adaptively unless told
 # otherwise. Where Haiku 4.5 ran without thinking, the docs advise leaving
 # thinking adaptive and choosing a lower effort rather than switching it off:

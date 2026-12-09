@@ -4,15 +4,16 @@ application_kit.py - pre-draft answers to real screening questions (feature B4).
 Screening questions are where junior applications die (wrong salary number,
 blank "why us", hesitant visa answer). For each digest job hosted on a
 Greenhouse board (the largest, cleanest public question API), this fetches the
-ACTUAL custom questions and drafts answers with Haiku - so applying takes 3
-minutes instead of 30.
+ACTUAL custom questions and drafts answers with the scoring model (Claude Haiku
+4.5 unless JOBHUNTER_SCORER_MODEL says otherwise) - so applying takes 3 minutes
+instead of 30.
 
 A reusable answer bank (answers.json) stores answers keyed by normalized
 question text, so a question seen once ("What are your salary expectations?")
 is answered instantly and for free on every future job.
 
-Cost: at most one Haiku call per run (all unknown questions batched). Wrapped
-so any failure just means jobs arrive without a kit.
+Cost: at most one model call per run (all unknown questions batched), two after
+a refusal. Wrapped so any failure just means jobs arrive without a kit.
 """
 
 import json
@@ -145,11 +146,68 @@ def _greenhouse_questions(url: str) -> list[str]:
         return []
 
 
+# The drafts come back as structured output: guaranteed-valid JSON.
+_ANSWER_FORMAT = {"format": {"type": "json_schema", "schema": {
+    "type": "object",
+    "properties": {"answers": {"type": "array", "items": {
+        "type": "object",
+        "properties": {"index": {"type": "integer"},
+                       "answer": {"type": "string"}},
+        "required": ["index", "answer"],
+        "additionalProperties": False,
+    }}},
+    "required": ["answers"],
+    "additionalProperties": False,
+}}}
+# Room for an answer on a model that thinks (thinking counts toward the limit;
+# only the tokens written are billed). Claude Haiku 4.5 keeps its 1,500.
+_THINKING_MAX_TOKENS = 16000
+
+
+def _draft_answers(client, prompt: str):
+    """The drafted answers as parsed JSON, or None when there are none this run
+    (2026-12-04). The request goes to the scoring model (scorer.HAIKU_MODEL,
+    the switch JOBHUNTER_SCORER_MODEL) with the scoring's rules: on Claude Haiku
+    5.5 and Sonnet 5.5 adaptive thinking and the effort switch, room for the
+    thinking, no sampling field, the answer read from its text blocks. A
+    refusal is asked once on the scorer's fallback model, with that model's own
+    request; a second refusal or an answer cut off leaves the questions for the
+    next run. Each request counts in the run's model cost (scorer.TOKEN_USAGE)."""
+    import scorer
+    model = scorer.HAIKU_MODEL
+    for attempt in (1, 2):
+        resp = client.messages.create(
+            model=model,
+            max_tokens=_THINKING_MAX_TOKENS if model in scorer._EFFORT_MODELS else 1500,
+            messages=[{"role": "user", "content": prompt}],
+            output_config=scorer._output_config(model, _ANSWER_FORMAT),
+            **scorer._thinking_kwargs(model),
+        )
+        scorer._record_usage(model, getattr(resp, "usage", None))
+        if scorer._refused(resp):
+            fallback = scorer._fallback_model(model) if attempt == 1 else None
+            print(f"  [AppKit] {scorer._refusal_why(model, resp)}"
+                  + (f": asking {fallback} once" if fallback else ": no drafts in this run"))
+            if not fallback:
+                return None
+            model = fallback
+            continue
+        if scorer._cut_off(resp):
+            print("  [AppKit] the answer was cut off at its limit: no drafts in this run")
+            return None
+        raw = scorer._answer_text(resp).strip()
+        if raw.startswith("```"):
+            raw = raw.split("```")[1]
+            raw = raw[4:] if raw.startswith("json") else raw
+        return json.loads(raw.strip())
+    return None
+
+
 def enrich_with_kits(jobs: list[dict], persist: bool = True) -> None:
     """
     For up to MAX_KIT_JOBS Greenhouse-hosted jobs, attach j['app_kit'] = list of
-    {q, a}. Answers come from the bank first; unknowns are drafted in ONE Haiku
-    call and saved back to the bank. Mutates in place; never raises.
+    {q, a}. Answers come from the bank first; unknowns are drafted in ONE call
+    to the scoring model and saved back to the bank. Mutates in place; never raises.
 
     persist=False (a dry run) still drafts and attaches the answers in memory
     but never writes the bank: a dry run must not change state.
@@ -180,7 +238,7 @@ def enrich_with_kits(jobs: list[dict], persist: bool = True) -> None:
             if nq not in bank:
                 unknown[nq] = q  # keep original wording for the prompt
 
-    # Draft all unknown answers in one Haiku call.
+    # Draft all unknown answers in one call to the scoring model.
     added = 0
     if unknown and not facts:
         print("  [AppKit] no fact sheet (APPKIT_FACTS secret / personal/facts.md) "
@@ -200,29 +258,10 @@ def enrich_with_kits(jobs: list[dict], persist: bool = True) -> None:
                 "For yes/no eligibility questions answer directly.\n\n"
                 f"QUESTIONS:\n{numbered}"
             )
-            resp = client.messages.create(
-                model="claude-haiku-4-5-20251001", max_tokens=1500,
-                messages=[{"role": "user", "content": prompt}],
-                # Structured output: guaranteed-valid JSON, no fence-stripping
-                output_config={"format": {"type": "json_schema", "schema": {
-                    "type": "object",
-                    "properties": {"answers": {"type": "array", "items": {
-                        "type": "object",
-                        "properties": {"index": {"type": "integer"},
-                                       "answer": {"type": "string"}},
-                        "required": ["index", "answer"],
-                        "additionalProperties": False,
-                    }}},
-                    "required": ["answers"],
-                    "additionalProperties": False,
-                }}},
-            )
-            raw = resp.content[0].text.strip()
-            if raw.startswith("```"):
-                raw = raw.split("```")[1]
-                raw = raw[4:] if raw.startswith("json") else raw
-            data = json.loads(raw.strip())
-            for item in (data["answers"] if isinstance(data, dict) else data):
+            # The scoring model and its request rules (2026-12-04, _draft_answers).
+            data = _draft_answers(client, prompt)
+            items = [] if data is None else (data["answers"] if isinstance(data, dict) else data)
+            for item in items:
                 i = item.get("index")
                 a = (item.get("answer") or "").strip()
                 if isinstance(i, int) and 0 <= i < len(qlist) and a:

@@ -18,6 +18,11 @@
 6. The slow sources and the LinkedIn lane: a LinkedIn-only read leaves the slow
    sources' marks alone, a run that leaves every slow source out still reads
    LinkedIn, and only a delivered run moves either kind of mark.
+7. Scoring on Claude Sonnet 5.5 through the model switch, and its prices.
+8. The owner's decision of 4 December: Claude Haiku 4.5 is the default scoring
+   model again, the two-hourly schedule's inputs choose Claude Sonnet 5.5 at
+   effort medium, the application kit asks the scoring model with that model's
+   request rules, and the web search spends at most $7 a day by default.
 
 No test asks the model, the web search or a job site: storage is held in memory
 or in a temporary folder, the model is a fake, and connections are refused.
@@ -781,3 +786,223 @@ class TestThePriceOfClaudeSonnet55:
         inputs = (flow.get("on") or flow.get(True))["workflow_dispatch"]["inputs"]
         assert S55 in inputs["scorer_model"]["description"]
         assert "between_tools" in inputs["scorer_thinking"]["description"]
+
+
+# -- 8. the owner's decision of 4 December 2026 ------------------------------------------------------
+# "Sonnet everything until December 13th". The code default of the scoring model is Claude Haiku 4.5
+# again (in the calibration runs Claude Haiku 5.5 scored a wanted junior job too low in some runs). The
+# two-hourly schedule passes claude-sonnet-5-5 with effort medium and a web-search cap of $7 until 13
+# December; the usual schedules after it pass no model and score with the default. The application kit
+# asks the scoring model with that model's request rules, and its refusals never stop a run.
+TWO_HOURLY = {"JOBHUNTER_SCORER_MODEL": S55, "JOBHUNTER_SCORER_EFFORT": "medium",
+              "JOBHUNTER_WEB_SEARCH_DAILY_USD": "7"}
+RUN_SWITCHES = ("JOBHUNTER_SCORER_MODEL", "JOBHUNTER_SCORER_THINKING", "JOBHUNTER_SCORER_EFFORT",
+                "JOBHUNTER_SCORER_FALLBACK_MODEL", "JOBHUNTER_SCORE_MAX_TOKENS", "JOBHUNTER_WEB_SEARCH_DAILY_USD")
+# The kit's answer format as main 7b552fe sent it, written out.
+KIT_FORMAT = {"format": {"type": "json_schema", "schema": {
+    "type": "object",
+    "properties": {"answers": {"type": "array", "items": {
+        "type": "object",
+        "properties": {"index": {"type": "integer"}, "answer": {"type": "string"}},
+        "required": ["index", "answer"],
+        "additionalProperties": False,
+    }}},
+    "required": ["answers"],
+    "additionalProperties": False,
+}}}
+KIT_JOB = {"id": "g1", "title": "Working Student Machine Learning", "company": "Acme GmbH",
+           "location": "Bonn, Germany", "url": "https://boards.greenhouse.io/acme/jobs/111", "source": "Greenhouse",
+           "description": "Python", "_form": "student", "_track": "ML", "score": 80, "reason": "r"}
+DRAFT = "I can start in October 2026."
+
+
+@pytest.fixture
+def scorer_with(monkeypatch):
+    """Read the scorer again with these switches set, as a run starts; afterwards without them."""
+    def _set(**env):
+        for name in RUN_SWITCHES:
+            monkeypatch.delenv(name, raising=False)
+        for name, value in env.items():
+            monkeypatch.setenv(name, value)
+        importlib.reload(scorer)
+        return scorer
+    yield _set
+    for name in RUN_SWITCHES:
+        monkeypatch.delenv(name, raising=False)
+    importlib.reload(scorer)
+
+
+def _kit_reply(blocks, stop="end_turn", usage=None):
+    return NS(content=list(blocks), stop_reason=stop, usage=usage)
+
+
+def _drafts(answer=DRAFT):
+    return NS(type="text", text=json.dumps({"answers": [{"index": 0, "answer": answer}]}))
+
+
+def _declined(usage=None):
+    return NS(content=[], stop_reason="refusal", usage=usage,
+              stop_details=NS(type="refusal", category="general_harms", explanation=None))
+
+
+@pytest.fixture
+def kit(monkeypatch):
+    """enrich_with_kits for one Greenhouse job with a fake client: `kit(reply, questions, bank)`, where
+    reply(kwargs, n) gives response n or an exception. Returns (requests, banks saved, the job)."""
+    import anthropic
+
+    def run(reply, questions=("When can you start?",), bank=None):
+        sent, saved = [], []
+
+        class _Messages:
+            def create(self, **kw):
+                sent.append(kw)
+                got = reply(kw, len(sent))
+                if isinstance(got, BaseException):
+                    raise got
+                return got
+        # The kit builds its own client; the real class is replaced on the module for this test only.
+        monkeypatch.setattr(anthropic, "Anthropic", lambda api_key=None: NS(messages=_Messages()))
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-test-dummy")
+        monkeypatch.setattr(application_kit, "_load_facts", lambda: "Available from October 2026. Visa: EU citizen.")
+        monkeypatch.setattr(application_kit, "_greenhouse_questions", lambda url: list(questions))
+        monkeypatch.setattr(application_kit, "load_bank", lambda: dict(bank or {}))
+        monkeypatch.setattr(application_kit, "save_bank", lambda b: saved.append(dict(b)))
+        job = dict(KIT_JOB)
+        application_kit.enrich_with_kits([job])
+        return sent, saved, job
+    return run
+
+
+class TestTheOwnersDecisionOf4December:
+    def test_the_code_default_is_claude_haiku_4_5_with_the_request_of_before(self, scorer_with, monkeypatch):
+        sc = scorer_with()
+        assert (sc.HAIKU_MODEL, sc.SCORE_MAX_TOKENS) == (H45, 4096)
+        model = Model(_everyone(70))
+        monkeypatch.setattr(sc, "client", model)
+        jobs = [_ad(0)]
+        sc._score_batch(jobs, cv_profile="profile")
+        (kw,) = model.calls
+        assert kw["model"] == H45 and kw["max_tokens"] == 4096 and "thinking" not in kw
+        assert kw["output_config"] == {"format": _schema_format()}          # no effort: it errors on Haiku 4.5
+        assert jobs[0]["score"] == 70
+
+    def test_the_two_hourly_schedules_inputs_score_on_sonnet_at_medium_effort(self, scorer_with, monkeypatch):
+        sc = scorer_with(**TWO_HOURLY)
+        assert (sc.HAIKU_MODEL, sc.SCORER_THINKING, sc.SCORER_EFFORT, sc.SCORE_MAX_TOKENS) == (
+            S55, "adaptive", "medium", 16000)
+        assert web_search.daily_cap() == 7.0
+        model = Model(_everyone(70))
+        monkeypatch.setattr(sc, "client", model)
+        sc._score_batch([_ad(0)], cv_profile="profile")
+        (kw,) = model.calls
+        assert (kw["model"], kw["thinking"], kw["output_config"]["effort"]) == (S55, {"type": "adaptive"}, "medium")
+        assert not set(SAMPLING) & set(kw) and "tools" not in kw and "tool_choice" not in kw
+
+    @pytest.mark.parametrize("env", [{}, {"JOBHUNTER_SCORER_MODEL": ""}])
+    def test_after_13_december_the_usual_schedules_score_with_the_default(self, scorer_with, env):
+        # They pass no model, or an empty one.
+        sc = scorer_with(**env)
+        assert sc.HAIKU_MODEL == H45
+        assert sc.scoring_settings() == f"{H45} (no thinking field, no effort)"
+
+    def test_the_web_search_cap_is_7_usd_by_default(self, monkeypatch):
+        monkeypatch.delenv("JOBHUNTER_WEB_SEARCH_DAILY_USD", raising=False)
+        assert web_search.DAILY_USD_DEFAULT == 7.0 and web_search.daily_cap() == 7.0
+
+    def test_the_calibration_workflow_names_the_default_model(self):
+        import yaml
+        flow = yaml.safe_load((ROOT / ".github" / "workflows" / "calibrate.yml").read_text(encoding="utf-8"))
+        inputs = (flow.get("on") or flow.get(True))["workflow_dispatch"]["inputs"]
+        assert f"empty for the default ({H45})" in inputs["scorer_model"]["description"]
+        assert H55 in inputs["scorer_model"]["description"] and S55 in inputs["scorer_model"]["description"]
+
+    @pytest.mark.parametrize("env,expected", [
+        # the request of before on the default model, field for field
+        ({}, {"model": H45, "max_tokens": 1500, "output_config": KIT_FORMAT}),
+        (TWO_HOURLY, {"model": S55, "max_tokens": 16000, "thinking": {"type": "adaptive"},
+                      "output_config": dict(KIT_FORMAT, effort="medium")}),
+        # thinking switched off is between_tools on Sonnet 5.5, and effort is held at high then
+        ({"JOBHUNTER_SCORER_MODEL": S55, "JOBHUNTER_SCORER_THINKING": "disabled", "JOBHUNTER_SCORER_EFFORT": "max"},
+         {"model": S55, "max_tokens": 16000, "thinking": {"type": "between_tools"},
+          "output_config": dict(KIT_FORMAT, effort="high")}),
+        ({"JOBHUNTER_SCORER_MODEL": H55}, {"model": H55, "max_tokens": 16000, "thinking": {"type": "adaptive"},
+                                           "output_config": dict(KIT_FORMAT, effort="low")}),
+        ({"JOBHUNTER_SCORER_MODEL": H55, "JOBHUNTER_SCORER_THINKING": "disabled"},
+         {"model": H55, "max_tokens": 16000, "thinking": {"type": "disabled"},
+          "output_config": dict(KIT_FORMAT, effort="low")}),
+    ])
+    def test_the_kit_asks_the_scoring_model_with_that_models_request(self, scorer_with, kit, env, expected):
+        scorer_with(**env)
+        sent, saved, job = kit(lambda kw, n: _kit_reply([NS(type="thinking", thinking="", signature="c2ln"),
+                                                         _drafts()]))
+        (kw,) = sent
+        assert kw == dict(expected, messages=kw["messages"])               # no other field: no sampling,
+        assert [m["role"] for m in kw["messages"]] == ["user"]               # no tools, no prefill
+        assert job["app_kit"] == [{"q": "When can you start?", "a": DRAFT}]
+        assert saved and saved[-1] == {"when can you start": DRAFT}
+
+    def test_the_kit_reads_the_answer_from_its_text_blocks_never_from_thinking(self, scorer_with, kit):
+        scorer_with(**TWO_HOURLY)
+        decoy = json.dumps({"answers": [{"index": 0, "answer": "decoy"}]})
+        sent, saved, job = kit(lambda kw, n: _kit_reply([NS(type="thinking", thinking=decoy, text=decoy, signature="s"),
+                                                         NS(type="redacted_thinking", data="ZW5j"), _drafts()]))
+        assert job["app_kit"][0]["a"] == DRAFT
+
+    def test_a_refusal_is_asked_once_on_the_fallback_with_that_models_own_request(self, scorer_with, kit, capsys):
+        scorer_with(JOBHUNTER_SCORER_MODEL=S55, JOBHUNTER_SCORER_THINKING="disabled", JOBHUNTER_SCORER_EFFORT="medium")
+        sent, saved, job = kit(lambda kw, n: _declined() if kw["model"] == S55 else _kit_reply([_drafts()]))
+        first, second = sent
+        assert first["thinking"] == {"type": "between_tools"}
+        # between_tools and effort go to Sonnet 5.5 only: the fallback gets the request of Claude Haiku 4.5
+        assert second == {"model": H45, "max_tokens": 1500, "messages": first["messages"], "output_config": KIT_FORMAT}
+        assert job["app_kit"][0]["a"] == DRAFT and saved
+        assert f"{S55} declined to answer (general_harms): asking {H45} once" in capsys.readouterr().out
+
+    def test_when_both_models_decline_the_run_goes_on_with_the_banked_answers(self, scorer_with, kit, capsys):
+        scorer_with(**TWO_HOURLY)
+        sent, saved, job = kit(lambda kw, n: _declined(),
+                               questions=("When can you start?", "Do you need a visa?"),
+                               bank={"do you need a visa": "No, I am an EU citizen."})
+        assert [k["model"] for k in sent] == [S55, H45]
+        assert job["app_kit"] == [{"q": "Do you need a visa?", "a": "No, I am an EU citizen."}]
+        assert saved == []                                                  # nothing new, nothing written
+        assert "no drafts in this run" in capsys.readouterr().out
+
+    def test_with_the_fallback_off_a_refusal_ends_the_drafting(self, scorer_with, kit):
+        scorer_with(JOBHUNTER_SCORER_MODEL=S55, JOBHUNTER_SCORER_FALLBACK_MODEL="off")
+        sent, saved, job = kit(lambda kw, n: _declined())
+        assert [k["model"] for k in sent] == [S55] and "app_kit" not in job and saved == []
+
+    def test_on_the_default_model_a_refusal_is_not_asked_again(self, scorer_with, kit):
+        scorer_with()
+        sent, saved, job = kit(lambda kw, n: _declined())
+        assert [k["model"] for k in sent] == [H45] and "app_kit" not in job
+
+    def test_an_answer_cut_off_at_its_limit_drafts_nothing(self, scorer_with, kit, capsys):
+        scorer_with(**TWO_HOURLY)
+        sent, saved, job = kit(lambda kw, n: _kit_reply([NS(type="thinking", thinking="", signature="s")],
+                                                        stop="max_tokens"))
+        assert len(sent) == 1 and "app_kit" not in job and saved == []
+        assert "cut off" in capsys.readouterr().out
+
+    def test_a_failing_request_never_stops_the_run(self, scorer_with, kit, capsys):
+        scorer_with(**TWO_HOURLY)
+        sent, saved, job = kit(lambda kw, n: RuntimeError("overloaded"))
+        assert len(sent) == 1 and "app_kit" not in job
+        assert "drafting failed" in capsys.readouterr().out
+
+    def test_each_request_of_the_kit_counts_in_the_runs_model_cost(self, scorer_with, kit):
+        sc = scorer_with(**TWO_HOURLY)
+
+        def used(**kw):
+            return NS(**dict({"input_tokens": 0, "output_tokens": 0, "cache_read_input_tokens": 0,
+                              "cache_creation_input_tokens": 0}, **kw))
+
+        def reply(kw, n):
+            if kw["model"] == S55:
+                return _declined(usage=used(input_tokens=2000))
+            return _kit_reply([_drafts()], usage=used(input_tokens=1000, output_tokens=100))
+        kit(reply)
+        assert set(sc.TOKEN_USAGE["by_model"]) == {S55, H45}
+        assert sc.estimated_cost_usd() == pytest.approx((2000 * 2 + 1000 * 1 + 100 * 5) / 1e6, abs=1e-6)

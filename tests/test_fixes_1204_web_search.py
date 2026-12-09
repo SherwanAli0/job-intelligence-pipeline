@@ -184,7 +184,7 @@ class TestTheRequest:
     def test_the_switch_back_to_opus(self, monkeypatch):
         monkeypatch.setenv("JOBHUNTER_WEB_SEARCH_MODEL", " Claude-Opus-5-5 ")
         client = FakeClient(_answer([_posting(URL_A)], model="claude-opus-5-5"))
-        _run(monkeypatch, client, now=_utc(5, 21, 10))     # the last run of the day has the whole $9
+        _run(monkeypatch, client, now=_utc(5, 21, 10))     # the last run of the day has the whole $7
         (kw,) = client.calls
         assert kw["model"] == "claude-opus-5-5"
         assert "thinking" not in kw and kw["fallbacks"] == "default"
@@ -384,6 +384,7 @@ class TestTheBudget:
 
     def test_the_days_cap_is_spread_over_the_remaining_runs(self, monkeypatch, tmp_path):
         # 14:10 in Berlin: runs at 14, 16, 18, 20 and 22 remain, so this run may spend $9 / 5
+        monkeypatch.setenv("JOBHUNTER_WEB_SEARCH_DAILY_USD", "9")         # the arithmetic of a $9 day
         client = FakeClient(default=_answer([], usage=USAGE_040))
         _run(monkeypatch, client, now=_utc(5, 13, 10), groups=10)
         assert web_search.REPORT["run_share_usd"] == pytest.approx(1.80)
@@ -395,12 +396,25 @@ class TestTheBudget:
         day = _ledger(tmp_path)["days"]["2026-12-05"]
         assert day["usd"] == pytest.approx(1.60) and day["requests"] == 4 and day["searches"] == 4
 
+    def test_the_default_cap_of_7_usd_is_spread_the_same_way(self, monkeypatch, tmp_path):
+        # The owner's cap of 4 December 2026: at 14:10 in Berlin five runs remain, $7 / 5.
+        client = FakeClient(default=_answer([], usage=USAGE_040))
+        _run(monkeypatch, client, now=_utc(5, 13, 10), groups=10)
+        assert web_search.REPORT["run_share_usd"] == pytest.approx(1.40)
+        # three answers at $0.40: a fourth $0.58 reservation would pass $1.40
+        assert len(client.calls) == 3
+        assert web_search.REPORT["cost_run_usd"] == pytest.approx(1.20)
+        assert web_search.email_line(web_search.REPORT) == \
+            "Web search: 3 searches, $1.20 this run, $1.20 today of the $7.00 daily cap (1 searcher)."
+
     def test_the_run_every_switch_changes_the_share(self, monkeypatch):
+        monkeypatch.setenv("JOBHUNTER_WEB_SEARCH_DAILY_USD", "9")         # the arithmetic of a $9 day
         monkeypatch.setenv("JOBHUNTER_WEB_SEARCH_RUN_HOURS", "5")
         _run(monkeypatch, FakeClient(default=_answer([])), now=_utc(5, 13, 10), groups=1)
         assert web_search.REPORT["run_share_usd"] == pytest.approx(4.50)      # 14:10 and 19:10 remain
 
     def test_the_cap_reached_sends_nothing(self, monkeypatch, tmp_path, capsys):
+        monkeypatch.setenv("JOBHUNTER_WEB_SEARCH_DAILY_USD", "9")         # the arithmetic of a $9 day
         _write_ledger(tmp_path, {"2026-12-05": {"usd": 8.60, "requests": 30, "searches": 90}})
         client = FakeClient(default=_answer([]))
         assert _run(monkeypatch, client, groups=3) == []
@@ -410,6 +424,7 @@ class TestTheBudget:
         assert "$8.60 of the $9.00" in capsys.readouterr().out
 
     def test_a_request_starts_only_when_its_reservation_fits(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("JOBHUNTER_WEB_SEARCH_DAILY_USD", "9")         # the arithmetic of a $9 day
         # 22:10 in Berlin, the last run: $8.30 spent leaves $0.70. One $0.58 reservation fits;
         # after it cost $0.40 a second does not
         _write_ledger(tmp_path, {"2026-12-05": {"usd": 8.30, "requests": 30, "searches": 90}})
@@ -423,11 +438,12 @@ class TestTheBudget:
         client = FakeClient(default=_answer([]))
         assert _run(monkeypatch, client) == [] and client.calls == []
         monkeypatch.setenv("JOBHUNTER_WEB_SEARCH_DAILY_USD", "lots")
-        assert web_search.daily_cap() == 9.0
+        assert web_search.daily_cap() == 7.0          # the default since the owner's decision of 4 December
         monkeypatch.setenv("JOBHUNTER_WEB_SEARCH_DAILY_USD", "-3")
         assert web_search.daily_cap() == 0.0
 
     def test_the_day_is_the_berlin_day(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("JOBHUNTER_WEB_SEARCH_DAILY_USD", "9")         # the arithmetic of a $9 day
         _write_ledger(tmp_path, {"2026-12-05": {"usd": 9.0, "requests": 30, "searches": 90}})
         late = FakeClient(default=_answer([]))
         _run(monkeypatch, late, now=_utc(5, 22, 30), groups=3)        # 23:30 on the 5th in Berlin
@@ -464,7 +480,7 @@ class TestTheBudget:
         assert _run(monkeypatch, client, groups=2) == [] and client.calls == []
         assert "could not be read" in capsys.readouterr().out
         day = _ledger(tmp_path)["days"]["2026-12-05"]
-        assert day["usd"] == pytest.approx(9.0) and day.get("note")
+        assert day["usd"] == pytest.approx(7.0) and day.get("note")      # the default cap, $7
         # the next Berlin day starts afresh
         nxt = FakeClient(default=_answer([]))
         _run(monkeypatch, nxt, now=_utc(6, 9, 10), groups=1)
@@ -511,7 +527,7 @@ class TestTheBudget:
         assert web_search.max_request_usd("claude-sonnet-5-5") == pytest.approx(RESERVE_SONNET - 0.05)
 
     def test_each_group_is_searched_at_least_once_a_day_at_the_default_cap(self, monkeypatch, tmp_path):
-        """Twelve runs of one Berlin day with the defaults (five searchers, $9), each request
+        """Twelve runs of one Berlin day with the defaults (five searchers, $7), each request
         costing $0.40, the marks saved after each delivered run."""
         monkeypatch.setattr(web_search, "_client", lambda: FakeClient(default=_answer([], usage=USAGE_040)))
         searched = []
@@ -522,7 +538,7 @@ class TestTheBudget:
             searched += web_search.REPORT["groups"]
             source_cadence.save(source_cadence.run_marks())
         assert set(searched) == {g["id"] for g in web_search.GROUPS}
-        assert _ledger(tmp_path)["days"]["2026-12-07"]["usd"] <= 9.0
+        assert _ledger(tmp_path)["days"]["2026-12-07"]["usd"] <= 7.0
 
 
 # -- searchers at once ------------------------------------------------------------------------------
@@ -562,7 +578,7 @@ class GateClient(FakeClient):
 class TestSearchersAtOnce:
     def test_five_searchers_take_five_groups_at_once(self, monkeypatch, tmp_path):
         client = GateClient(default=_answer([]), together=5)
-        _run(monkeypatch, client, now=_utc(5, 21, 10), groups=5, searchers=5)   # the last run: $9 to spend
+        _run(monkeypatch, client, now=_utc(5, 21, 10), groups=5, searchers=5)   # the last run: $7 to spend
         assert client.most_open == 5
         assert sorted(web_search.REPORT["groups"]) == ["g0", "g1", "g2", "g3", "g4"]
         assert web_search.REPORT["searchers_started"] == 5
@@ -572,6 +588,7 @@ class TestSearchersAtOnce:
         assert "(5 searchers)" in web_search.email_line(web_search.REPORT)
 
     def test_searchers_at_once_never_reserve_past_the_share(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("JOBHUNTER_WEB_SEARCH_DAILY_USD", "9")         # the arithmetic of a $9 day
         # The last run with $7.80 spent: a share of $1.20 holds two $0.58 reservations, not three.
         _write_ledger(tmp_path, {"2026-12-05": {"usd": 7.80, "requests": 30, "searches": 90}})
         client = GateClient(default=_answer([], usage=USAGE_040), hold=0.2)
@@ -584,6 +601,7 @@ class TestSearchersAtOnce:
         assert web_search.REPORT["stopped"] == "this run's share of the daily cap is used"
 
     def test_a_searcher_waits_for_the_money_another_frees(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("JOBHUNTER_WEB_SEARCH_DAILY_USD", "9")         # the arithmetic of a $9 day
         # A share of $1.00 holds one reservation at a time; each answer costs $0.10 and frees
         # the rest, so the two searchers take turns until $0.50 is spent.
         _write_ledger(tmp_path, {"2026-12-05": {"usd": 8.00, "requests": 30, "searches": 90}})
@@ -741,6 +759,7 @@ class TestReporting:
         assert web_search.email_line({}) == ""
 
     def test_the_usual_end_of_a_run_is_not_called_a_stop_in_the_email(self, monkeypatch):
+        monkeypatch.setenv("JOBHUNTER_WEB_SEARCH_DAILY_USD", "9")         # the arithmetic of a $9 day
         _run(monkeypatch, FakeClient(default=_answer([], usage=USAGE_040)), now=_utc(5, 13, 10), groups=10)
         assert web_search.REPORT["stopped"] == "this run's share of the daily cap is used"
         assert web_search.email_line(web_search.REPORT) == \
