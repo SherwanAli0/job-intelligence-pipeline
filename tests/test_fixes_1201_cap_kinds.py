@@ -400,7 +400,16 @@ class TestIncompleteAndInconsistentAnswers:
         j = _judge(monkeypatch, reason="Tier 2", **entry)
         assert j["score"] == 30 and j["reason"].startswith("Tier 2")
 
-    def test_a_score_without_the_cap_above_100_counts_as_100(self, monkeypatch):
+    def test_a_score_without_the_cap_above_100_is_never_used(self, monkeypatch):
+        # 2026-12-09: it counted as 100 until then (one answer gave 103); now the model's own
+        # score stays, and the number is kept on the job for the archive.
+        monkeypatch.delenv("JOBHUNTER_SCORE_CAP_RAISE", raising=False)
+        j = _judge(monkeypatch, score=15, reason="Capped at 15: Hamburg", cap=15, cap_kind="place",
+                   uncapped_score=130)
+        assert j["score"] == 15 and j["uncapped_score"] == 130 and j["cap_refused"] is True
+
+    def test_with_the_raise_switch_old_a_score_without_the_cap_above_100_counts_as_100(self, monkeypatch):
+        monkeypatch.setenv("JOBHUNTER_SCORE_CAP_RAISE", "old")
         j = _judge(monkeypatch, score=15, reason="Capped at 15: Hamburg", cap=15, cap_kind="place",
                    uncapped_score=130)
         assert j["score"] == 100 and j["uncapped_score"] == 130
