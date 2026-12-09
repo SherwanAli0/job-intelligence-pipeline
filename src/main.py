@@ -2317,9 +2317,11 @@ def _body_retry_ids() -> set[str]:
 
 
 def _retry_update(ids_in: list[str], path: Path, max_attempts: int,
-                  label: str, what: str) -> set[str]:
+                  label: str, what: str, hold=frozenset(), carry=frozenset()) -> set[str]:
     """Record one more attempt for each id. Returns the ids that still have
-    attempts left and must therefore NOT be marked seen."""
+    attempts left and must therefore NOT be marked seen. An id in `hold` keeps
+    its count, and an id of the file in `carry` that did not fail in this run
+    is kept with its count (2026-12-09, _body_retry_update)."""
     ids = [i for i in dict.fromkeys(ids_in or []) if i]
     try:
         raw = storage.read_text(str(path))
@@ -2329,13 +2331,18 @@ def _retry_update(ids_in: list[str], path: Path, max_attempts: int,
     keep: set[str] = set()
     nxt: dict[str, int] = {}
     for i in ids:
-        n = int(attempts.get(i, 0) or 0) + 1
+        n = int(attempts.get(i, 0) or 0) + (0 if i in hold else 1)
         if n < max_attempts:
             nxt[i] = n
             keep.add(i)
+    carried = [i for i in carry if i in attempts and i not in ids]
+    for i in carried:
+        nxt[i] = int(attempts.get(i, 0) or 0)
+        keep.add(i)
     try:
         # Only ids that failed in THIS run are carried: anything that resolved,
         # vanished or aged out drops off by itself, so the file stays tiny.
+        # (Since 2026-12-09 also the ids in `carry`, see _body_retry_update.)
         if nxt != attempts:             # nothing to record: do not create the file
             storage.write_text(str(path), json.dumps(nxt, indent=1))
     except Exception as e:
@@ -2344,16 +2351,111 @@ def _retry_update(ids_in: list[str], path: Path, max_attempts: int,
         print(f"  [{label}] could not save retry state ({e}) \u2014 marking seen")
         return set()
     if ids:
-        print(f"[{label}] {len(keep)} {what} left unseen for a retry, "
-              f"{len(ids) - len(keep)} given up after {max_attempts} attempts")
+        held = sum(1 for i in ids if i in hold and i in keep)
+        print(f"[{label}] {len(keep) - len(carried)} {what} left unseen for a retry, "
+              f"{len(ids) - (len(keep) - len(carried))} given up after {max_attempts} attempts"
+              + (f" ({held} keep their count: their site refused in this run)" if held else ""))
+    if carried:
+        print(f"[{label}] {len(carried)} {what} of earlier runs keep their count: "
+              "their source or their employer's list was not read in this run")
     return keep
 
 
-def _body_retry_update(unresolved_ids: list[str]) -> set[str]:
+# An ad without text used to lose its count whenever it did not fail in THIS
+# run (2026-12-09): a run that leaves Workday out on purpose (source_cadence)
+# erased every Workday entry, and an employer whose list was refused erased its
+# own, so the ad came back as new (159 Workday ads more than three times from 4
+# to 9 December). An entry now keeps its count when its source was left out of
+# this run, when its Workday employer's list did not answer or was cut short
+# (refused, an error, the time limit), and when its site refused in this run so
+# that its page was not asked (scrapers: refusals are left alone). The three
+# attempts still end every entry that was asked; an entry first kept more than
+# _BODY_RETRY_KEEP_DAYS ago counts as before. Where each entry comes from (its
+# source, the host of its link, the day it was first kept) is kept in
+# body_retry_from.json beside body_retry.json, whose form is unchanged.
+# JOBHUNTER_BODY_RETRY_KEEP_COUNT=off restores the old counting.
+_BODY_RETRY_KEEP_DAYS = 14
+
+
+def _body_retry_keep_count_on() -> bool:
+    return os.environ.get("JOBHUNTER_BODY_RETRY_KEEP_COUNT", "on").strip().lower() != "off"
+
+
+def _body_retry_from_file() -> Path:
+    """Next to body_retry.json (tests point that file at a temporary folder)."""
+    return Path(_BODY_RETRY_FILE).with_name("body_retry_from.json")
+
+
+def _body_retry_update(unresolved_ids: list[str], state: dict | None = None) -> set[str]:
     """Record one more attempt for each unresolved id. Returns the ids that
-    still have attempts left and must therefore NOT be marked seen."""
-    return _retry_update(unresolved_ids, _BODY_RETRY_FILE, _BODY_RETRY_MAX,
-                         "Body retry", "unresolved ads")
+    still have attempts left and must therefore NOT be marked seen. Given the
+    run's state (node_persist), entries this run did not ask or did not meet
+    keep their count (see above)."""
+    if not isinstance(state, dict) or not _body_retry_keep_count_on():
+        return _retry_update(unresolved_ids, _BODY_RETRY_FILE, _BODY_RETRY_MAX,
+                             "Body retry", "unresolved ads")
+    import urllib.parse
+    from datetime import date, timedelta
+    today = date.today()
+    oldest = today - timedelta(days=_BODY_RETRY_KEEP_DAYS)
+    try:
+        raw = storage.read_text(str(_body_retry_from_file()))
+        data = json.loads(raw) if raw else {}
+    except Exception:
+        data = {}
+    known = {str(k): v for k, v in (data.items() if isinstance(data, dict) else ()) if isinstance(v, dict)}
+    rows = {j["id"]: j for j in state.get("all_jobs") or [] if isinstance(j, dict) and j.get("id")}
+    met = set(rows) | {str(i) for j in rows.values() for i in (j.get("_merged_ids") or ())}
+    try:
+        import scrapers as _s
+        refused = _s.refused_hosts()
+        lists_read, lists_cut = _s.workday_lists()
+    except Exception:
+        refused, lists_read, lists_cut = set(), set(), set()
+    skipped = set(state.get("sources_skipped") or ())
+
+    def _host(j: dict) -> str:
+        return urllib.parse.urlsplit(str(j.get("url") or "")).netloc.lower()
+
+    def _since(i: str):
+        """The day the entry was first kept; None (counts as before) when unreadable."""
+        raw_day = (known.get(i) or {}).get("since")
+        if raw_day is None:
+            return today
+        try:
+            return date.fromisoformat(str(raw_day))
+        except ValueError:
+            return None
+
+    def _young(i: str) -> bool:
+        day = _since(i)
+        return day is not None and day >= oldest
+
+    def _not_read(ctx: dict) -> bool:
+        source, host = ctx.get("source"), ctx.get("host")
+        if source in skipped:
+            return True
+        return source == "Workday-CXS" and (host not in lists_read or host in lists_cut)
+
+    ids = [i for i in dict.fromkeys(unresolved_ids or []) if i]
+    hold = {i for i in ids if i in rows and _host(rows[i]) in refused and _young(i)}
+    carry = {i for i, ctx in known.items() if i not in met and _young(i) and _not_read(ctx)}
+    keep = _retry_update(ids, _BODY_RETRY_FILE, _BODY_RETRY_MAX, "Body retry", "unresolved ads",
+                         hold=hold, carry=carry)
+    after = {}
+    for i in keep:
+        if i in rows:
+            day = _since(i) or today
+            after[i] = {"source": str(rows[i].get("source") or ""), "host": _host(rows[i]),
+                        "since": day.isoformat()}
+        elif i in known:
+            after[i] = known[i]
+    if after != known:                  # nothing to record: do not create the file
+        try:
+            storage.write_text(str(_body_retry_from_file()), json.dumps(after, indent=1))
+        except Exception as e:
+            print(f"  [Body retry] could not save where the kept ads come from ({type(e).__name__})")
+    return keep
 
 
 # Jobs the model returned no score for (API outage, malformed response) used to
@@ -4900,7 +5002,7 @@ def node_persist(state: dict) -> dict:
         today = _date.today().isoformat()
         # ...except ads whose body could not be fetched this run: those stay
         # unseen for a bounded number of retries (_body_retry_update).
-        retry = _body_retry_update(state.get("body_unresolved") or [])
+        retry = _body_retry_update(state.get("body_unresolved") or [], state)
         # ...and jobs the model returned no score for (see _score_retry_update),
         # with their rows for the next runs (2026-12-04).
         from scorer import SCORER_FAILED_PREFIX

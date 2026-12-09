@@ -377,7 +377,8 @@ class TestWorkdayTwoPasses:
         def answer(search, offset):
             return [self._jp("Junior Data Scientist", 1), self._jp("Data Scientist", 2)] if (search == "junior" and offset == 0) else []
         self._setup(monkeypatch, answer)
-        known = {"https://nvidia.wd5.myworkdayjobs.com/job/x/1"}
+        # 2026-12-09: the link carries the site (scrapers._wd_job_link); the base pass returns that form.
+        known = {"https://nvidia.wd5.myworkdayjobs.com/Site/job/x/1"}
         out = scrapers._workday_cxs_tenant(("nvidia", "wd5", "Site"), None, "fulltime", known)
         assert [r["title"] for r in out] == ["Data Scientist"]
 

@@ -377,6 +377,58 @@ def body_fetch_report(top: int = 8) -> str:
     return "; ".join(r for _, r in rows[:top])
 
 
+# -- Refusals in this run (2026-12-09) ----------------------------------------------
+# The owner's rule: a site that refuses is waited out or left alone, never asked
+# again at once. From 4 to 9 December the Workday reader asked an employer's next
+# single ad 0.15 s after a refusal (10,459 refused single-ad requests in 62 runs),
+# and the later text fetch (main._fill_missing_bodies) asked a refused page again
+# 2 s later, also on hosts that had refused earlier in the run. A host that
+# answers 429, 451 or 503 (LinkedIn also 403 and 999, as in its lane) is now noted
+# for the run: the Workday reader asks none of that employer's single ads again
+# (_wd_refuse) and the later text fetch asks that host nothing more, nor a host
+# the Workday reader found refusing. Their rows go on without text to the retry
+# path, which keeps their count (main._body_retry_update). Nothing waits in a
+# loop and nothing is asked faster to make up for it.
+# JOBHUNTER_REFUSALS_LEFT_ALONE=off restores the old behaviour.
+_REFUSALS = (429, 451, 503)
+_TEXT_REFUSED: set = set()          # hosts that refused the later text fetch in this run
+_TEXT_ASKING = threading.local()    # .on while a worker of the later text fetch asks one page
+
+
+def refusals_left_alone() -> bool:
+    return os.environ.get("JOBHUNTER_REFUSALS_LEFT_ALONE", "on").strip().lower() != "off"
+
+
+def _url_host(url: str) -> str:
+    return urllib.parse.urlsplit(url or "").netloc.lower()
+
+
+def _is_refusal(url: str, status) -> bool:
+    return status in _REFUSALS or (status in _LI_REFUSED and "linkedin.com" in _url_host(url))
+
+
+def _text_refuse(url: str) -> None:
+    with _BODY_LOCK:
+        _TEXT_REFUSED.add(_url_host(url))
+
+
+def _text_refused(url: str) -> bool:
+    """Has the host of `url` refused in this run: the later text fetch, or the Workday reader?"""
+    host = _url_host(url)
+    with _BODY_LOCK:
+        if host in _TEXT_REFUSED:
+            return True
+    return _wd_refused_run(host)
+
+
+def refused_hosts() -> set:
+    """The hosts that refused in this run (main._body_retry_update: their ads were not asked)."""
+    with _BODY_LOCK:
+        hosts = set(_TEXT_REFUSED)
+    with _WD_STATS_LOCK:
+        return hosts | _WD_REFUSED_RUN
+
+
 # -- Boards that were read as a whole (2026-11-17) -------------------------------
 # Greenhouse, Lever, Ashby, Personio, Recruitee, Workable, Teamtailor and
 # Breezy hand over a company's whole list of open jobs in one answer. A job this run sees for the first time on
@@ -522,7 +574,8 @@ _LINKEDIN_SLOW_LANE_WORKERS = 2   # LinkedIn drops concurrent description fetche
 def _enrich_jobspy_descriptions(jobs: list[dict], quiet: bool = False,
                                 screen_titles: bool = True, stats: list | None = None,
                                 linkedin_workers: int | None = None,
-                                linkedin_pause: float = 0.5, once: list | None = None) -> None:
+                                linkedin_pause: float = 0.5, once: list | None = None,
+                                leave_refused: bool | None = None) -> None:
     """Fill in descriptions for title-plausible jobs. Mutates in place.
 
     A quiet call adds [fetched, needed, skipped on title] to `stats`, or to
@@ -538,8 +591,18 @@ def _enrich_jobspy_descriptions(jobs: list[dict], quiet: bool = False,
     already passed the employment-form filter, so a seniority word in the
     title ("Intern - Office of the Chief Data Officer", "Praktikum Expert
     Systems") is no reason to skip the fetch - skipping there meant the ad
-    could only ever fail the language test."""
+    could only ever fail the language test.
+
+    `leave_refused` (2026-12-09), by default on for that call, the later text
+    fetch of a run: a refused page is not asked again, and a host that refused
+    in this run (here, or the Workday reader) is asked nothing more; see
+    "Refusals in this run" above. The call starts the run's record afresh."""
     from filters import title_is_worth_fetching
+
+    leave = ((not screen_titles) if leave_refused is None else bool(leave_refused)) and refusals_left_alone()
+    if leave:
+        with _BODY_LOCK:
+            _TEXT_REFUSED.clear()
 
     need, skipped_title, already = [], 0, 0
     for j in jobs:
@@ -556,6 +619,18 @@ def _enrich_jobspy_descriptions(jobs: list[dict], quiet: bool = False,
         truncated = len(need) - _JOBSPY_DESC_CAP
         need = need[:_JOBSPY_DESC_CAP]
 
+    def _ask(u: str) -> str:
+        if not leave:
+            return _fetch_full_description(u)
+        if _text_refused(u):
+            _body_note(u, "refused earlier in this run")
+            return ""
+        _TEXT_ASKING.on = True
+        try:
+            return _fetch_full_description(u)
+        finally:
+            _TEXT_ASKING.on = False
+
     def _fetch(j):
         url = j.get("url", "")
         if once is not None and "linkedin.com" in url:
@@ -563,16 +638,17 @@ def _enrich_jobspy_descriptions(jobs: list[dict], quiet: bool = False,
             if len(text) > len(j.get("description") or ""):
                 j["description"] = text[:5000]
             return [j] if text else []
-        text = _fetch_full_description(url)
-        if not text and "linkedin.com" in url:
+        text = _ask(url)
+        if not text and "linkedin.com" in url and not (leave and _text_refused(url)):
             # LinkedIn softly throttles bursts by serving empty pages rather
-            # than a status code. One paced retry recovers most of them.
+            # than a status code. One paced retry recovers most of them. Never
+            # after a refusal (2026-12-09).
             time.sleep(1.0)
-            text = _fetch_full_description(url)
+            text = _ask(url)
         # The employer's own page, when the aggregator page gave nothing.
         direct = j.get("apply_url") or ""
         if not text and direct.startswith("http") and direct != url:
-            text = _fetch_full_description(direct)
+            text = _ask(direct)
         if len(text) > len(j.get("description") or ""):
             j["description"] = text[:5000]
         return [j] if text else []
@@ -587,7 +663,8 @@ def _enrich_jobspy_descriptions(jobs: list[dict], quiet: bool = False,
         fetched += _parallel_collect(other, _fetch, "desc")
     if li:
         def _fetch_paced(j):
-            time.sleep(linkedin_pause)
+            if not (leave and _text_refused(j.get("url") or "")):    # no pause for a page not asked
+                time.sleep(linkedin_pause)
             return _fetch(j)
         fetched += _parallel_collect(li, _fetch_paced, "desc-linkedin",
                                      workers=linkedin_workers or _LINKEDIN_SLOW_LANE_WORKERS)
@@ -1684,7 +1761,11 @@ def _scrape_workday_tenant(tenant: str, site: str, company_name: str) -> list[di
                     title = item.get("title", "")
                     location = item.get("locationsText", "Germany")
                     path = item.get("externalPath", "")
-                    job_url = f"https://{tenant}.{dc}.myworkdayjobs.com/{site}/job/{path}" if path else ""
+                    # externalPath starts with /job/: the link had it twice
+                    # ("/{site}/job//job/...") until 2026-12-09 (_wd_job_link).
+                    host = f"{tenant}.{dc}.myworkdayjobs.com"
+                    job_url = ("" if not path else _wd_job_link(host, site, path) if _wd_site_links()
+                               else f"https://{host}/{site}/job/{path}")
                     if title:
                         results.append(job(title, company_name, location, job_url, "Workday"))
                 break  # found working datacenter
@@ -2159,13 +2240,18 @@ def _fetch_full_description(url: str, once: list | None = None) -> str:
         return ""
     try:
         r = _guarded_get(url, headers=HEADERS, timeout=10)
+        leave = getattr(_TEXT_ASKING, "on", False)     # the later text fetch (2026-12-09)
         if once is not None:
             once.append(r.status_code)
+        elif leave and _is_refusal(url, r.status_code):
+            _text_refuse(url)              # not asked again at once, nor later in this run
         elif r.status_code in (429, 500, 502, 503, 504):
             # One paced retry: a throttled or briefly failing page is not a
             # verdict on the ad (43 of 101 body fetches failed on 2026-11-11).
             time.sleep(2.0)
             r = _guarded_get(url, headers=HEADERS, timeout=15)
+            if leave and _is_refusal(url, r.status_code):
+                _text_refuse(url)
         if r.status_code != 200:
             _body_note(url, f"HTTP {r.status_code}")
             return ""
@@ -2701,7 +2787,7 @@ _WD_SEARCH_LIMIT = 100            # postings walked per search string
 _WD_BUDGET_SECONDS = int(os.environ.get("JOBHUNTER_WD_BUDGET", "480"))
 _WD_FT_BUDGET_SECONDS = int(os.environ.get("JOBHUNTER_WD_FT_BUDGET", "300"))
 _WD_KEEP_FULLTIME = 10            # of the detail slots, at most this many go to the full-time pass
-_WD_STATS = {"searches_skipped": 0, "details_skipped": 0}
+_WD_STATS = {"searches_skipped": 0, "details_skipped": 0, "details_refused": 0}
 # Tenants whose reply showed they ignore the Germany country facet (this run).
 _WD_FACET_IGNORED: set = set()
 _WD_STATS_LOCK = threading.Lock()
@@ -2745,11 +2831,61 @@ _WD_ANSWER_TENANTS: dict = {}
 _WD_RETRY_CAP = 60
 _WD_WARNINGS: list = []
 
+# Employers (hosts) that refused in this run (2026-12-09, "Refusals in this run"
+# above): the list stage left them alone (a 403, or a refusal it could not wait
+# out), or a single ad was refused. None of their single ads is asked again in
+# this run. The pass record goes with the pass's answers; the run record is shared
+# by both passes and the later text fetch, and is cleared when a run, or its
+# Workday read, begins. Which employers' lists answered, and which were cut short
+# (left alone, an error, the time limit), is kept for the retry counts
+# (main._body_retry_update).
+_WD_REFUSED_PASS: set = set()
+_WD_REFUSED_RUN: set = set()
+_WD_LIST_READ: set = set()
+_WD_LIST_CUT: set = set()
+
 
 def _wd_note(stage: str, status, tenant: str) -> None:
     with _WD_STATS_LOCK:
         _WD_ANSWERS[(stage, status)] += 1
         _WD_ANSWER_TENANTS.setdefault((stage, status), set()).add(tenant)
+
+
+def _wd_refuse(host: str) -> None:
+    """`host` refused: none of its single ads is asked again in this run."""
+    if refusals_left_alone():
+        with _WD_STATS_LOCK:
+            _WD_REFUSED_PASS.add(host.lower())
+            _WD_REFUSED_RUN.add(host.lower())
+
+
+def _wd_refused(host: str) -> bool:
+    if not refusals_left_alone():
+        return False
+    with _WD_STATS_LOCK:
+        return host.lower() in _WD_REFUSED_PASS
+
+
+def _wd_refused_run(host: str) -> bool:
+    if not refusals_left_alone():
+        return False
+    with _WD_STATS_LOCK:
+        return host.lower() in _WD_REFUSED_RUN
+
+
+def _wd_run_reset() -> None:
+    """A run, or its Workday read, begins: no employer has refused or been read yet."""
+    with _WD_STATS_LOCK:
+        _WD_REFUSED_PASS.clear()
+        _WD_REFUSED_RUN.clear()
+        _WD_LIST_READ.clear()
+        _WD_LIST_CUT.clear()
+
+
+def workday_lists() -> tuple[set, set]:
+    """(hosts whose list answered in this run, hosts whose list was cut short in this run)."""
+    with _WD_STATS_LOCK:
+        return set(_WD_LIST_READ), set(_WD_LIST_CUT)
 
 
 def _wd_retry_wait(r) -> float:
@@ -2764,6 +2900,7 @@ def _wd_answers_reset() -> None:
     with _WD_STATS_LOCK:
         _WD_ANSWERS.clear()
         _WD_ANSWER_TENANTS.clear()
+        _WD_REFUSED_PASS.clear()
 
 
 def _wd_answers_line(label: str) -> str:
@@ -2778,6 +2915,18 @@ def _wd_answers_line(label: str) -> str:
         who = names.get((stage, status), [])
         parts.append(f"{stage} {status} x{n} ({', '.join(who[:6])}{', ...' if len(who) > 6 else ''})")
     return f"  [{label}] answers other than 200: " + "; ".join(parts)
+
+
+def _wd_refused_line(label: str) -> str:
+    """One log line for the single ads this pass did not ask after a refusal, or ""."""
+    with _WD_STATS_LOCK:
+        n = _WD_STATS.get("details_refused", 0)
+        who = sorted(h.split(".")[0] for h in _WD_REFUSED_PASS)
+    if not n:
+        return ""
+    return (f"  [{label}] {n} single ads not asked, their employer having refused in this run "
+            f"({len(who)}: {', '.join(who[:6])}{', ...' if len(who) > 6 else ''}); "
+            "their rows go on without text, to the retry")
 
 
 def workday_warnings() -> list[str]:
@@ -2806,6 +2955,25 @@ def _wd_headers(host: str) -> dict:
     }
 
 
+def _wd_site_links() -> bool:
+    return os.environ.get("JOBHUNTER_WORKDAY_LINK_SITE", "on").strip().lower() != "off"
+
+
+def _wd_job_link(host: str, site: str, path: str) -> str:
+    """The public address of one posting: https://{host}/{site}{path}, where
+    path is the list's externalPath (/job/...). Until 2026-12-09 the link was
+    built without the site: such links answer 404 (681 times in the later text
+    fetch from 4 to 9 December, and every Workday link in an email was dead),
+    while the same address with the site answers 200 and carries the ad as
+    JSON-LD. JOBHUNTER_WORKDAY_LINK_SITE=off builds the old link. "" without
+    a path."""
+    if not path:
+        return ""
+    if not path.startswith("/"):
+        path = "/" + path
+    return f"https://{host}/{site}{path}" if _wd_site_links() else f"https://{host}{path}"
+
+
 def _wd_fetch_description(host: str, tenant: str, site: str, external_path: str) -> str:
     """
     Second-stage GET to pull the full job description.
@@ -2822,6 +2990,8 @@ def _wd_fetch_description(host: str, tenant: str, site: str, external_path: str)
         r = _guarded_get(detail_url, headers=_wd_headers(host), timeout=10)
         if r.status_code != 200:
             _wd_note("detail", r.status_code, tenant)
+            if r.status_code in _REFUSALS:
+                _wd_refuse(host)            # 2026-12-09: no further single ad of it in this run
             return ""
         info = (r.json().get("jobPostingInfo") or {})
         desc_html = info.get("jobDescription", "") or ""
@@ -2912,6 +3082,7 @@ def _workday_cxs_tenant(entry, deadlines=None, mode="all", known=frozenset()) ->
     facet_judged = False                # the first faceted reply with postings decides
     retried = False                     # one wait after a 429 or 503 per tenant
     refused = False                     # a 403, or a second 429/503: leave this tenant alone
+    answered = cut = False              # for the retry counts (2026-12-09): a list answer; a search cut short
     try:
         for search in searches:
             if refused:
@@ -2923,6 +3094,7 @@ def _workday_cxs_tenant(entry, deadlines=None, mode="all", known=frozenset()) ->
                 if time.time() >= list_stop:
                     if offset == 0:
                         _wd_count("searches_skipped")
+                    cut = True
                     break
                 payload = dict(_WD_PAYLOAD)
                 payload["appliedFacets"] = facets
@@ -2947,9 +3119,16 @@ def _workday_cxs_tenant(entry, deadlines=None, mode="all", known=frozenset()) ->
                 if r.status_code != 200:
                     _wd_note("list", r.status_code, tenant)
                     # A refusal ends the tenant for this run; any other error
-                    # (404 for one search, a 500) ends only this search.
-                    refused = r.status_code in (403, 429, 503)
+                    # (404 for one search, a 500) ends only this search. A 451
+                    # is a refusal too (2026-12-09) and is not waited for: it is
+                    # what the robots guard answers when robots.txt disallows the
+                    # address or cannot be reached, which holds for the whole run
+                    # (115 such answers on 5 December 08:00, one per search).
+                    refused = r.status_code in (403, 429, 503) or (
+                        r.status_code == 451 and refusals_left_alone())
+                    cut = True
                     break
+                answered = True
                 data = r.json() or {}
                 postings = data.get("jobPostings", []) or []
                 if not postings:
@@ -2973,7 +3152,7 @@ def _workday_cxs_tenant(entry, deadlines=None, mode="all", known=frozenset()) ->
                     if not any(k in title.lower() for k in _WD_AI_KEYWORDS):
                         continue
                     path = jp.get("externalPath", "") or ""
-                    if path and f"https://{host}{path}" in known:
+                    if path and _wd_job_link(host, site, path) in known:
                         continue
                     cands.setdefault(path or title, {
                         "title": title,
@@ -2989,7 +3168,15 @@ def _workday_cxs_tenant(entry, deadlines=None, mode="all", known=frozenset()) ->
                 offset += 20
                 time.sleep(0.3)
     except Exception as e:
+        cut = True
         print(f"  [WD-CXS/{tenant}] failed: {e}")
+    if refused:
+        _wd_refuse(host)                # none of its single ads in this run (2026-12-09)
+    with _WD_STATS_LOCK:
+        if answered:
+            _WD_LIST_READ.add(host.lower())
+        if cut or refused:
+            _WD_LIST_CUT.add(host.lower())
 
     # Phase 2 - RANK. Base / all: student-form titles first, then junior ones,
     # then the rest. Full-time pass: tech titles first (the title gate in
@@ -3024,8 +3211,15 @@ def _workday_cxs_tenant(entry, deadlines=None, mode="all", known=frozenset()) ->
             _wd_count("details_skipped", len(picked) - n)    # the lowest-ranked ones
             break
         try:
-            job_url = f"https://{host}{c['path']}" if c["path"] else list_url
-            desc = _wd_fetch_description(host, tenant, site, c["path"])
+            job_url = _wd_job_link(host, site, c["path"]) or list_url
+            # 2026-12-09: once this employer has refused in this run (its list
+            # left alone, or a single ad refused) none of its single ads is
+            # asked; the row goes on without text, with its link, to the retry
+            # path. No wait and no faster asking makes up for it.
+            ask = not _wd_refused(host)
+            desc = _wd_fetch_description(host, tenant, site, c["path"]) if ask else ""
+            if not ask:
+                _wd_count("details_refused")
             location = c["location"]
             if c["de_facet"] and not _de_place(location) and not _foreign_place(location):
                 # The facet proved Germany; "2 Locations" alone would be
@@ -3044,7 +3238,8 @@ def _workday_cxs_tenant(entry, deadlines=None, mode="all", known=frozenset()) ->
             if not desc:
                 row["_stub"] = True       # a link is not an ad body
             out.append(row)
-            time.sleep(0.15)  # rate-limit description fetches
+            if ask:
+                time.sleep(0.15)  # rate-limit description fetches
         except Exception:
             continue
     return out
@@ -3068,15 +3263,16 @@ def scrape_workday_cxs() -> list[dict]:
     t0 = time.time()
     plan = _wd_plan(t0)
     with _WD_STATS_LOCK:
-        _WD_STATS.update(searches_skipped=0, details_skipped=0)
+        _WD_STATS.update(searches_skipped=0, details_skipped=0, details_refused=0)
         _WD_FACET_IGNORED.clear()
     _wd_answers_reset()
+    _wd_run_reset()
     _WD_WARNINGS.clear()
     results = _parallel_collect(_wd_tenants_quick_first(),
                                 lambda e: _workday_cxs_tenant(e, plan["base"], "base"), "WD-CXS")
-    line = _wd_answers_line("WD-CXS")
-    if line:
-        print(line)
+    for line in (_wd_answers_line("WD-CXS"), _wd_refused_line("WD-CXS")):
+        if line:
+            print(line)
     with _WD_STATS_LOCK:
         refused = {t for (stage, _s), ts in _WD_ANSWER_TENANTS.items() if stage == "list" for t in ts}
     if not results and refused:
@@ -3102,16 +3298,18 @@ def scrape_workday_cxs_fulltime() -> list[dict]:
     t0 = time.time()
     plan = _wd_ft_plan(t0)
     with _WD_STATS_LOCK:
-        _WD_STATS.update(searches_skipped=0, details_skipped=0)
+        _WD_STATS.update(searches_skipped=0, details_skipped=0, details_refused=0)
     known = frozenset(_WD_BASE_URLS)
     _wd_answers_reset()
+    with _WD_STATS_LOCK:
+        _WD_REFUSED_PASS.update(_WD_REFUSED_RUN)     # employers that refused the base pass (2026-12-09)
     results = _parallel_collect(_wd_tenants_quick_first(),
                                 lambda e: _workday_cxs_tenant(e, plan["fulltime"], "fulltime", known), "WD-CXS-FT")
     print(f"  [WD-CXS-FT] {len(results)} entry-level full-time jobs in {time.time() - t0:.0f}s "
           f"(budget {_WD_FT_BUDGET_SECONDS}s)")
-    line = _wd_answers_line("WD-CXS-FT")
-    if line:
-        print(line)
+    for line in (_wd_answers_line("WD-CXS-FT"), _wd_refused_line("WD-CXS-FT")):
+        if line:
+            print(line)
     if _WD_STATS["searches_skipped"] or _WD_STATS["details_skipped"]:
         print(f"  [WD-CXS-FT] time limit reached: {_WD_STATS['searches_skipped']} search passes and "
               f"{_WD_STATS['details_skipped']} detail fetches skipped")
@@ -7112,6 +7310,8 @@ def scrape_all() -> list[dict]:
     _robots.reset()
     with _BODY_LOCK:
         _BODY_OUTCOMES.clear()
+        _TEXT_REFUSED.clear()
+    _wd_run_reset()           # refusals and Workday lists are this run's alone (2026-12-09)
     all_jobs: list[dict] = []
 
     scrapers_in_order = [
