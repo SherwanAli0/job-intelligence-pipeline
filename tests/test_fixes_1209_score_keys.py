@@ -38,20 +38,20 @@ H45 = "claude-haiku-4-5-20251001"
 H55 = "claude-haiku-5-5"
 S55 = "claude-sonnet-5-5"
 
-# The ten ads of the group of 7 December, in its order (titles shortened, no employers), and the
-# verdict each one got from the model in words of its own ad.
+# A group of ten like the one of 7 December (invented titles of the same kinds), in its order, and the
+# verdict each one should get, in words of its own ad.
 DEC7 = [
-    ("Werkstudent ECM Migration (w/m/d)", 35, "Tier 3 IT work without a data or AI component"),
-    ("HiWi Informatik-Workshops", 25, "Off-target: workshop delivery, no technical content"),
-    ("Intern International Category Management, Tableware", 28, "Off-target: category management"),
-    ("Werkstudent Nebenjob Grafikdesign, KI-Content & E-Commerce", 28,
+    ("Werkstudent Document Migration (w/m/d)", 35, "Tier 3 IT work without a data or AI component"),
+    ("HiWi Programming Workshops for Pupils", 25, "Off-target: workshop delivery, no technical content"),
+    ("Intern Category Management Kitchenware", 28, "Off-target: category management"),
+    ("Werkstudent Side Job Graphic Design & Shop Content", 28,
      "Off-target: graphic design and product photography"),
-    ("Working Student ECM AI Integration (f/m/d)", 78, "Tier 1 Werkstudent AI: LLMs, AI agents, MCP (+15)"),
-    ("Praktikum Vorstudie Elektromotoren", 25, "Hardware domain, no AI or data work"),
+    ("Working Student AI Integration (f/m/d)", 78, "Tier 1 Werkstudent AI: LLMs, AI agents, MCP (+15)"),
+    ("Praktikum Electric Motor Study", 25, "Hardware domain, no AI or data work"),
     ("Praktikant IT Project Management", 18, "IT project management without a data component"),
-    ("NextGen Talent Internship - Junior SAP Consulting", 15, "Capped at 15: on-site outside Germany"),
-    ("Internship AI in Mechanical Development", 72, "Tier 1 internship AI: LLMs, Python, Power BI"),
-    ("Working Student Global Procurement", 45, "Procurement work, adjacent Tier 3"),
+    ("Talent Internship Junior ERP Consulting (abroad)", 15, "Capped at 15: on-site outside Germany"),
+    ("Internship AI in Mechanical Engineering", 72, "Tier 1 internship AI: LLMs, Python, Power BI"),
+    ("Working Student Procurement", 45, "Procurement work, adjacent Tier 3"),
 ]
 VERDICT = {title: (score, reason) for title, score, reason in DEC7}
 
@@ -228,18 +228,18 @@ class TestTheShiftedAnswerOf7December:
         monkeypatch.setattr(scorer, "client", model)
         scorer._score_batch(jobs, model=H45, cv_profile="profile")
         got = _scores(jobs)
-        assert got["Werkstudent Nebenjob Grafikdesign, KI-Content & E-Commerce"] == 28     # not 78
-        assert got["Working Student ECM AI Integration (f/m/d)"] == 78                      # not 20
-        assert got["Internship AI in Mechanical Development"] == 72                         # not 15
-        assert got["NextGen Talent Internship - Junior SAP Consulting"] == 15               # not 72
+        assert got["Werkstudent Side Job Graphic Design & Shop Content"] == 28             # not 78
+        assert got["Working Student AI Integration (f/m/d)"] == 78                          # not 20
+        assert got["Internship AI in Mechanical Engineering"] == 72                         # not 15
+        assert got["Talent Internship Junior ERP Consulting (abroad)"] == 15                # not 72
         assert got == {title: score for title, score, _ in DEC7}
         # the seven shifted verdicts were not applied: their jobs were asked again, by themselves
         assert scorer.SCORE_CHECKS["key_mismatch"] == 7
         assert scorer.SCORE_CHECKS["left_out"] == 7
         assert model.titles(2) == [t for t, _, _ in DEC7[2:9]]
         out = capsys.readouterr().out
-        assert "the verdict for job 3 (Werkstudent Nebenjob Grafikdesign" in out
-        assert "carries the key of job 4 (Working Student ECM AI Integration" in out
+        assert "the verdict for job 3 (Werkstudent Side Job Graphic Design" in out
+        assert "carries the key of job 4 (Working Student AI Integration" in out
 
     def test_without_a_usable_second_answer_the_shifted_jobs_keep_their_rows(self, monkeypatch, tmp_path):
         jobs = _dec7()
