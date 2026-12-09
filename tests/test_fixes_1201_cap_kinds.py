@@ -32,6 +32,7 @@ import evidence
 import main
 import scorer
 import scrapers
+from answer_keys import keyed_entries, keyed_response
 
 
 @pytest.fixture
@@ -243,7 +244,8 @@ def _answer(entries):
 
 
 class _Model:
-    """messages.create gives every request the answer `reply(titles)`."""
+    """messages.create gives every request the answer `reply(titles)`, each verdict with
+    the key of the job at its index (2026-12-09, answer_keys)."""
 
     def __init__(self, reply):
         self.calls = []
@@ -253,7 +255,8 @@ class _Model:
             @staticmethod
             def create(**kw):
                 outer.calls.append(kw)
-                return reply(re.findall(r"^\[\d+\] Title: (.*)$", kw["messages"][0]["content"], re.M))
+                return keyed_response(reply(re.findall(r"^\[\d+\] Title: (.*)$", kw["messages"][0]["content"], re.M)),
+                                      kw)
 
         self.messages = _Messages()
 
@@ -286,7 +289,8 @@ class TestTheKindOfACap:
         assert item["properties"]["cap_kind"] == {"type": "string", "enum": list(scorer._CAP_KINDS)}
         assert item["properties"]["uncapped_score"] == {"type": "integer"}
         assert item["properties"]["cap"] == {"type": "integer"}            # as before
-        assert item["required"] == ["index", "score", "reason"]              # both new fields are optional
+        # both new fields are optional; the key of the job is required since 2026-12-09
+        assert item["required"] == ["key", "index", "score", "reason"]
         assert {"place", "german", "work_authorization", "domain", "experience", "other"} <= set(scorer._CAP_KINDS)
 
     def test_the_output_format_asks_for_both_and_names_every_kind(self):
@@ -461,7 +465,8 @@ class TestTheBatchRouteAndTheArchive:
                 return NS(id=batch_id, processing_status="ended")
 
             def results(self, batch_id):
-                yield NS(custom_id="g0", result=NS(type="succeeded", message=_answer(entries)))
+                yield NS(custom_id="g0", result=NS(type="succeeded",
+                                                   message=_answer(keyed_entries(entries, scorer._build_prompt(g0)))))
 
         model = _Model(lambda t: _answer([]))
         model.messages.batches = _Batches()

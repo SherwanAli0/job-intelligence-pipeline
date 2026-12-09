@@ -27,6 +27,7 @@ import pytest
 import application_kit
 import config
 import main
+from answer_keys import keyed_entries
 
 
 EN = ("You will build data pipelines and machine learning models with Python and SQL in an "
@@ -689,7 +690,8 @@ from types import SimpleNamespace as NS
 
 
 def _model(score_of):
-    """A fake model: score_of(title) gives the score, or None to leave the job out of the answer."""
+    """A fake model: score_of(title) gives the score, or None to leave the job out of the answer.
+    Each verdict carries the key of the job at its index (2026-12-09, answer_keys)."""
     calls = []
 
     class _Messages:
@@ -697,8 +699,8 @@ def _model(score_of):
         def create(**kw):
             calls.append(kw)
             titles = re.findall(r"^\[\d+\] Title: (.*)$", kw["messages"][0]["content"], re.M)
-            entries = [{"index": i, "score": score_of(t), "reason": "Tier 1 match"}
-                       for i, t in enumerate(titles) if score_of(t) is not None]
+            entries = keyed_entries([{"index": i, "score": score_of(t), "reason": "Tier 1 match"}
+                                     for i, t in enumerate(titles) if score_of(t) is not None], kw)
             return NS(content=[NS(type="text", text=json.dumps({"scores": entries}))], stop_reason="end_turn",
                       usage=None)
     return NS(messages=_Messages(), calls=calls)
@@ -1074,7 +1076,7 @@ class TestAScoreThatIsNoWholeNumber:
                 @staticmethod
                 def create(**kw):
                     calls.append(kw)
-                    return NS(content=[NS(type="text", text=json.dumps({"scores": [entry]}))],
+                    return NS(content=[NS(type="text", text=json.dumps({"scores": keyed_entries([entry], kw)}))],
                               stop_reason="end_turn", usage=None)
             monkeypatch.setattr(scorer, "client", NS(messages=_M()))
             j = _job("Working Student Data Science", id="s1")

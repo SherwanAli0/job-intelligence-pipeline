@@ -40,6 +40,7 @@ import application_kit
 import main
 import scorer
 import scrapers
+from answer_keys import keyed_response
 
 H55 = "claude-haiku-5-5"
 H45 = "claude-haiku-4-5-20251001"
@@ -92,7 +93,8 @@ def _answer_all(kw, n, score=70):
 
 class Model:
     """messages.create: `reply(kwargs, n)` gives the response to call n (from 1),
-    or an exception to raise."""
+    or an exception to raise. Each verdict carries the key of the job at its index
+    (2026-12-09, answer_keys)."""
 
     def __init__(self, reply):
         self.calls = []
@@ -105,7 +107,7 @@ class Model:
                 result = reply(kw, len(outer.calls))
                 if isinstance(result, BaseException):
                     raise result
-                return result
+                return keyed_response(result, kw)
 
         self.messages = _Messages()
 
@@ -136,7 +138,8 @@ class BatchModel(Model):
                     if res == "errored":
                         yield NS(custom_id=r["custom_id"], result=NS(type="errored"))
                     else:
-                        yield NS(custom_id=r["custom_id"], result=NS(type="succeeded", message=res))
+                        yield NS(custom_id=r["custom_id"],
+                                 result=NS(type="succeeded", message=keyed_response(res, r["params"])))
 
             def cancel(self, batch_id):
                 pass

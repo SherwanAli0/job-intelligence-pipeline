@@ -6,6 +6,7 @@ Pipeline:
   2. _score_batch()      - Claude Haiku scores the remaining jobs in batches of 10
 """
 
+import hashlib
 import json
 import os
 import re
@@ -287,10 +288,13 @@ SCORE_BATCH_MEANS: list = []
 #   cap_no_kind       caps applied although the answer named no kind of the list
 #   cap_unconfirmed   cap fields below the score whose reason does not say that
 #                     cap applied (kept)
+# 2026-12-09 (_apply_scores, _job_keys):
+#   key_mismatch      verdicts not applied because their key was missing or was
+#                     not the key of the job at their index (the job is asked again)
 SCORE_CHECKS: dict = {"unscored": 0, "left_out": 0, "cut_off": 0, "asked_again": 0,
                       "capped": 0, "cap_mismatch": 0, "cap_ignored": 0,
                       "cap_refused": 0, "cap_refused_kept": 0, "cap_no_kind": 0,
-                      "cap_unconfirmed": 0}
+                      "cap_unconfirmed": 0, "key_mismatch": 0}
 
 # Two-stage scoring (budget mode):
 #   Stage 2 - Haiku scores everything that survives the pre-screen (cheap bulk)
@@ -338,6 +342,11 @@ _CAP_KINDS = ("work_authorization", "employment_form", "german", "experience", "
               "domain", "research", "stack", "off_target", "place", "other")
 _CAP_KIND_LIST = ", ".join(_CAP_KINDS)          # as the OUTPUT FORMAT of the prompt names them
 
+# Every verdict repeats the key of the job it judges, as its first field
+# (2026-12-09, _job_keys). JOBHUNTER_SCORE_KEYS=off restores the request and
+# the reading of before: no keys, the index alone.
+SCORE_KEYS = os.environ.get("JOBHUNTER_SCORE_KEYS", "on").strip().lower() != "off"
+
 _SCORE_SCHEMA = {
     "type": "object",
     "properties": {
@@ -346,6 +355,7 @@ _SCORE_SCHEMA = {
             "items": {
                 "type": "object",
                 "properties": {
+                    **({"key": {"type": "string"}} if SCORE_KEYS else {}),
                     "index": {"type": "integer"},
                     "score": {"type": "integer"},
                     "reason": {"type": "string"},
@@ -361,7 +371,7 @@ _SCORE_SCHEMA = {
                     "cap_kind": {"type": "string", "enum": list(_CAP_KINDS)},
                     "uncapped_score": {"type": "integer"},
                 },
-                "required": ["index", "score", "reason"],
+                "required": (["key"] if SCORE_KEYS else []) + ["index", "score", "reason"],
                 "additionalProperties": False,
             },
         }
@@ -1376,6 +1386,18 @@ def _hard_disqualify(j: dict) -> tuple[bool, str, str]:
 
     return False, "", ""
 
+# What every entry of the answer must carry (OUTPUT FORMAT in _system_prompt).
+# 2026-12-09: the key of the job first (_job_keys); without keys the line of before.
+_ENTRY_RULE_INDEX = ('Each entry MUST have: {"index": N, "score": 0-100, "reason": "ONE concrete sentence: '
+                     'identify the cap that applied OR the tier match, and the single biggest factor."}')
+_ENTRY_RULE_KEYS = ('Each entry MUST have: {"key": "the Key of that job, copied exactly", "index": N, '
+                    '"score": 0-100, "reason": "ONE concrete sentence: identify the cap that applied OR the '
+                    'tier match, and the single biggest factor."}\n'
+                    'Write "key" first, copied from the job you are about to judge, then judge that job: '
+                    'the key tells which job a verdict belongs to.')
+_ENTRY_RULE = _ENTRY_RULE_KEYS if SCORE_KEYS else _ENTRY_RULE_INDEX
+
+
 def _system_prompt(cv_profile: str = CV_PROFILE) -> str:
     F = CANDIDATE_FACTS
     return f"""{SCORER_PROMPT_CONTEXT["intro"]}
@@ -1612,7 +1634,7 @@ OUTPUT FORMAT
 \u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550
 
 Return ONLY a valid JSON array. No preamble, no markdown fences, no commentary.
-Each entry MUST have: {{"index": N, "score": 0-100, "reason": "ONE concrete sentence: identify the cap that applied OR the tier match, and the single biggest factor."}}
+{_ENTRY_RULE}
 
 When a hard cap applied (the HARD CAPS above, the off-target cap at 25 and the work-authorization limit of 15 included), ALSO include "cap": the LOWEST cap that applied, as a number: 15, 20, 25, 35 or 50. Leave "cap" out when no cap applied. If your reason names a cap, "cap" MUST be set, and "score" must not be above it. Set "cap" only for a cap that actually limited your score, never for one you considered and rejected.
 With "cap", ALSO include "cap_kind", what that cap is about, one of: {_CAP_KIND_LIST} ("work_authorization" for a place of work or a work permit outside Germany, "place" for a place in Germany); and "uncapped_score", the score the job would get without that cap (any other cap still holds).
@@ -1633,11 +1655,18 @@ Examples of good reasons:
 Be terse. The reason exists so {F["candidate_name"]} can audit your decisions, not so you can be polite.
 """
 
-USER_TEMPLATE = """Score these {n} jobs. Return a JSON array with one object per job in the same order:
+_USER_TEMPLATE_INDEX = """Score these {n} jobs. Return a JSON array with one object per job in the same order:
 [{{"index": 0, "score": 75, "reason": "one-line reason"}}, ...]
 
 JOBS:
 {jobs_block}"""
+# 2026-12-09: each object names its job by the job's Key first (_job_keys).
+_USER_TEMPLATE_KEYS = """Score these {n} jobs. Return a JSON array with one object per job in the same order. Each object starts with "key", the Key of the job it judges, copied exactly:
+[{{"key": "<Key of job 0>", "index": 0, "score": 75, "reason": "one-line reason"}}, ...]
+
+JOBS:
+{jobs_block}"""
+USER_TEMPLATE = _USER_TEMPLATE_KEYS if SCORE_KEYS else _USER_TEMPLATE_INDEX
 
 
 # How much of an ad's text the model is shown. main._archive_scored records it
@@ -1651,12 +1680,62 @@ JOBS:
 SNIPPET_CHARS = _env_int("JOBHUNTER_SNIPPET_CHARS", 5000, 500, 20000)
 
 
+# -- A key for every job of a request (2026-12-09) -----------------------------
+# In the run that ended on 7 December 2026 at 16:44 the model scored ten ads in
+# one request, and seven of its verdicts were written to the job before the
+# one they described: a graphic-design side job got 78 and was emailed, a
+# wanted AI working-student job got 20. The answer named each job by its place
+# in the list, and _apply_scores checked only that the number was in range.
+# Now every job of a request carries a short key, every verdict must repeat it
+# first (the answer schema requires it), and a verdict whose key is not the key
+# of the job at its index is not applied: that job counts as left out and is
+# asked again like any other job an answer left out (_score_group, the batch
+# route), and a job still without a verdict at the end keeps its row for the
+# next run. The key is no number, so the model cannot count its way to it: it
+# must copy it from the job it is judging, and a verdict that drifts to the
+# neighbouring job shows it. It is made from the job itself, so a job keeps its
+# key in a half or a second question and on the fallback model. Counted as
+# key_mismatch in the run statistics.
+_KEY_LETTERS = "abcdefghjkmnpqrstuvwyz"     # no i, l or o (they read like digits), no x (a filler sign)
+_KEY_SIGNS = _KEY_LETTERS + "23456789"
+
+
+def _job_keys(batch: list[dict]) -> list[str]:
+    """The key of every job of a request, in order: four signs, a letter first,
+    different within the request (the prompt and the reading of the answer
+    both call this on the same group)."""
+    keys: list[str] = []
+    for j in batch:
+        seed = "\x1f".join(str(j.get(field) or "") for field in ("id", "title", "company", "url"))
+        salt = 0
+        while True:
+            digest = hashlib.sha256(f"{seed}\x1f{salt}".encode("utf-8")).digest()
+            key = _KEY_LETTERS[digest[0] % len(_KEY_LETTERS)] + "".join(
+                _KEY_SIGNS[b % len(_KEY_SIGNS)] for b in digest[1:4])
+            if key not in keys:
+                break
+            salt += 1                       # the same job twice, or two keys alike: the next one
+        keys.append(key)
+    return keys
+
+
+def _key_given(value) -> str:
+    """A key as an answer wrote it, without case, blanks, quotes, brackets or a
+    "Key:" in front; "" when it is no text."""
+    if not isinstance(value, str):
+        return ""
+    key = value.strip().strip("\"'`[](){}<> ").lower()
+    return re.sub(r"^key\s*[:=]\s*", "", key).strip("\"'`[](){}<> ")
+
+
 def _format_job_block(jobs: list[dict]) -> str:
+    keys = _job_keys(jobs) if SCORE_KEYS else None
     lines = []
     for i, j in enumerate(jobs):
         block = (
             f"[{i}] Title: {j['title']}\n"
-            f"    Company: {j['company']}\n"
+            + (f"    Key: {keys[i]}\n" if keys else "")
+            + f"    Company: {j['company']}\n"
             f"    Location: {j['location']}\n"
             f"    Description snippet: {j['description'][:SNIPPET_CHARS] or 'N/A'}"
         )
@@ -2044,7 +2123,13 @@ def _apply_scores(batch: list[dict], raw: str) -> set:
     write score/reason/tailoring fields onto the batch in place. Returns the
     indexes the answer gave a verdict for; a job that is not among them got no
     answer (2026-12-01). An entry that cannot be read counts as missing, and
-    no longer costs the readable entries next to it."""
+    no longer costs the readable entries next to it.
+
+    2026-12-09: a verdict counts only when it repeats the key of the job at
+    its index (_job_keys). One with another job's key, a key of no job or no
+    key is not applied and is counted (key_mismatch); its job is then among
+    those the answer left out. Every route reads answers here: the direct
+    route, the batch route, halves, second questions and the fallback model."""
     raw = raw.strip()
     # Legacy fence-stripping kept as a harmless fallback
     if raw.startswith("```"):
@@ -2053,11 +2138,22 @@ def _apply_scores(batch: list[dict], raw: str) -> set:
             raw = raw[4:]
     data = json.loads(raw.strip())
     scores = data["scores"] if isinstance(data, dict) else data
+    keys = _job_keys(batch) if SCORE_KEYS else None
     answered: set = set()
     for item in scores:
         idx = item.get("index") if isinstance(item, dict) else None
         if not _is_int(idx) or not 0 <= idx < len(batch):
             continue
+        if keys is not None:
+            given = _key_given(item.get("key"))
+            if given != keys[idx]:
+                SCORE_CHECKS["key_mismatch"] += 1
+                other = keys.index(given) if given in keys else None
+                whose = (f"the key of job {other} ({(batch[other].get('title') or '')[:50]})" if other is not None
+                         else "a key of no job in this request" if given else "no key")
+                print(f"  [Scorer] the verdict for job {idx} ({(batch[idx].get('title') or '')[:50]}) "
+                      f"carries {whose}: not applied, the job counts as left out")
+                continue
         # A score that is no whole number stopped the run further on (a sum, a
         # sort, a "%3d" in the log); a missing one counted as 0 and true as 1.
         # Such an entry now counts as left out, so the job is asked again and

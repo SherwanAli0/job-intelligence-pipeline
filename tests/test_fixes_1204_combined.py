@@ -46,6 +46,7 @@ import scrapers
 import source_cadence
 import sweep
 import web_search
+from answer_keys import keyed_entries, keyed_response
 
 H55 = "claude-haiku-5-5"
 H45 = "claude-haiku-4-5-20251001"
@@ -116,7 +117,8 @@ def _verdicts(entries):
 class Model:
     """messages.create for the scorer. `reply(model, titles, n)` gives a list of
     (title, score) pairs to answer with (score None: left out), "refusal", or a
-    whole response."""
+    whole response. Each verdict carries the key of the job at its index
+    (2026-12-09, answer_keys)."""
 
     def __init__(self, reply):
         self.calls = []
@@ -131,10 +133,10 @@ class Model:
                 if got == "refusal":
                     return _refusal()
                 if isinstance(got, NS):
-                    return got
+                    return keyed_response(got, kw)
                 score_of = dict(got)
-                return _verdicts([{"index": i, "score": score_of[t], "reason": "Tier 1 match"}
-                                  for i, t in enumerate(titles) if score_of.get(t) is not None])
+                return _verdicts(keyed_entries([{"index": i, "score": score_of[t], "reason": "Tier 1 match"}
+                                                for i, t in enumerate(titles) if score_of.get(t) is not None], kw))
         self.messages = _Messages()
 
     def models(self):
@@ -613,7 +615,8 @@ class BatchModel(Model):
 
             def results(self, batch_id):
                 for r in outer.requests:
-                    yield NS(custom_id=r["custom_id"], result=NS(type="succeeded", message=entry(r["params"])))
+                    yield NS(custom_id=r["custom_id"],
+                             result=NS(type="succeeded", message=keyed_response(entry(r["params"]), r["params"])))
 
             def cancel(self, batch_id):
                 pass
