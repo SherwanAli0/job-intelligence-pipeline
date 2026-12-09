@@ -2566,11 +2566,33 @@ def _score_retry_update(failed) -> set[str]:
     return keep
 
 
+# A source that lists a kept job again gives the fresh row. When that row comes
+# without the ad's text, it takes the text kept for the job (2026-12-09). Since
+# that day a Workday employer that refuses in a run has none of its single ads
+# asked, and the later text fetch asks nothing more of a host that refused in
+# the run (LinkedIn included), so the fresh row of a kept job can well be a
+# stub. Such a row went to the retry of ads without text instead of to the
+# model, and the kept text was dropped with the kept row: the job then waited
+# for its site to give the page in a later run. Only a row the body fetch would
+# ask the page for (a stub, or under _BODY_MIN_WORDS words) takes the kept
+# text, never a row to check by hand. JOBHUNTER_SCORE_RETRY_TEXT=off gives the
+# fresh row as it comes, as before.
+def _score_retry_text_on() -> bool:
+    return os.environ.get("JOBHUNTER_SCORE_RETRY_TEXT", "on").strip().lower() != "off"
+
+
+def _without_ad_text(j: dict) -> bool:
+    """A row whose page the body fetch would ask for: a stub, or too few words to judge."""
+    words = len(re.findall(r"[a-zäöüß]+", str(j.get("description") or "").lower()))
+    return bool(j.get("_stub")) or words < _BODY_MIN_WORDS
+
+
 def _score_retry_rows(seen: dict, jobs: list[dict]) -> list[dict]:
     """The kept rows of jobs still waiting for a score that no source lists in
     this run (2026-12-04): node_scrape adds them before the merge of copies,
     so they go through the filters (the age rule lets them past) and to the
-    model again. A source that lists the job again gives the fresh row."""
+    model again. A source that lists the job again gives the fresh row, with
+    the kept text when it comes without the ad's text (2026-12-09, above)."""
     if not _score_retry_rows_on():
         return []
     try:
@@ -2582,15 +2604,30 @@ def _score_retry_rows(seen: dict, jobs: list[dict]) -> list[dict]:
     # A row whose count is gone was judged or given up; when the count cannot
     # be read at all, every kept row comes back rather than none.
     attempts = _score_retry_attempts()
-    listed = {j.get("id") for j in jobs}
-    out = []
+    listed: dict = {}
+    for j in jobs:
+        listed.setdefault(j.get("id"), []).append(j)
+    out, filled = [], 0
     for i, r in (rows.items() if isinstance(rows, dict) else ()):
-        if not isinstance(r, dict) or i in listed or i in seen or (attempts is not None and i not in attempts):
+        if not isinstance(r, dict) or i in seen or (attempts is not None and i not in attempts):
+            continue
+        if i in listed:
+            text = r.get("description")
+            if (_score_retry_text_on() and isinstance(text, str)
+                    and not _without_ad_text({"description": text})):
+                for j in listed[i]:
+                    if not j.get("_by_hand") and _without_ad_text(j):
+                        j["description"] = text
+                        j.pop("_stub", None)
+                        filled += 1
             continue
         row = {k: r[k] for k in _RETRY_ROW_FIELDS if k in r}
         row.update(id=i, score=0, reason="", _retry_row=True)
         if isinstance(row.get("title"), str) and isinstance(row.get("url"), str):
             out.append(row)
+    if filled:
+        print(f"[Score retry] {filled} jobs waiting for a score are listed again without the ad's text: "
+              "they take the text kept for them")
     if out:
         print(f"[Score retry] {len(out)} jobs still waiting for a score are judged again from their kept rows")
     return out

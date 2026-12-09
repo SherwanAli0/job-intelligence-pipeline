@@ -194,7 +194,7 @@ class TestTheRequest:
         assert web_search.REPORT["cost_run_usd"] == pytest.approx(20000 * 4 / 1e6 + 5000 * 20 / 1e6 + 0.01)
 
     def test_a_model_the_switch_does_not_know_falls_back_to_sonnet(self, monkeypatch, capsys):
-        monkeypatch.setenv("JOBHUNTER_WEB_SEARCH_MODEL", "claude-fable-9")
+        monkeypatch.setenv("JOBHUNTER_WEB_SEARCH_MODEL", "claude-unknown-9")
         client = FakeClient(_answer([]))
         _run(monkeypatch, client)
         assert client.calls[0]["model"] == "claude-sonnet-5-5"
