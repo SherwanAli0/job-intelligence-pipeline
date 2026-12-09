@@ -302,6 +302,9 @@ class TestJobPages:
         assert kinds == ["search"] * 4 + ["page"] * 40 + ["search"] + ["page"] * 5
 
     def test_with_the_switch_off_job_pages_are_asked_as_before(self, lane, monkeypatch, tmp_path):
+        # 2026-12-09, follow-up: main's quick second ask after a refusal stays only with
+        # JOBHUNTER_REFUSED_PAGE_LATER=off (tests/test_fixes_1209_text_fetch.py).
+        monkeypatch.setenv("JOBHUNTER_REFUSED_PAGE_LATER", "off")
         l, timed = self._one_list(lane, monkeypatch, tmp_path)
         timed.refuse_page = lambda n: n == 1
         seen = []

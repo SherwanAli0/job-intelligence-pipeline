@@ -133,7 +133,8 @@ def _offline(monkeypatch):
     monkeypatch.setattr(scrapers.requests, "post", lambda *a, **k: direct.append(a) or _Resp(599))
     monkeypatch.setattr(scrapers, "SCRAPE_WORKERS", 1)
     monkeypatch.setattr(scrapers, "_LINKEDIN_SLOW_LANE_WORKERS", 1)
-    for name in ("JOBHUNTER_REFUSALS_LEFT_ALONE", "JOBHUNTER_WORKDAY_LINK_SITE", "JOBHUNTER_BODY_RETRY_KEEP_COUNT"):
+    for name in ("JOBHUNTER_REFUSALS_LEFT_ALONE", "JOBHUNTER_WORKDAY_LINK_SITE", "JOBHUNTER_BODY_RETRY_KEEP_COUNT",
+                 "JOBHUNTER_TEXT_FETCH_WAIT", "JOBHUNTER_REFUSED_PAGE_LATER", "JOBHUNTER_BODY_RETRY_ROWS"):
         monkeypatch.delenv(name, raising=False)
     _new_run()
     yield
@@ -347,11 +348,17 @@ class TestA451AtTheListStage:
 # -- 4. the later text fetch --------------------------------------------------------------------------
 class TestTheLaterTextFetch:
     def test_no_second_ask_right_after_a_429(self, monkeypatch):
+        # 2026-12-09, follow-up: the rule of 9 December, which JOBHUNTER_TEXT_FETCH_WAIT=off keeps; the
+        # text fetch now waits a refusing host out (tests/test_fixes_1209_text_fetch.py).
+        monkeypatch.setenv("JOBHUNTER_TEXT_FETCH_WAIT", "off")
         wd = _Workday(monkeypatch, pages={"jobs.example.org": [429]})
         assert main._fill_missing_bodies([_row("a", "https://jobs.example.org/a")]) == ["a"]
         assert wd.count("page", "jobs.example.org") == 1 and 2.0 not in wd.sleeps
 
     def test_a_host_that_refused_is_asked_nothing_more_in_this_run(self, monkeypatch):
+        # 2026-12-09, follow-up: the rule of 9 December, which JOBHUNTER_TEXT_FETCH_WAIT=off keeps; the
+        # text fetch now waits a refusing host out (tests/test_fixes_1209_text_fetch.py).
+        monkeypatch.setenv("JOBHUNTER_TEXT_FETCH_WAIT", "off")
         wd = _Workday(monkeypatch, pages={"jobs.example.org": [429]})
         rows = [_row(f"x{i}", f"https://jobs.example.org/{i}") for i in range(3)]
         rows.append(_row("y", "https://careers.example.net/1"))
@@ -363,6 +370,9 @@ class TestTheLaterTextFetch:
 
     @pytest.mark.parametrize("status", [451, 503])
     def test_a_451_or_a_503_is_a_refusal_too(self, monkeypatch, status):
+        # 2026-12-09, follow-up: the rule of 9 December, which JOBHUNTER_TEXT_FETCH_WAIT=off keeps; the
+        # text fetch now waits a refusing host out (tests/test_fixes_1209_text_fetch.py).
+        monkeypatch.setenv("JOBHUNTER_TEXT_FETCH_WAIT", "off")
         wd = _Workday(monkeypatch, pages={"jobs.example.org": [status]})
         main._fill_missing_bodies([_row(f"x{i}", f"https://jobs.example.org/{i}") for i in range(2)])
         assert wd.count("page", "jobs.example.org") == 1
@@ -388,6 +398,9 @@ class TestTheLaterTextFetch:
 
     @pytest.mark.parametrize("status", [429, 999])
     def test_linkedin_pages_there_are_not_asked_again_after_a_refusal(self, monkeypatch, status):
+        # 2026-12-09, follow-up: the rule of 9 December, which JOBHUNTER_TEXT_FETCH_WAIT=off keeps; the
+        # text fetch now waits a refusing host out (tests/test_fixes_1209_text_fetch.py).
+        monkeypatch.setenv("JOBHUNTER_TEXT_FETCH_WAIT", "off")
         wd = _Workday(monkeypatch, pages={"www.linkedin.com": [status]})
         rows = [_row(f"li{i}", f"https://www.linkedin.com/jobs/view/{i}", source="linkedin") for i in range(3)]
         assert main._fill_missing_bodies(rows) == ["li0", "li1", "li2"]
@@ -402,6 +415,9 @@ class TestTheLaterTextFetch:
         assert scrapers.refused_hosts() == set()            # the lane waits a refusal out itself
 
     def test_other_callers_keep_their_paced_second_ask(self, monkeypatch):
+        # 2026-12-09, follow-up: kept with JOBHUNTER_REFUSED_PAGE_LATER=off; by default no caller asks a
+        # refused page again two seconds later (tests/test_fixes_1209_text_fetch.py).
+        monkeypatch.setenv("JOBHUNTER_REFUSED_PAGE_LATER", "off")
         wd = _Workday(monkeypatch, pages={"jobs.example.org": [429, 200]})
         assert scrapers._fetch_full_description("https://jobs.example.org/a").startswith("You will build")
         assert wd.count("page") == 2 and scrapers.refused_hosts() == set()

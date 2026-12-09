@@ -139,11 +139,17 @@ def _by_hand_html(by_hand: list[dict] | None) -> str:
             return title
         return (f'<a href="{escape(url, quote=True)}" style="color:#1d4ed8;text-decoration:none;">'
                 f'{title}</a>')
+    # A row whose ad text could not be fetched in its last attempt says so
+    # (2026-12-09, follow-up: main._body_retry_rows).
+    def text_note(j):
+        note = str(j.get("_text_note") or "")
+        return (f'<br><span style="color:#6b7280;font-size:12px;">{escape(note)}</span>'
+                if note else "")
     items = "".join(
         f'<div style="margin-top:4px;">&bull; {link(j)}'
         f' <span style="color:#6b7280;">{escape(str(j.get("company") or ""))}'
         f'{", " + escape(str(j.get("location") or "")) if j.get("location") else ""}</span>'
-        f'{_also_html(j)}{_other_site_html(j)}</div>'
+        f'{_also_html(j)}{_other_site_html(j)}{text_note(j)}</div>'
         for j in shown)
     # main.node_filter keeps the rest unseen, so the next email lists them.
     more = (f'<div style="margin-top:4px;color:#6b7280;">and {len(by_hand) - len(shown)} more '

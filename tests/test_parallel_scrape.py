@@ -192,6 +192,9 @@ class TestLinkedInSlowLane:
     def test_the_slow_lane_still_uses_two_workers(self, monkeypatch, workers):
         import threading
 
+        # 2026-12-09, follow-up: the slow lane of before, which JOBHUNTER_TEXT_FETCH_WAIT=off keeps for
+        # the later text fetch; by default it asks LinkedIn one page at a time at the lane's pace.
+        monkeypatch.setenv("JOBHUNTER_TEXT_FETCH_WAIT", "off")
         workers(6)
         lock, state = threading.Lock(), {"now": 0, "peak": 0}
 

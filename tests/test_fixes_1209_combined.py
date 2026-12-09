@@ -24,7 +24,8 @@ the real graph and nodes.
    kept Workday row, keeps the count of the Workday ad without text and does not
    count Workday as a source that delivered; the next Workday read resolves it.
 5. The run statistics: the key check is counted under scoring, and a run's line
-   has the keys of 4 December, no more and no fewer.
+   has the keys of 4 December and the rows without their ad text of the
+   follow-up, no more and no fewer.
 6. The warnings in the email: a job without a score is said first, Workday ads
    that wait for their text are no warning, and the run statistics keep the same
    lines.
@@ -73,7 +74,8 @@ SWITCHES = ("JOBHUNTER_REFUSALS_LEFT_ALONE", "JOBHUNTER_WORKDAY_LINK_SITE", "JOB
             "JOBHUNTER_SCORE_REASK", "JOBHUNTER_SAME_JOB", "JOBHUNTER_OTHER_SITE", "DISABLE_BATCH_API",
             "JOBHUNTER_GERMAN_SENTENCES", "JOBHUNTER_GERMAN_PHRASES", "JOBHUNTER_GERMAN_WORDINGS",
             "JOBHUNTER_GERMAN_ADS", "JOBHUNTER_SCORE_CAP_RAISE", "JOBHUNTER_SCORE_CAP_REFUSE",
-            "JOBHUNTER_SCORE_CAP", "JOBHUNTER_SLOW_SOURCE_HOURS", "JOBHUNTER_WEB_MIN_CHARS")
+            "JOBHUNTER_SCORE_CAP", "JOBHUNTER_SLOW_SOURCE_HOURS", "JOBHUNTER_WEB_MIN_CHARS",
+            "JOBHUNTER_TEXT_FETCH_WAIT", "JOBHUNTER_REFUSED_PAGE_LATER", "JOBHUNTER_BODY_RETRY_ROWS")
 
 
 def _ago(**delta):
@@ -453,7 +455,11 @@ class TestAKeptJobListedAgainWithoutItsText:
 
 # -- 4. kept rows, counts of ads without text and the cadence -------------------------------------------
 class TestKeptRowsCountsAndTheCadence:
-    def test_three_runs_the_middle_one_without_workday(self, world):
+    def test_three_runs_the_middle_one_without_workday(self, world, monkeypatch):
+        # 2026-12-09, follow-up: the ids-only retry of 9 December, which JOBHUNTER_BODY_RETRY_ROWS=off
+        # keeps; by default the kept row of the ad without text is asked in run 2 already
+        # (tests/test_fixes_1209_text_fetch.py).
+        monkeypatch.setenv("JOBHUNTER_BODY_RETRY_ROWS", "off")
         platform, forecast = _wd_id("Platform"), _wd_id("Forecasting")
         world.sites.postings = [_posting("Platform"), _posting("Forecasting")]
         world.sites.details = [200, 429]                     # Platform answered, Forecasting refused
@@ -483,7 +489,8 @@ class TestKeptRowsCountsAndTheCadence:
 # -- 5. the run statistics -----------------------------------------------------------------------------
 RUN_KEYS = {"ts", "sources", "scraped", "deduped", "new", "drops", "dq", "digest", "near", "by_hand", "held_over",
             "closed", "track_mix", "email_ok", "warnings", "phases", "source_hours", "linkedin_lane", "web_search",
-            "sources_skipped", "scrapers", "llm_cost_usd", "batch_means", "scoring", "tokens", "platform"}
+            "sources_skipped", "scrapers", "llm_cost_usd", "batch_means", "scoring", "tokens", "platform",
+            "text_retry"}      # 2026-12-09, follow-up: the rows without their ad text
 SCORING_KEYS = {"unscored", "left_out", "cut_off", "asked_again", "capped", "cap_mismatch", "cap_ignored",
                 "cap_refused", "cap_refused_kept", "cap_no_kind", "cap_unconfirmed", "key_mismatch",
                 "cap_quote_kept", "refused", "fallback"}
