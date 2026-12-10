@@ -22,7 +22,7 @@ import pytest
 import main
 import storage
 import notifier
-from test_fixes_1204_review import EN, GONE, OTHERS, _job, _leaves_out
+from test_fixes_1204_review import EN, GONE, OTHERS, _ago, _job, _leaves_out
 from test_fixes_1204_review import world as world_1204  # noqa: F401
 from test_fixes_1209_text_fetch import _board, _row, _seed, world  # noqa: F401
 
@@ -292,6 +292,8 @@ class TestEachRetryFileReadOnceARun:
         assert sorted(asked) == ["body_retry.json", "score_retry.json"]
 
     def test_a_failing_read_in_node_filter_raises_with_the_file_named(self, files, monkeypatch):
+        monkeypatch.setattr(main, "_RETRY_READ_PAUSE", 0.0)                 # the tries, without real pauses
+
         def read(name):
             raise OSError("network down")
         monkeypatch.setattr(main.storage, "read_text", read)
@@ -372,3 +374,22 @@ class TestAKeptRowWithoutACount:
         files["body_retry_jobs.json"] = json.dumps({"b0": ROW})
         files["body_retry.json"] = json.dumps({})
         assert main._body_retry_rows({"b0": "2026-12-10"}, [], {}, {}) == []
+
+
+class TestKeptRowsPassTheAgeRule:
+    def test_a_kept_score_row_without_a_count_is_judged_also_when_the_ad_is_old(self, world_1204, monkeypatch):
+        world = world_1204
+        world([GONE, OTHERS[0]], _leaves_out(GONE["title"]))                  # no score: kept with its row
+        rows = json.loads(world.store["score_retry_jobs.json"])
+        rows["gone-1"]["posted_at"] = _ago(hours=80)                          # the ad is old by now
+        world.store["score_retry_jobs.json"] = json.dumps(rows)
+        world.store["score_retry.json"] = json.dumps({})                      # and its count went missing
+        second = world([OTHERS[1]], lambda t: 70)
+        assert sorted(second["jobs"]) == ["gone-1", "o2"]
+
+    def test_the_ids_of_the_kept_rows_that_come_back_travel_to_the_filter(self, files):
+        files["score_retry_jobs.json"] = json.dumps({"w1": _retry_row("w1")})
+        files["score_retry.json"] = json.dumps({})
+        report = {}
+        main._score_retry_rows({}, [], report, {})
+        assert report["back"] == ["w1"]
