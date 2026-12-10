@@ -2755,7 +2755,8 @@ def _score_retry_ids() -> set[str]:
 # ads rarely are, so a wanted job could be lost without a word. A row that has passed
 # every check not needing the text (the filters before the English filter, which
 # drops a row for lack of text: "stub: the ad's own text was not fetched", "too short
-# to judge") is now kept whole in body_retry_jobs.json beside body_retry.json, like
+# to judge"; since 2026-12-10 the checks that read the text wait for it, see
+# _rows_wait_for_text_on) is now kept whole in body_retry_jobs.json beside body_retry.json, like
 # the rows of jobs without a score (score_retry_jobs.json). node_scrape adds it to
 # the next runs after the source counts, so it counts neither as its source
 # delivering nor in the dead-source checks, and before the merge of copies, so a
@@ -2775,6 +2776,26 @@ _TEXT_BY_HAND_WARN = 5           # more rows by hand than this in one run: a lin
 
 def _body_retry_rows_on() -> bool:
     return os.environ.get("JOBHUNTER_BODY_RETRY_ROWS", "on").strip().lower() != "off"
+
+
+# A row without its text waits for it before the checks that read the text
+# (2026-12-10). The Tech-relevance and Focus-area filters read the ad text when
+# there is one; without it they judged a row on its title and place alone and
+# dropped it for good: from 4 to 9 December 1,479 rows without text in 63 runs
+# (median 18 a run, nearly all Workday) went that way, and only 52 reached the
+# English filter and were kept. Of the 153 jobs scored 45 or more in those days,
+# 58 would have failed these two checks without their text (a remote or hybrid
+# job outside North Rhine-Westphalia whose title does not say so, a data job whose
+# title names no tech word). Such a row now passes both checks while it has no
+# text and is kept whole for the next runs (_text_waiting); once its page gives
+# the text it goes through every check like any row, and when its attempts end it
+# must pass the checks a title and a place can pass (_by_hand_kept) to reach the
+# list to check by hand; one that does not is dropped with an audit row, as
+# before. The Location filter still drops a row whose place is abroad.
+# JOBHUNTER_ROWS_WAIT_FOR_TEXT=off judges such rows on title and place, as before.
+def _rows_wait_for_text_on() -> bool:
+    return (_body_retry_rows_on()
+            and os.environ.get("JOBHUNTER_ROWS_WAIT_FOR_TEXT", "on").strip().lower() != "off")
 
 
 def _body_retry_rows_file() -> Path:
@@ -2856,7 +2877,8 @@ def _body_retry_rows(seen: dict, jobs: list[dict], report: dict | None = None) -
 def _text_waiting(new_jobs: list[dict], body_unresolved: list[str], state: dict,
                   all_jobs: list[dict]) -> dict:
     """The rows still without their own ad text that reach the English filter,
-    having passed every check before it (node_filter). Works out this run's
+    having passed every check before it or waited past the checks that read the
+    text (node_filter, 2026-12-10). Works out this run's
     retry counts, which node_persist writes as they are, and names the rows
     whose attempts end in this run: they go to the list to check by hand.
     Returns {"waiting": ids, "by_hand": ids, "plan": counts}, or {} with
@@ -2934,12 +2956,16 @@ def _text_retry_stats(state: dict) -> dict:
     except Exception:
         fetch = {}
     waiting = set(text_retry.get("waiting") or [])
+    dropped = set(text_retry.get("dropped") or [])
     return {"back": sum(1 for j in jobs if j.get("_body_kept")),
             "got_text": sum(1 for j in jobs if j.get("_body_kept") and j.get("_text_fetched")),
-            "kept": len(waiting - set(text_retry.get("by_hand") or [])),
+            "kept": len(waiting - set(text_retry.get("by_hand") or []) - dropped),
             "by_hand": len(hand - held), "by_hand_waiting": len(hand & held),
-            # without their text, dropped by the tech, place or focus check on
-            # title and place alone: kept as ids only, as before
+            # attempts ended and the title and place checks failed: dropped (2026-12-10)
+            "ended_on_title": len(dropped),
+            # without their text, dropped by the checks before the English filter
+            # on title and place alone (since 2026-12-10 the place abroad only,
+            # JOBHUNTER_ROWS_WAIT_FOR_TEXT): kept as ids only, as before
             "ids_only": len(set(state.get("body_unresolved") or []) - waiting),
             "text_fetch": fetch}
 
@@ -5057,7 +5083,10 @@ def node_filter(state: dict) -> dict:
     by_hand = [j for j in new_jobs if j.get("_by_hand")]
     new_jobs = [j for j in new_jobs if not j.get("_by_hand")]
     body_unresolved = _fill_missing_bodies(new_jobs)
-    new_jobs = _apply_filter(new_jobs, _is_tech_relevant,
+    # A row still without its text waits for it before the two checks that
+    # read the text (2026-12-10, _rows_wait_for_text_on).
+    waits = _rows_wait_for_text_on()
+    new_jobs = _apply_filter(new_jobs, lambda j: (waits and j.get("_body_unresolved")) or _is_tech_relevant(j),
                              "Tech-relevance filter (CV keywords)")
     new_jobs = _apply_filter(new_jobs, _is_attendable_from_germany, "Location filter (Germany-attendable)")
     # Every job is labelled REMOTE / HYBRID / ON-SITE plus belt/NRW here, then
@@ -5065,7 +5094,7 @@ def node_filter(state: dict) -> dict:
     # on-site only in NRW or the Bonn belt (owner, 2026-09-07).
     for j in new_jobs:
         _tag_where(j)
-    new_jobs = _apply_filter(new_jobs, _is_in_focus_area,
+    new_jobs = _apply_filter(new_jobs, lambda j: (waits and j.get("_body_unresolved")) or _is_in_focus_area(j),
                              "Focus-area filter (remote/hybrid DE, on-site NRW+Bonn)")
     by_hand = _by_hand_kept(by_hand)
     # The email lists the first 15 of them (notifier._BY_HAND_MAX). The rest
@@ -5081,15 +5110,27 @@ def node_filter(state: dict) -> dict:
             print(f"  {len(by_hand_later)} of them wait for the next email "
                   f"({_notifier._BY_HAND_MAX} are listed in one email)")
     # Rows still without their own ad text have passed every check that does
-    # not need it: they are kept whole for the next runs (the English filter
-    # below drops them for this run), and those whose attempts end in this run
-    # go to the list to check by hand instead of being dropped (2026-12-09,
-    # follow-up, _body_retry_rows).
+    # not need it (since 2026-12-10 the Tech-relevance and Focus-area filters
+    # wait for the text too): they are kept whole for the next runs (the English
+    # filter below drops them for this run), and those whose attempts end in
+    # this run go to the list to check by hand instead of being dropped, once
+    # they pass the checks of title and place (2026-12-09, follow-up,
+    # _body_retry_rows, _rows_wait_for_text_on).
     text_retry = _text_waiting(new_jobs, body_unresolved, state, all_jobs)
     if text_retry.get("by_hand"):
         ended = set(text_retry["by_hand"])
         moved = [j for j in new_jobs if j.get("id") in ended]
         new_jobs = [j for j in new_jobs if j.get("id") not in ended]
+        if waits:
+            # They waited for their text past the checks that read it: now the
+            # checks a title and a place can pass decide (2026-12-10).
+            listed = _by_hand_kept(moved)
+            text_retry["dropped"] = [j["id"] for j in moved if not any(j is k for k in listed)]
+            text_retry["by_hand"] = [j["id"] for j in listed]
+            if text_retry["dropped"]:
+                print(f"[By hand] {len(text_retry['dropped'])} roles whose ad text could not be fetched in their "
+                      "last attempt fail the checks of title and place: dropped")
+            moved = listed
         for j in moved:
             j["_text_note"] = _TEXT_BY_HAND_NOTE
         by_hand = moved + list(by_hand)
@@ -5098,8 +5139,10 @@ def node_filter(state: dict) -> dict:
         for j in moved[:5]:
             print(f"  - {j.get('title', '')[:90]} @ {j.get('company', '')} ({j.get('url', '')})")
     if text_retry.get("waiting"):
-        print(f"[Body retry] {len(text_retry['waiting']) - len(text_retry.get('by_hand') or [])} rows "
-              "without their ad text passed every check before the English filter: kept for the next runs")
+        ended_now = len(text_retry.get("by_hand") or []) + len(text_retry.get("dropped") or [])
+        print(f"[Body retry] {len(text_retry['waiting']) - ended_now} rows without their ad text "
+              + ("wait for it: " if waits else "passed every check before the English filter: ")
+              + "kept for the next runs")
     new_jobs = _apply_filter(new_jobs, _is_english_friendly,
                              "English filter (ad must read as English)")
     new_jobs = _apply_filter(new_jobs, _no_experience_overload, "ExperienceFilter (>=2 years)")

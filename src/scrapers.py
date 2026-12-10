@@ -798,7 +798,10 @@ def _enrich_jobspy_descriptions(jobs: list[dict], quiet: bool = False,
 # as does a Workday employer that refused the reader in this run (its ads come back
 # with the next list). LinkedIn pages are asked one at a time at the lane's pace: its
 # pace at the end of the lane in this run, slower after a refusal and back down
-# after _LI_EASE_AFTER answers, as in the lane, never under _LI_PACE. No page is
+# after _LI_EASE_AFTER answers, as in the lane, never under _LI_PACE. A Workday
+# host, and any host once it has refused in the run, is asked one page at a time
+# (2026-12-10: rows without text are kept and asked between the Workday reader's
+# runs). No page is
 # asked more often than the fetch of before asked it (a refused page again two
 # seconds later, a LinkedIn page again a second after an empty answer): twice at
 # most, a second ask is one request and so is every LinkedIn ask, a page that
@@ -965,7 +968,8 @@ def _text_fetch_waiting(need: list[dict]) -> list[dict]:
             li = "linkedin.com" in name
             h = hosts[name] = {"name": name, "queue": deque(), "busy": 0, "refusals": 0, "epoch": 0,
                                "until": begun, "next": begun + (pace[0] if li else 0.0),
-                               "left": "", "li": li, "started": float("-inf")}
+                               "left": "", "li": li, "wd": name.endswith("myworkdayjobs.com"),
+                               "started": float("-inf")}
             if _wd_refused_run(name):
                 h["left"] = report["left_alone"][name] = "it refused the Workday reader in this run"
         return h
@@ -1031,10 +1035,16 @@ def _text_fetch_waiting(need: list[dict]) -> list[dict]:
     def can_ask(item: dict, url: str) -> bool:
         return item["calls"][url] < _TEXT_CALLS and item["made"][url] < _text_most(url)
 
+    def slots(h: dict) -> int:
+        """Pages of one host at a time: one for LinkedIn, and since 2026-12-10 one for
+        a Workday host (its kept rows are asked between the reader's runs) and for a
+        host that has refused in this run; the full pool for the others, as before."""
+        return 1 if h["li"] or h["wd"] or h["refusals"] else workers
+
     def pick(now: float):
         ready = [h for h in hosts.values()
                  if h["queue"] and not h["left"] and now >= h["until"] and now >= h["next"]
-                 and h["busy"] < (1 if h["li"] else workers)]
+                 and h["busy"] < slots(h)]
         return min(ready, key=lambda h: (h["busy"], h["started"])) if ready else None
 
     def start(h: dict, now: float) -> tuple:

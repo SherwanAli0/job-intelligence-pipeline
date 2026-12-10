@@ -70,7 +70,8 @@ SWITCHES = ("JOBHUNTER_TEXT_FETCH_WAIT", "JOBHUNTER_TEXT_WAIT_SECONDS", "JOBHUNT
             "JOBHUNTER_REFUSED_PAGE_LATER", "JOBHUNTER_BODY_RETRY_ROWS", "JOBHUNTER_REFUSALS_LEFT_ALONE",
             "JOBHUNTER_BODY_RETRY_KEEP_COUNT", "JOBHUNTER_WORKDAY_LINK_SITE", "JOBHUNTER_SCORE_RETRY_ROWS",
             "JOBHUNTER_SCORE_RETRY_TEXT", "JOBHUNTER_SCORE_RETRY_EXEMPT", "JOBHUNTER_SAME_JOB",
-            "JOBHUNTER_OTHER_SITE", "JOBHUNTER_GERMAN_ADS", "JOBHUNTER_SLOW_SOURCE_HOURS", "DISABLE_BATCH_API")
+            "JOBHUNTER_OTHER_SITE", "JOBHUNTER_GERMAN_ADS", "JOBHUNTER_SLOW_SOURCE_HOURS", "DISABLE_BATCH_API",
+            "JOBHUNTER_ROWS_WAIT_FOR_TEXT")
 
 
 def _ago(**delta):
@@ -755,7 +756,10 @@ class TestRowsWithoutTheirText:
         assert sorted(second["by_hand"]) == sorted(waiting) and set(waiting) <= set(world.seen())
         assert world.file("body_retry_jobs.json") == {} and world.sites.count(_board(0)) == 1
 
-    def test_a_row_dropped_for_its_title_is_kept_as_an_id_only(self, world):
+    def test_a_row_dropped_for_its_title_is_kept_as_an_id_only(self, world, monkeypatch):
+        # 2026-12-10: by default such a row now waits for its text and is kept whole
+        # (test_fixes_1210_text_rows.py); with the switch off it is judged on its title, as here.
+        monkeypatch.setenv("JOBHUNTER_ROWS_WAIT_FOR_TEXT", "off")
         row = _row("li1", _li(1), title="Working Student Sales (m/f/d)")  # no tech work in the title
         world.sites.scripts = {_li(1): [429, 429]}
         world([row])

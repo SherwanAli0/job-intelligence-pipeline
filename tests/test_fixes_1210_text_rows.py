@@ -3,17 +3,28 @@
 1. One failed read of body_retry_jobs.json loses no kept row and no count: the run keeps every count of
    body_retry.json it does not meet, never writes the rows file over without having read it, and says so
    in the email's warnings.
+2. A row without its text waits for it before the Tech-relevance and Focus-area filters, which read the text:
+   it is kept whole, asked in the next runs and judged on its text once it has it; when its attempts end it
+   reaches the list to check by hand only if its title and place pass, else it is dropped with an audit row.
+   A place abroad is still dropped by the Location filter. JOBHUNTER_ROWS_WAIT_FOR_TEXT=off judges such rows
+   on title and place, as before.
+3. The later text fetch asks a Workday host, and a host once it has refused, one page at a time.
 
 No test asks the model or a job site: the real graph runs over storage in memory, the model is a fake,
 every page answers from a script through the guarded calls, and time passes only by the fake clock.
 """
 import json
+import threading
+from collections import Counter
+from urllib.parse import urlsplit
 
 import pytest
 
 import main
+import scrapers
 import storage
-from test_fixes_1209_text_fetch import (_board, _li, _offline, _row, world)  # noqa: F401  (fixtures)
+from test_fixes_1209_text_fetch import (AD, BOARD, OTHER, WD_HOST, Clock, _board, _li, _offline, _Resp,  # noqa: F401
+                                        _row, world)
 
 UNREAD = "could not be read in this run: they and their counts are kept for the next run"
 
@@ -95,6 +106,152 @@ class TestAFailedReadOfTheKeptRows:
         assert main._body_retry_plan([], state)["carried"] == []          # read: an entry not met drops
         plan = main._body_retry_plan([], dict(state, body_rows_unread=True))
         assert plan["carried"] == ["gone"] and plan["nxt"] == {"gone": 1}
+
+
+# -- 2. a row without its text waits for it before the checks that read it ----------------------------
+WD_URL = f"https://{WD_HOST}/AcmeCareers/job/Munich/Working-Student-Data_R7"
+REMOTE = AD + "You work fully remote from anywhere in Germany. " + AD
+HYBRID = AD + "Hybrid working: two days a week in our office, the rest of the week from home. " + AD
+SALES = ("You support our sales team with customer calls, offers and trade fairs. You keep the customer lists up to "
+         "date and help to prepare events. We offer flexible hours and a friendly team in the city centre. ") * 2
+
+
+def _page(text):
+    return ('<html><head><script type="application/ld+json">'
+            + json.dumps({"@context": "https://schema.org", "@type": "JobPosting",
+                          "title": "Working Student", "description": "<p>" + text + "</p>"})
+            + "</script></head><body></body></html>")
+
+
+def _pages(world, monkeypatch, texts):
+    """These links answer 200 with these ad texts once their scripted answers are used up."""
+    real = scrapers._guarded_get
+
+    def get(url, **kw):
+        if url in texts and not world.sites.scripts.get(url):
+            world.sites.asked.append((world.sites.clock.t, url, 200))
+            return _Resp(200, _page(texts[url]))
+        return real(url, **kw)
+    monkeypatch.setattr(scrapers, "_guarded_get", get)
+
+
+def _workday(i="w1", url=WD_URL, location="Munich, Germany"):
+    return dict(_row(i, url, "Workday-CXS", title="Working Student Data Science (m/f/d)", company="Acme"),
+                location=location, description=f"View full job on Workday: {url}", _stub=True)
+
+
+def _audit(world):
+    return [json.loads(line) for name, text in world.store.items() if name.startswith("audit_")
+            for line in text.splitlines() if line.strip()]
+
+
+class TestARowWithoutItsTextWaitsForIt:
+    def test_a_linkedin_row_in_berlin_is_asked_in_the_next_run_and_scored_once_it_has_its_text(self, world, monkeypatch):
+        row = dict(_row("li1", _li(1)), location="Berlin, Germany")      # on-site by title and place
+        world.sites.scripts = {_li(1): [429] * 4}
+        assert world([row]) is None
+        assert list(world.file("body_retry_jobs.json")) == ["li1"]       # kept whole, not as an id only
+        assert world.stats()[-1]["text_retry"]["kept"] == 1 and world.stats()[-1]["text_retry"]["ids_only"] == 0
+        world.sites.scripts = {}
+        _pages(world, monkeypatch, {_li(1): REMOTE})
+        mail = world([])                                                  # LinkedIn does not list it again
+        assert mail["jobs"] == ["li1"] and world.model.asked_for(row["title"]) == 1
+        assert world.file("body_retry_jobs.json") == {} and "li1" in world.seen()
+
+    def test_a_workday_row_in_munich_is_asked_between_the_readers_runs_and_scored(self, world, monkeypatch):
+        refuse = lambda: scrapers._wd_refuse(WD_HOST)                     # noqa: E731
+        for _ in range(2):
+            assert world([_workday()], before_scrape=refuse) is None      # its employer refused the reader
+        assert world.sites.asked == [] and world.file("body_retry.json") == {"w1": 0}
+        assert list(world.file("body_retry_jobs.json")) == ["w1"]
+        _pages(world, monkeypatch, {WD_URL: HYBRID})
+        mail = world([], skipped={"Workday-CXS": "read every 10 h"})     # a run that leaves the reader out
+        assert mail["jobs"] == ["w1"] and world.sites.count(WD_URL) == 1
+        assert world.file("body_retry.json") == {} and world.file("body_retry_jobs.json") == {}
+
+    def test_once_it_has_its_text_the_checks_read_it(self, world, monkeypatch):
+        rows = [dict(_row("li1", _li(1)), location="Berlin, Germany"),
+                _row("li2", _li(2), title="Working Student Sales (m/f/d)")]
+        world.sites.scripts = {_li(1): [429] * 4, _li(2): [429] * 4}
+        world(rows)
+        assert sorted(world.file("body_retry_jobs.json")) == ["li1", "li2"]
+        world.sites.scripts = {}
+        _pages(world, monkeypatch, {_li(1): AD * 3, _li(2): SALES})       # on-site in Berlin; a sales job
+        assert world([]) is None and world.model.calls == []
+        drops = {r["id"]: r["filter"] for r in _audit(world) if r.get("stage") == "filter"}
+        assert drops["li1"].startswith("Focus-area filter") and drops["li2"].startswith("Tech-relevance filter")
+        assert {"li1", "li2"} <= set(world.seen()) and world.file("body_retry_jobs.json") == {}
+
+    def test_when_its_attempts_end_it_must_pass_the_checks_of_title_and_place(self, world):
+        rows = [dict(_row("b1", _board(1), "Personio"), location="Berlin, Germany"),
+                _row("b2", _board(2), "Personio", title="Working Student Sales (m/f/d)"),
+                _row("b3", _board(3), "Personio")]
+        world.sites.scripts = {_board(i): [404] * 3 for i in (1, 2, 3)}
+        world(rows)
+        world([])
+        mail = world([])                                                  # the third failed ask
+        assert mail["by_hand"] == ["b3"]                                  # only the one a title and place can pass
+        assert {"b1", "b2", "b3"} <= set(world.seen())
+        assert world.stats()[-1]["text_retry"]["ended_on_title"] == 2
+        known = {r["id"]: r for r in _audit(world) if r.get("why") == "known by title only"}
+        assert known["b1"]["filter"] == "Focus-area filter" and known["b2"]["filter"] == "Tech-relevance filter"
+
+    def test_a_place_abroad_is_still_dropped(self, world):
+        row = dict(_row("li1", _li(1)), location="Bangalore, Karnataka, India")
+        world.sites.scripts = {_li(1): [429] * 4}
+        world([row])
+        assert world.file("body_retry_jobs.json") == {} and world.file("body_retry.json") == {"li1": 0}
+        assert world.stats()[-1]["text_retry"]["ids_only"] == 1
+
+    def test_with_the_switch_off_such_rows_are_judged_on_title_and_place(self, world, monkeypatch):
+        monkeypatch.setenv("JOBHUNTER_ROWS_WAIT_FOR_TEXT", "off")
+        row = dict(_row("li1", _li(1)), location="Berlin, Germany")
+        world.sites.scripts = {_li(1): [429] * 4}
+        world([row])
+        assert world.file("body_retry_jobs.json") == {} and world.file("body_retry.json") == {"li1": 0}
+        assert world.stats()[-1]["text_retry"]["ids_only"] == 1
+
+
+# -- 3. one page at a time on a Workday host and on a host that refused ------------------------------------
+class TestOnePageAtATime:
+    def _run(self, monkeypatch, rows, refuse=()):
+        monkeypatch.setattr(scrapers, "SCRAPE_WORKERS", 6)
+        clock = Clock()
+        monkeypatch.setattr(scrapers, "_TextClock", lambda: clock, raising=False)
+        monkeypatch.setattr(scrapers.time, "sleep", clock.sleep)
+        lock, now, peak, after = threading.Lock(), Counter(), Counter(), Counter()
+        refused = set()
+
+        def fetch(url):
+            host = urlsplit(url).netloc
+            with lock:
+                now[host] += 1
+                peak[host] = max(peak[host], now[host])
+                if host in refused:
+                    after[host] = max(after[host], now[host])
+            threading.Event().wait(0.02)
+            with lock:
+                now[host] -= 1
+                if url in refuse and host not in refused:
+                    refused.add(host)
+                    scrapers._PAGE_ANSWER.refused, scrapers._PAGE_ANSWER.status = True, 429
+                    scrapers._PAGE_ANSWER.statuses, scrapers._PAGE_ANSWER.requests = [429], 1
+                    return ""
+            return AD * 2
+        monkeypatch.setattr(scrapers, "_fetch_full_description", fetch)
+        assert main._fill_missing_bodies(rows) == []
+        return peak, after
+
+    def test_a_workday_host_one_page_at_a_time_while_another_host_uses_the_pool(self, monkeypatch):
+        rows = ([_row(f"w{i}", f"https://{WD_HOST}/Acme/job/x_R{i}", "Workday-CXS") for i in range(6)]
+                + [_row(f"o{i}", _board(i, OTHER), "Personio") for i in range(8)])
+        peak, _ = self._run(monkeypatch, rows)
+        assert peak[WD_HOST] == 1 and peak[OTHER] >= 2
+
+    def test_a_host_once_it_has_refused_one_page_at_a_time(self, monkeypatch):
+        rows = [_row(f"b{i}", _board(i), "Personio") for i in range(8)]
+        peak, after = self._run(monkeypatch, rows, refuse={_board(0)})
+        assert peak[BOARD] >= 2 and after[BOARD] == 1                     # the full pool before, one after
 
 
 @pytest.fixture(autouse=True)
