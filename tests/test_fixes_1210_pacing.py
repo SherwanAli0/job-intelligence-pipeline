@@ -11,6 +11,8 @@
 No test asks a job site: every request goes through the guarded calls the fakes replace.
 """
 import threading
+
+import pytest
 from collections import Counter
 from urllib.parse import urlsplit
 
@@ -152,19 +154,36 @@ class TestBothPassesLeaveAnEmployerThatAskedForALongerWait:
         assert _read(monkeypatch, ACME) == []
         assert wd.count("list", "acme") == 1 and wd.sleeps == []
 
-    def test_a_near_date_is_waited_for_its_own_length(self, monkeypatch):
-        soon = format_datetime(datetime.now(timezone.utc) + timedelta(seconds=20), usegmt=True)
-        wd = _AsksToWait(monkeypatch, soon, postings={HOST["acme"]: [_posting("acme", 1)]},
+    @pytest.mark.parametrize("seconds", [20, -3600])
+    def test_a_near_or_past_date_never_waits_less_than_before(self, monkeypatch, seconds):
+        # A date close by or in the past is a clock apart, not leave to ask at once: 30 s as before.
+        when = format_datetime(datetime.now(timezone.utc) + timedelta(seconds=seconds), usegmt=True)
+        wd = _AsksToWait(monkeypatch, when, postings={HOST["acme"]: [_posting("acme", 1)]},
                          lists={HOST["acme"]: [429, 200]})
         assert len(_read(monkeypatch, ACME)) == 1
-        assert any(10.0 <= s <= 20.0 for s in wd.sleeps)
+        assert 30.0 in wd.sleeps and not [s for s in wd.sleeps if 0.2 < s < 30.0]
+
+    def test_a_date_between_30_and_60_seconds_away_is_waited_for(self, monkeypatch):
+        when = format_datetime(datetime.now(timezone.utc) + timedelta(seconds=50), usegmt=True)
+        wd = _AsksToWait(monkeypatch, when, postings={HOST["acme"]: [_posting("acme", 1)]},
+                         lists={HOST["acme"]: [429, 200]})
+        assert len(_read(monkeypatch, ACME)) == 1
+        assert any(45.0 <= s <= 50.0 for s in wd.sleeps)
 
     def test_the_log_names_them_and_the_longest_wait(self, monkeypatch, capsys):
         _AsksToWait(monkeypatch, "120", postings={HOST["acme"]: [_posting("acme", 1)]},
                     lists={HOST["acme"]: [429]})
         _read(monkeypatch, ACME)
-        assert ("[WD-CXS] 1 employers asked for a longer wait than 60s (the longest 120s): left alone for the "
-                "run (acme)") in capsys.readouterr().out
+        assert ("[WD-CXS] 1 employers asked for a longer wait than 60s so far in this run (the longest 120s): "
+                "left alone for the run (acme)") in capsys.readouterr().out
+
+    def test_the_full_time_pass_names_one_it_met_itself_and_no_end_is_said_so(self, monkeypatch, capsys):
+        _AsksToWait(monkeypatch, "inf", postings={HOST["initech"]: [_posting("initech", 1)]},
+                    lists={HOST["initech"]: [200] * 4 + [429]})   # 4 base searches answer
+        _read(monkeypatch, INITECH, fulltime=True)
+        out = capsys.readouterr().out
+        assert "[WD-CXS-FT] 1 employers asked for a longer wait than 60s so far in this run (the longest no end " \
+               "given): left alone for the run (initech)" in out
 
 
 class TestBothLinkedInNamesRefused:

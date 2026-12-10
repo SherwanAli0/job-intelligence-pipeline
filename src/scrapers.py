@@ -3445,16 +3445,19 @@ def workday_lists() -> tuple[set, set]:
 
 
 def _wd_retry_wait(r) -> float:
-    """Seconds to wait after a 429 or 503: Retry-After when it is a number, and since
-    2026-12-10 also when it is a date (_retry_after); with
-    JOBHUNTER_REFUSALS_LEFT_ALONE=off a date counts as no Retry-After, as before."""
-    if refusals_left_alone():
-        asked = _retry_after(r)
-        return 30.0 if asked is None else min(float(_WD_RETRY_CAP), max(1.0, asked))
+    """Seconds to wait after a 429 or 503: Retry-After when it is a number, 30 s
+    otherwise. Since 2026-12-10 a date counts too, but never for less than those
+    30 s: a date in the past or close by is a clock apart, not leave to ask at
+    once (with JOBHUNTER_REFUSALS_LEFT_ALONE=off a date waits 30 s, as before)."""
     try:
         return min(float(_WD_RETRY_CAP), max(1.0, float((getattr(r, "headers", None) or {}).get("Retry-After"))))
     except (TypeError, ValueError):
-        return 30.0
+        pass
+    if refusals_left_alone():
+        asked = _retry_after(r)
+        if asked is not None:
+            return min(float(_WD_RETRY_CAP), max(30.0, asked))
+    return 30.0
 
 
 def _wd_asks_longer(r) -> bool:
@@ -3488,8 +3491,10 @@ def _wd_long_wait_line(label: str) -> str:
         most = _WD_LONG_WAIT_MOST[0]
     if not who:
         return ""
-    return (f"  [{label}] {len(who)} employers asked for a longer wait than {_WD_RETRY_CAP}s (the longest "
-            f"{most:.0f}s): left alone for the run ({', '.join(who[:6])}{', ...' if len(who) > 6 else ''})")
+    longest = f"{most:.0f}s" if most < float("inf") else "no end given"
+    return (f"  [{label}] {len(who)} employers asked for a longer wait than {_WD_RETRY_CAP}s so far in this run "
+            f"(the longest {longest}): left alone for the run ({', '.join(who[:6])}"
+            f"{', ...' if len(who) > 6 else ''})")
 
 
 def _wd_answers_reset() -> None:
@@ -3906,6 +3911,8 @@ def scrape_workday_cxs_fulltime() -> list[dict]:
     with _WD_STATS_LOCK:
         _WD_STATS.update(searches_skipped=0, details_skipped=0, details_refused=0)
     known = frozenset(_WD_BASE_URLS)
+    with _WD_STATS_LOCK:
+        long_waits_before = len(_WD_LONG_WAIT_RUN)    # for its own log line (2026-12-10)
     _wd_answers_reset()
     with _WD_STATS_LOCK:
         _WD_REFUSED_PASS.update(_WD_REFUSED_RUN)     # employers that refused the base pass (2026-12-09)
@@ -3913,7 +3920,10 @@ def scrape_workday_cxs_fulltime() -> list[dict]:
                                 lambda e: _workday_cxs_tenant(e, plan["fulltime"], "fulltime", known), "WD-CXS-FT")
     print(f"  [WD-CXS-FT] {len(results)} entry-level full-time jobs in {time.time() - t0:.0f}s "
           f"(budget {_WD_FT_BUDGET_SECONDS}s)")
-    for line in (_wd_answers_line("WD-CXS-FT"), _wd_refused_line("WD-CXS-FT")):
+    with _WD_STATS_LOCK:
+        new_long_waits = len(_WD_LONG_WAIT_RUN) > long_waits_before
+    for line in (_wd_answers_line("WD-CXS-FT"), _wd_refused_line("WD-CXS-FT"),
+                 _wd_long_wait_line("WD-CXS-FT") if new_long_waits else ""):
         if line:
             print(line)
     if _WD_STATS["searches_skipped"] or _WD_STATS["details_skipped"]:
