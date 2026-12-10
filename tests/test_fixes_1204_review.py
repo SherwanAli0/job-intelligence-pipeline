@@ -865,8 +865,11 @@ class TestTheRetryCount:
         files["score_retry_jobs.json"] = json.dumps({"w1": row})
         files["score_retry.json"] = "{not json"
         assert [r["id"] for r in main._score_retry_rows({}, [])] == ["w1"]
-        files["score_retry.json"] = json.dumps({"other": 1})          # readable: its count is gone
-        assert main._score_retry_rows({}, []) == []
+        # 2026-12-10: a kept row whose count is missing comes back too (the count file was
+        # replaced or written apart from it); a job judged or given up meanwhile is seen.
+        files["score_retry.json"] = json.dumps({"other": 1})          # readable, without w1's count
+        assert [r["id"] for r in main._score_retry_rows({}, [])] == ["w1"]
+        assert main._score_retry_rows({"w1": "2026-12-10"}, []) == []
 
     def test_when_the_count_cannot_be_read_every_job_without_a_score_is_named(self, monkeypatch):
         import scorer

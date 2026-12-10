@@ -265,8 +265,7 @@ class TestEachRetryFileReadOnceARun:
         world = world_1204
         world([GONE, OTHERS[0]], _leaves_out(GONE["title"]))
         before = dict(world.store)
-        _fail_first_reads(monkeypatch, "score_retry_jobs.json")
-        left = _fail_first_reads(monkeypatch, "score_retry.json", 5)
+        left = _fail_first_reads(monkeypatch, "score_retry.json", 5)       # every try at the start fails
         with pytest.raises(storage.StorageUnavailable):
             world([OTHERS[1]], _leaves_out(OTHERS[1]["title"]))
         assert world.store == before                                          # no email state, no retry file
@@ -298,3 +297,78 @@ class TestEachRetryFileReadOnceARun:
         monkeypatch.setattr(main.storage, "read_text", read)
         with pytest.raises(storage.StorageUnavailable, match="body_retry.json"):
             main._retry_reads_for_run({})
+
+
+# -- 4. the count files before any site is asked, a failed save, a kept row without a count, the switch -
+def _fail_first_writes(monkeypatch, name, times=1):
+    """Writing `name` raises, as an S3 error would, the first `times` times."""
+    real = main.storage.write_text
+    left = {"n": times}
+
+    def write(path, text):
+        if str(path).endswith(name) and left["n"] > 0:
+            left["n"] -= 1
+            raise storage.StorageUnavailable(f"could not write {name}")
+        return real(path, text)
+    monkeypatch.setattr(main.storage, "write_text", write)
+    return left
+
+
+class TestTheCountFilesBeforeAnySiteIsAsked:
+    def test_a_count_file_that_fails_three_tries_stops_the_run_before_any_site_is_asked(self, world, monkeypatch):
+        world([_row("b0", _board(0), "Personio")])
+        before = dict(world.store)
+        asked = len(world.sites.asked)
+        left = _fail_first_reads(monkeypatch, "score_retry.json", main._RETRY_READ_TRIES)
+        with pytest.raises(storage.StorageUnavailable):
+            world([_row("b1", _board(1), "Personio")])
+        assert left["n"] == 0 and len(world.sites.asked) == asked           # no page asked
+        assert world.store == before
+
+    def test_a_count_file_that_answers_at_the_last_try_lets_the_run_go_on(self, world, monkeypatch):
+        world.sites.scripts = {_board(0): [404] * 9}
+        left = _fail_first_reads(monkeypatch, "body_retry.json", main._RETRY_READ_TRIES - 1)
+        world([_row("b0", _board(0), "Personio")])
+        assert left["n"] == 0 and world.file("body_retry.json") == {"b0": 1}
+
+    def test_with_the_switch_off_a_count_file_that_cannot_be_read_stops_nothing(self, world, monkeypatch):
+        monkeypatch.setenv("JOBHUNTER_RETRY_READ_ONCE", "off")
+        world.sites.scripts = {_board(0): [404] * 9}
+        _fail_first_reads(monkeypatch, "body_retry.json", 20)
+        world([_row("b0", _board(0), "Personio")])                         # as before: the run goes on
+
+
+class TestAFailedSaveOfTheCounts:
+    def test_the_rows_of_the_run_stay_unseen_and_kept_and_come_back(self, world, monkeypatch):
+        world.sites.scripts = {_board(0): [404, 404], _board(1): [404]}
+        world([_row("b0", _board(0), "Personio")])
+        assert world.file("body_retry.json") == {"b0": 1}
+        left = _fail_first_writes(monkeypatch, "body_retry.json")
+        world([_row("b1", _board(1), "Personio")])
+        assert left["n"] == 0
+        assert world.file("body_retry.json") == {"b0": 1}                   # the counts as they were
+        assert sorted(world.file("body_retry_jobs.json")) == ["b0", "b1"]   # both rows kept whole
+        assert not {"b0", "b1"} & set(world.seen())                         # not marked seen
+        mail = world([])                                                    # both answer now
+        assert sorted(mail["jobs"]) == ["b0", "b1"]
+
+    def test_with_the_kept_rows_off_it_marks_them_seen_as_before(self, world, monkeypatch):
+        monkeypatch.setenv("JOBHUNTER_BODY_RETRY_ROWS", "off")
+        world.sites.scripts = {_board(0): [404]}
+        _fail_first_writes(monkeypatch, "body_retry.json")
+        world([_row("b0", _board(0), "Personio")])
+        assert "b0" in world.seen()
+
+
+class TestAKeptRowWithoutACount:
+    def test_it_comes_back_and_is_asked_again(self, files, capsys):
+        files["body_retry_jobs.json"] = json.dumps({"b0": ROW})
+        files["body_retry.json"] = json.dumps({"other": 1})
+        rows = main._body_retry_rows({}, [], {}, {})
+        assert [r["id"] for r in rows] == ["b0"]
+        assert "1 kept rows had no count" in capsys.readouterr().out
+
+    def test_one_seen_meanwhile_does_not(self, files):
+        files["body_retry_jobs.json"] = json.dumps({"b0": ROW})
+        files["body_retry.json"] = json.dumps({})
+        assert main._body_retry_rows({"b0": "2026-12-10"}, [], {}, {}) == []

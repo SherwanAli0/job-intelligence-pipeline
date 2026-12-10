@@ -70,11 +70,11 @@ class TestAFailedReadOfTheKeptRows:
         world(rows)
         kept, counts = world.store["body_retry_jobs.json"], world.file("body_retry.json")
         assert sorted(json.loads(kept)) == ["li0", "li1"]
-        left = _fail_reads(world, monkeypatch, "body_retry_jobs.json", 2)
+        left = _fail_reads(world, monkeypatch, "body_retry_jobs.json", 1 + main._RETRY_READ_TRIES)
         stats = len(world.stats())
         with pytest.raises(storage.StorageUnavailable):
             world([])
-        assert left["n"] == 0                                             # read at the start and in node_filter
+        assert left["n"] == 0                                             # read at the start, tried 3 times in node_filter
         assert world.store["body_retry_jobs.json"] == kept and world.file("body_retry.json") == counts
         assert len(world.stats()) == stats                                # nothing written, not even the stats
         world([])                                                         # the next run reads it
@@ -262,10 +262,12 @@ class TestOnePageAtATime:
         assert peak[WD_HOST] == 1 and peak[OTHER] >= 2
 
     def test_a_host_once_it_has_refused_one_page_at_a_time(self, monkeypatch):
-        rows = [_row(f"b{i}", _board(i), "Personio") for i in range(8)]
+        # 20 rows: with 8, the pool could have started them all before the refused answer came,
+        # and the test then passed also on code that gives the full pool after a refusal.
+        rows = [_row(f"b{i}", _board(i), "Personio") for i in range(20)]
         peak, after, asked_after = self._run(monkeypatch, rows, refuse={_board(0)})
         assert peak[BOARD] >= 2                                           # the full pool before
-        assert asked_after[BOARD] >= 1 and after[BOARD] == 1              # one at a time after the pause
+        assert asked_after[BOARD] >= 2 and after[BOARD] == 1              # one at a time after the pause
 
 
 @pytest.fixture(autouse=True)

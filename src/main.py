@@ -2318,11 +2318,25 @@ _BODY_RETRY_MAX = 3              # total attempts, including the first
 # went on as if the file were empty: a failed read at the end of a run lost the rows of
 # that run, and a count file that could not be read was written over with this run's
 # entries only. Now what a run reads of them is kept in the run state (`retry_reads`,
-# name -> text, None for no file). node_scrape keeps what it could read; node_filter
-# reads the rest before anything is scored, sent or written, and a read that fails there
-# stops the run (storage.StorageUnavailable), as a failed read of seen_jobs.json does:
-# the next run reads them again, and the email after it names the missed run. Every
-# later step takes the text the run read; nothing else writes these files during a run.
+# name -> text, None for no file). node_scrape reads the two count files before any
+# site is asked (_retry_reads_at_start) and keeps what it could read of the two files
+# of kept rows; node_filter reads the rest before anything is scored, sent or written.
+# A file read there that cannot be read in _RETRY_READ_TRIES tries stops the run
+# (storage.StorageUnavailable), as a failed read of seen_jobs.json does: nothing is
+# asked, spent, sent or written after it, and the next run reads the files again and
+# covers the window (the email names a missed run only when no run delivered for
+# _MISSED_RUN_HOURS). Every later step takes the text the run read; nothing else writes
+# these files during a run. JOBHUNTER_RETRY_READ_ONCE=off never stops a run for them:
+# a file that cannot be read is left to the steps that need it, which read it
+# themselves and go on as if it were empty, as before.
+_RETRY_READ_TRIES = 3
+_RETRY_READ_PAUSE = 5.0          # seconds between two tries
+
+
+def _retry_read_once_on() -> bool:
+    return os.environ.get("JOBHUNTER_RETRY_READ_ONCE", "on").strip().lower() != "off"
+
+
 def _retry_path(name: str) -> Path:
     """The path of a retry file by its name (tests point these files at a temporary folder)."""
     return {"body_retry.json": Path(_BODY_RETRY_FILE), "body_retry_jobs.json": _body_retry_rows_file(),
@@ -2337,10 +2351,39 @@ def _retry_text(name: str, reads: dict | None = None):
     return storage.read_text(str(_retry_path(name)))
 
 
+def _retry_read_strict(name: str):
+    """The text of a retry file, read in up to _RETRY_READ_TRIES tries; when none
+    succeeds, storage.StorageUnavailable (see above)."""
+    import time as _time
+    last = None
+    for attempt in range(_RETRY_READ_TRIES):
+        try:
+            return storage.read_text(str(_retry_path(name)))
+        except Exception as e:
+            last = e
+            if attempt + 1 < _RETRY_READ_TRIES:
+                _time.sleep(_RETRY_READ_PAUSE)
+    print(f"[Retry files] {name} could not be read in {_RETRY_READ_TRIES} tries ({type(last).__name__}): the run "
+          "stops before anything more is asked, sent or written; the next run reads it again")
+    raise storage.StorageUnavailable(f"could not read the retry file {name}: {last}") from last
+
+
+def _retry_reads_at_start() -> dict:
+    """node_scrape, before any site is asked: the two count files (see above). The
+    two files of kept rows are read by _score_retry_rows and _body_retry_rows; one
+    that fails there leaves the run `unread` and node_filter reads it again."""
+    reads: dict = {}
+    if _retry_read_once_on():
+        for name in ("body_retry.json", "score_retry.json"):
+            reads[name] = _retry_read_strict(name)
+    return reads
+
+
 def _retry_reads_for_run(state: dict) -> dict:
     """The run's reads of the retry files, completed (node_filter, see above). A file
-    node_scrape could not read, or did not need, is read now; a read that fails raises
-    storage.StorageUnavailable and the run stops before anything is scored, sent or written."""
+    node_scrape could not read, or did not need, is read now; when it cannot be read,
+    storage.StorageUnavailable stops the run before anything is scored, sent or written.
+    With JOBHUNTER_RETRY_READ_ONCE=off such a file is left out, as before."""
     reads = dict(state.get("retry_reads") or {})
     names = ["body_retry.json", "score_retry.json"]
     if _body_retry_rows_on():
@@ -2350,12 +2393,14 @@ def _retry_reads_for_run(state: dict) -> dict:
     for name in names:
         if name in reads:
             continue
-        try:
-            reads[name] = storage.read_text(str(_retry_path(name)))
-        except Exception as e:
-            print(f"[Retry files] {name} could not be read ({type(e).__name__}): the run stops before anything "
-                  "is sent or written; the next run reads it again")
-            raise storage.StorageUnavailable(f"could not read the retry file {name}: {e}") from e
+        if not _retry_read_once_on():
+            try:
+                reads[name] = storage.read_text(str(_retry_path(name)))
+            except Exception as e:
+                print(f"[Retry files] {name} could not be read ({type(e).__name__}): left to the steps that "
+                      "need it (JOBHUNTER_RETRY_READ_ONCE=off)")
+            continue
+        reads[name] = _retry_read_strict(name)
     return reads
 
 
@@ -2395,9 +2440,11 @@ def _retry_counts(ids: list[str], attempts: dict, max_attempts: int, hold=frozen
 
 
 def _retry_write(path: Path, max_attempts: int, label: str, what: str, ids: list[str],
-                 attempts: dict, keep: set, nxt: dict, carried: list, hold=frozenset()) -> set[str]:
+                 attempts: dict, keep: set, nxt: dict, carried: list, hold=frozenset(),
+                 keep_on_failure: bool = False) -> set[str]:
     """Write the counts of _retry_counts when they changed, and say what they
-    mean. Returns `keep`, or nothing when the counts cannot be saved."""
+    mean. Returns `keep`, or nothing when the counts cannot be saved, unless
+    `keep_on_failure` (2026-12-10, the kept rows: _body_retry_write)."""
     try:
         # Only ids that failed in THIS run are carried: anything that resolved,
         # vanished or aged out drops off by itself, so the file stays tiny.
@@ -2405,6 +2452,14 @@ def _retry_write(path: Path, max_attempts: int, label: str, what: str, ids: list
         if nxt != attempts:             # nothing to record: do not create the file
             storage.write_text(str(path), json.dumps(nxt, indent=1))
     except Exception as e:
+        if keep_on_failure:
+            # 2026-12-10: marked seen, the rows of this run without their text were
+            # gone. They stay unseen and their rows are kept (_body_retry_rows_update);
+            # the next run reads the counts as they were, and a kept row without a
+            # count comes back from a count of 0 (_body_retry_rows).
+            print(f"  [{label}] could not save retry state ({type(e).__name__}): the {what} stay unseen, "
+                  "their counts as they were")
+            return keep
         # If the attempt count cannot be remembered, fall back to the old
         # behaviour (mark seen) rather than risk retrying forever.
         print(f"  [{label}] could not save retry state ({e}) \u2014 marking seen")
@@ -2585,7 +2640,8 @@ def _body_retry_plan(unresolved_ids: list[str], state: dict | None = None) -> di
 def _body_retry_write(plan: dict) -> set[str]:
     """Write a plan of _body_retry_plan. Returns the ids to leave unseen."""
     keep = _retry_write(_BODY_RETRY_FILE, _BODY_RETRY_MAX, "Body retry", "unresolved ads", plan["ids"],
-                        plan["attempts"], plan["keep"], plan["nxt"], plan["carried"], plan["hold"])
+                        plan["attempts"], plan["keep"], plan["nxt"], plan["carried"], plan["hold"],
+                        keep_on_failure=_body_retry_rows_on())
     if plan.get("after") is None:
         return keep
     after = {i: v for i, v in plan["after"].items() if i in keep}
@@ -2792,7 +2848,7 @@ def _score_retry_rows(seen: dict, jobs: list[dict], report: dict | None = None,
     if not _score_retry_rows_on():
         return []
     try:
-        raw = storage.read_text(str(_score_retry_rows_file()))
+        raw = _retry_text("score_retry_jobs.json", reads)
         if isinstance(reads, dict):
             reads["score_retry_jobs.json"] = raw
         rows = json.loads(raw) if raw else {}
@@ -2802,10 +2858,13 @@ def _score_retry_rows(seen: dict, jobs: list[dict], report: dict | None = None,
         if isinstance(report, dict):
             report["unread"] = True
         return []
-    # A row whose count is gone was judged or given up; when the count cannot
-    # be read at all, every kept row comes back rather than none.
+    # A kept row normally has its count (they are written together); when the
+    # count cannot be read at all, every kept row comes back rather than none, and
+    # since 2026-12-10 so does a row whose count is missing (the count file was
+    # replaced or written apart from it): a job judged or given up meanwhile is
+    # seen, and the check of `seen` below leaves it out.
     try:
-        raw = storage.read_text(str(_SCORE_RETRY_FILE))
+        raw = _retry_text("score_retry.json", reads)
         if isinstance(reads, dict):
             reads["score_retry.json"] = raw
         attempts = _score_retry_attempts({"score_retry.json": raw})
@@ -2814,10 +2873,12 @@ def _score_retry_rows(seen: dict, jobs: list[dict], report: dict | None = None,
     listed: dict = {}
     for j in jobs:
         listed.setdefault(j.get("id"), []).append(j)
-    out, filled = [], 0
+    out, filled, uncounted = [], 0, 0
     for i, r in (rows.items() if isinstance(rows, dict) else ()):
-        if not isinstance(r, dict) or i in seen or (attempts is not None and i not in attempts):
+        if not isinstance(r, dict) or i in seen:
             continue
+        if attempts is not None and i not in attempts:
+            uncounted += 1
         if i in listed:
             text = r.get("description")
             if (_score_retry_text_on() and isinstance(text, str)
@@ -2835,6 +2896,9 @@ def _score_retry_rows(seen: dict, jobs: list[dict], report: dict | None = None,
     if filled:
         print(f"[Score retry] {filled} jobs waiting for a score are listed again without the ad's text: "
               "they take the text kept for them")
+    if uncounted:
+        print(f"[Score retry] {uncounted} kept rows had no count in score_retry.json: they come back and are "
+              "judged again")
     if out:
         print(f"[Score retry] {len(out)} jobs still waiting for a score are judged again from their kept rows")
     return out
@@ -2937,7 +3001,7 @@ def _body_retry_rows(seen: dict, jobs: list[dict], report: dict | None = None,
     if not _body_retry_rows_on():
         return []
     try:
-        raw = storage.read_text(str(_body_retry_rows_file()))
+        raw = _retry_text("body_retry_jobs.json", reads)
         if isinstance(reads, dict):
             reads["body_retry_jobs.json"] = raw
         rows = json.loads(raw) if raw else {}
@@ -2949,10 +3013,13 @@ def _body_retry_rows(seen: dict, jobs: list[dict], report: dict | None = None,
         return []
     if not isinstance(rows, dict) or not rows:
         return []
-    # A row whose count is gone got its text or was given up; when the count
-    # cannot be read at all, every kept row comes back rather than none.
+    # A kept row normally has its count (they are written together); when the
+    # count cannot be read at all, every kept row comes back rather than none, and
+    # since 2026-12-10 so does a row whose count is missing (the count file was
+    # replaced or written apart from it): it is asked again and counts from 0. A
+    # row that got its text or was listed meanwhile is seen and left out.
     try:
-        raw = storage.read_text(str(_BODY_RETRY_FILE))
+        raw = _retry_text("body_retry.json", reads)
         if isinstance(reads, dict):
             reads["body_retry.json"] = raw
         counts = json.loads(raw) if raw else {}
@@ -2962,7 +3029,7 @@ def _body_retry_rows(seen: dict, jobs: list[dict], report: dict | None = None,
     listed: dict = {}
     for j in jobs:
         listed.setdefault(j.get("id"), []).append(j)
-    out, to_hand = [], 0
+    out, to_hand, uncounted = [], 0, 0
     for i, r in rows.items():
         if not isinstance(r, dict) or i in seen:
             continue
@@ -2975,7 +3042,7 @@ def _body_retry_rows(seen: dict, jobs: list[dict], report: dict | None = None,
                     to_hand += 1
             continue
         if not hand and counts is not None and i not in counts:
-            continue
+            uncounted += 1
         row = {k: r[k] for k in _BODY_ROW_FIELDS if k in r}
         if not isinstance(row.get("title"), str) or not isinstance(row.get("url"), str):
             continue
@@ -2984,6 +3051,9 @@ def _body_retry_rows(seen: dict, jobs: list[dict], report: dict | None = None,
             row.update(_by_hand=True, _text_note=note)
             to_hand += 1
         out.append(row)
+    if uncounted:
+        print(f"[Body retry] {uncounted} kept rows had no count in body_retry.json: they come back and are asked "
+              "again from a count of 0")
     if out or to_hand:
         print(f"[Body retry] {len(out)} kept rows without their ad text come back"
               + (f"; {to_hand} of them wait for the list to check by hand" if to_hand else "")
@@ -4840,6 +4910,9 @@ def node_scrape(state: dict) -> dict:
     from datetime import datetime as _dt, timezone as _tz
     run_started = _dt.now(_tz.utc)          # the missed-run line measures to here
     seen = load_seen()
+    # The two count files of the jobs kept for a later try, before any site is
+    # asked: one that cannot be read stops the run here (2026-12-10, _retry_path).
+    retry_reads = _retry_reads_at_start()
     print(f"Previously seen jobs: {len(seen)}")
 
     # Let JobSpy skip description downloads for postings seen on earlier days.
@@ -4956,7 +5029,6 @@ def node_scrape(state: dict) -> dict:
     # after the source counts, which they must not inflate. The same for the
     # rows still waiting for their ad text (2026-12-09, follow-up).
     score_read: dict = {}
-    retry_reads: dict = {}              # what the run read of the retry files (2026-12-10, _retry_path)
     all_jobs = all_jobs + _score_retry_rows(seen, all_jobs, score_read, retry_reads)
     body_read: dict = {}
     all_jobs = all_jobs + _body_retry_rows(seen, all_jobs, body_read, retry_reads)
