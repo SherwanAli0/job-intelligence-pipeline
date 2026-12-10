@@ -74,7 +74,7 @@ def _filter(monkeypatch, jobs, state=None):
     monkeypatch.setattr(main, "_ever_shown_url_hashes", lambda: set())
     monkeypatch.setattr(main, "_fill_missing_bodies", lambda js: [])
     monkeypatch.setattr(main, "_skill_radar", lambda js: None)
-    monkeypatch.setattr(main, "_body_retry_ids", lambda: set())
+    monkeypatch.setattr(main, "_body_retry_ids", lambda reads=None: set())
     out = main.node_filter({"seen": {}, "all_jobs": jobs, **(state or {})})
     return out, {r["id"]: r for r in main._RUN_AUDIT}
 
@@ -447,7 +447,7 @@ class TestTheListToCheckByHand:
         monkeypatch.setattr(main, "_ever_shown_url_hashes", lambda: set())
         monkeypatch.setattr(main, "_fill_missing_bodies", lambda js: fetched.extend(js) or [])
         monkeypatch.setattr(main, "_skill_radar", lambda js: None)
-        monkeypatch.setattr(main, "_body_retry_ids", lambda: set())
+        monkeypatch.setattr(main, "_body_retry_ids", lambda reads=None: set())
         out = main.node_filter({"seen": {}, "all_jobs": rows})
         audit = {r["id"]: r for r in main._RUN_AUDIT}
         assert [j["id"] for j in out["by_hand"]] == ["ok"]

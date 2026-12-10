@@ -169,7 +169,7 @@ def test_title_gate_runs_before_the_body_fetch(monkeypatch):
     monkeypatch.setattr(main, "_ever_shown_keys", lambda: set())
     monkeypatch.setattr(main, "_fill_missing_bodies", lambda js: fetched.extend(j["id"] for j in js) or [])
     monkeypatch.setattr(main, "_skill_radar", lambda js: None)
-    monkeypatch.setattr(main, "_body_retry_ids", lambda: set())
+    monkeypatch.setattr(main, "_body_retry_ids", lambda reads=None: set())
     monkeypatch.setattr(config, "is_catchup", lambda today=None: False)
     main.node_filter({"seen": {}, "all_jobs": [_j("Account Executive", id="sales"),
                                                 _j("Junior Data Scientist", id="ds"),

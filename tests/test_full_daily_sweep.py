@@ -1203,7 +1203,7 @@ class TestAnAgeDropSaysTheDate:
         monkeypatch.setattr(main, "_ever_shown_url_hashes", lambda: set())
         monkeypatch.setattr(main, "_fill_missing_bodies", lambda js: [])
         monkeypatch.setattr(main, "_skill_radar", lambda js: None)
-        monkeypatch.setattr(main, "_body_retry_ids", lambda: set())
+        monkeypatch.setattr(main, "_body_retry_ids", lambda reads=None: set())
         monkeypatch.setattr(config, "is_catchup", lambda today=None: False)
         old = {"id": "old", "title": "Werkstudent Data Science", "company": "Acme", "location": "Bonn",
                "url": "https://www.linkedin.com/jobs/view/830000001", "source": "linkedin",

@@ -62,34 +62,43 @@ class TestAFailedReadOfTheKeptRows:
         assert sorted(mail["jobs"]) == ["b0", "b1"]
         assert world.file("body_retry.json") == {} and world.file("body_retry_jobs.json") == {}
 
-    def test_a_read_failing_at_both_ends_of_the_run_leaves_the_file_as_it_is(self, world, monkeypatch):
+    def test_a_file_no_step_of_the_run_can_read_stops_it_before_anything_is_sent_or_written(self, world, monkeypatch):
+        # 2026-12-10: the run read the file at its start and, failing, again at its end, and wrote
+        # nothing; now node_filter reads it right after the start, and the run stops there.
         rows = [_row("li0", _li(0)), _row("li1", _li(1))]
         world.sites.scripts = {_li(0): [429] * 9, _li(1): [429] * 9}
         world(rows)
         kept, counts = world.store["body_retry_jobs.json"], world.file("body_retry.json")
         assert sorted(json.loads(kept)) == ["li0", "li1"]
         left = _fail_reads(world, monkeypatch, "body_retry_jobs.json", 2)
-        world([])
-        assert left["n"] == 0                                             # read at the start and at the end
+        stats = len(world.stats())
+        with pytest.raises(storage.StorageUnavailable):
+            world([])
+        assert left["n"] == 0                                             # read at the start and in node_filter
         assert world.store["body_retry_jobs.json"] == kept and world.file("body_retry.json") == counts
+        assert len(world.stats()) == stats                                # nothing written, not even the stats
+        world([])                                                         # the next run reads it
+        assert sorted(world.file("body_retry_jobs.json")) == ["li0", "li1"]
 
-    def test_a_read_failing_at_the_end_only_does_not_write_this_runs_rows_over_the_kept_ones(self, world, monkeypatch):
+    def test_the_end_of_a_run_reads_nothing_again_and_keeps_this_runs_rows_whole(self, world, monkeypatch):
+        # 2026-12-10: node_persist read the file again and, when that read failed, wrote nothing, so b1
+        # kept its count as an id only (this test pinned that). Now the run reads each retry file once.
         world.sites.scripts = {_board(0): [404] * 9, _board(1): [404] * 9}
         world([_row("b0", _board(0), "Personio")])
-        kept = world.store["body_retry_jobs.json"]
         real = main.storage.read_text
         calls = {"n": 0}
 
         def read(path):
             if str(path).endswith("body_retry_jobs.json"):
                 calls["n"] += 1
-                if calls["n"] == 2:                                       # node_persist's read
+                if calls["n"] > 1:                                        # any read after the first fails
                     raise storage.StorageUnavailable("could not read body_retry_jobs.json")
             return real(path)
         monkeypatch.setattr(main.storage, "read_text", read)
         world([_row("b1", _board(1), "Personio")])
-        assert world.store["body_retry_jobs.json"] == kept                # b0's row is still there
-        assert world.file("body_retry.json") == {"b0": 2, "b1": 1}        # b1 keeps its count as an id
+        assert calls["n"] == 1                                            # read once, at the start
+        assert sorted(world.file("body_retry_jobs.json")) == ["b0", "b1"]  # both rows kept whole
+        assert world.file("body_retry.json") == {"b0": 2, "b1": 1}
 
     def test_with_the_old_counting_too_the_counts_are_kept(self, world, monkeypatch):
         monkeypatch.setenv("JOBHUNTER_BODY_RETRY_KEEP_COUNT", "off")
@@ -219,39 +228,44 @@ class TestOnePageAtATime:
         clock = Clock()
         monkeypatch.setattr(scrapers, "_TextClock", lambda: clock, raising=False)
         monkeypatch.setattr(scrapers.time, "sleep", clock.sleep)
-        lock, now, peak, after = threading.Lock(), Counter(), Counter(), Counter()
-        refused = set()
+        lock, now, peak, after, asked_after = threading.Lock(), Counter(), Counter(), Counter(), Counter()
+        refused = {}                                   # host -> the fake clock's time of its refusal
 
         def fetch(url):
             host = urlsplit(url).netloc
             with lock:
                 now[host] += 1
                 peak[host] = max(peak[host], now[host])
-                if host in refused:
+                # A page started once the text fetch knows of the refusal, i.e. after its first
+                # pause (60 s). Pages the pool started while the refused answer was on its way
+                # are not counted: the fetch could not know of it yet (the test failed at random).
+                if host in refused and clock.now() >= refused[host] + 60:
                     after[host] = max(after[host], now[host])
+                    asked_after[host] += 1
             threading.Event().wait(0.02)
             with lock:
                 now[host] -= 1
                 if url in refuse and host not in refused:
-                    refused.add(host)
+                    refused[host] = clock.now()
                     scrapers._PAGE_ANSWER.refused, scrapers._PAGE_ANSWER.status = True, 429
                     scrapers._PAGE_ANSWER.statuses, scrapers._PAGE_ANSWER.requests = [429], 1
                     return ""
             return AD * 2
         monkeypatch.setattr(scrapers, "_fetch_full_description", fetch)
         assert main._fill_missing_bodies(rows) == []
-        return peak, after
+        return peak, after, asked_after
 
     def test_a_workday_host_one_page_at_a_time_while_another_host_uses_the_pool(self, monkeypatch):
         rows = ([_row(f"w{i}", f"https://{WD_HOST}/Acme/job/x_R{i}", "Workday-CXS") for i in range(6)]
                 + [_row(f"o{i}", _board(i, OTHER), "Personio") for i in range(8)])
-        peak, _ = self._run(monkeypatch, rows)
+        peak, _, _ = self._run(monkeypatch, rows)
         assert peak[WD_HOST] == 1 and peak[OTHER] >= 2
 
     def test_a_host_once_it_has_refused_one_page_at_a_time(self, monkeypatch):
         rows = [_row(f"b{i}", _board(i), "Personio") for i in range(8)]
-        peak, after = self._run(monkeypatch, rows, refuse={_board(0)})
-        assert peak[BOARD] >= 2 and after[BOARD] == 1                     # the full pool before, one after
+        peak, after, asked_after = self._run(monkeypatch, rows, refuse={_board(0)})
+        assert peak[BOARD] >= 2                                           # the full pool before
+        assert asked_after[BOARD] >= 1 and after[BOARD] == 1              # one at a time after the pause
 
 
 @pytest.fixture(autouse=True)

@@ -1,12 +1,15 @@
-"""One failed read of a file of kept rows loses no row (10 December 2026, after the check of the repairs).
+"""One failed read of a file of kept rows loses no row (10 December 2026, follow-up).
 
-1. body_retry_jobs.json: when its read at the start of a run fails and its read at the end succeeds, every
+1. body_retry_jobs.json: when its read at the start of a run fails and a later read succeeds, every
    kept row the run did not meet stays as it was. That includes the rows waiting for a place in the list to
    check by hand and the rows first kept more than 14 days ago, which keep no count the run could carry, and
    every count of body_retry.json the run did not meet is carried, however old.
 2. score_retry_jobs.json: the same for the jobs the model gave no score. The jobs the run did not meet keep
-   their counts and rows, and the email says the file could not be read. When the file cannot be read at the
-   end of the run either, or the counts cannot be read, the file is left as it is.
+   their counts and rows, and the email says the file could not be read.
+3. A run reads each retry file once: node_scrape keeps what it could read, node_filter reads the rest, and
+   a file that cannot be read there stops the run before anything is sent or written. No step reads a retry
+   file again later, so a read failing at the end of a run, or a count file failing in the middle of one,
+   changes nothing.
 
 No test asks the model or a job site: storage is held in memory and the model is a fake.
 """
@@ -200,3 +203,98 @@ class TestAFailedReadOfTheRowsWithoutAScore:
         assert "gone-1" not in world.seen()
         third = world([OTHERS[2]], lambda t: 70)                              # the next run judges it
         assert sorted(third["jobs"]) == ["gone-1", "o3"] and "gone-1" in world.seen()
+
+
+# -- 3. each retry file read once a run ------------------------------------------------------------------
+def _fail_after_first(monkeypatch, name):
+    """Every read of `name` after the first raises, as an S3 error would. Returns the read count."""
+    real = main.storage.read_text
+    calls = {"n": 0}
+
+    def read(path):
+        if str(path).endswith(name):
+            calls["n"] += 1
+            if calls["n"] > 1:
+                raise storage.StorageUnavailable(f"could not read {name}")
+        return real(path)
+    monkeypatch.setattr(main.storage, "read_text", read)
+    return calls
+
+
+class TestEachRetryFileReadOnceARun:
+    def test_rows_held_for_the_next_email_survive_a_failing_read_at_the_end(self, world, monkeypatch):
+        rows = [_row(f"b{i:02d}", _board(i), "Personio") for i in range(notifier._BY_HAND_MAX + 2)]
+        _seed(world, rows, 2)
+        world.sites.scripts = {_board(i): [404] for i in range(len(rows))}
+        calls = _fail_after_first(monkeypatch, "body_retry_jobs.json")
+        first = world([])                                                     # 15 listed, 2 wait for the next
+        assert calls["n"] == 1
+        waiting = world.file("body_retry_jobs.json")
+        assert len(waiting) == 2 and all(r["_text_by_hand"] for r in waiting.values())
+        assert len(first["by_hand"]) == len(rows)
+        calls["n"] = -100                                                     # reads work again
+        mail = world([])
+        assert sorted(mail["by_hand"]) == sorted(waiting)
+
+    def test_a_count_file_no_step_can_read_stops_the_run_before_anything_is_written(self, world, monkeypatch):
+        kept = [_row(f"k{i}", _board(i), "Personio") for i in range(3)]
+        _seed(world, kept, 1)
+        before = dict(world.store)
+        _fail_first_reads(monkeypatch, "body_retry_jobs.json")                # the start cannot see the rows
+        _fail_first_reads(monkeypatch, "body_retry.json", 5)                  # nor any step the counts
+        world.sites.scripts = {_board(9): [404]}
+        with pytest.raises(storage.StorageUnavailable):
+            world([_row("n1", _board(9), "Personio")])
+        assert world.store == before                                          # nothing written
+
+    def test_the_score_counts_are_read_once_and_a_later_failing_read_changes_nothing(self, world_1204, monkeypatch):
+        world = world_1204
+        world([GONE, OTHERS[0]], _leaves_out(GONE["title"]))                  # no score: kept with its row
+        left = _fail_first_reads(monkeypatch, "score_retry_jobs.json")        # the start cannot see the rows
+        calls = _fail_after_first(monkeypatch, "score_retry.json")            # one read, then every read fails
+        world([OTHERS[1]], _leaves_out(OTHERS[1]["title"]))                   # o2 gets no score either
+        assert calls["n"] == 1 and left["n"] == 0
+        assert json.loads(world.store["score_retry.json"]) == {"gone-1": 1, "o2": 1}
+        assert set(json.loads(world.store["score_retry_jobs.json"])) == {"gone-1", "o2"}
+        assert not {"gone-1", "o2"} & set(world.seen())
+        calls["n"] = -100                                                     # reads work again
+        third = world([OTHERS[2]], lambda t: 70)                              # both judged in the next run
+        assert sorted(third["jobs"]) == ["gone-1", "o2", "o3"]
+
+    def test_a_score_count_file_no_step_can_read_stops_the_run(self, world_1204, monkeypatch):
+        world = world_1204
+        world([GONE, OTHERS[0]], _leaves_out(GONE["title"]))
+        before = dict(world.store)
+        _fail_first_reads(monkeypatch, "score_retry_jobs.json")
+        left = _fail_first_reads(monkeypatch, "score_retry.json", 5)
+        with pytest.raises(storage.StorageUnavailable):
+            world([OTHERS[1]], _leaves_out(OTHERS[1]["title"]))
+        assert world.store == before                                          # no email state, no retry file
+        left["n"] = 0                                                         # reads work again
+        second = world([OTHERS[1]], lambda t: 70)
+        assert sorted(second["jobs"]) == ["gone-1", "o2"]
+
+    def test_the_reads_are_completed_once_and_only_where_needed(self, files, monkeypatch):
+        files["body_retry.json"] = json.dumps({"a": 1})
+        asked = []
+        real = main.storage.read_text
+
+        def read(name):
+            asked.append(os.path.basename(str(name)))
+            return real(name)
+        monkeypatch.setattr(main.storage, "read_text", read)
+        reads = main._retry_reads_for_run({"retry_reads": {"score_retry.json": None}})
+        assert sorted(asked) == ["body_retry.json", "body_retry_jobs.json", "score_retry_jobs.json"]
+        assert reads["body_retry.json"] == json.dumps({"a": 1}) and reads["score_retry.json"] is None
+        asked.clear()
+        monkeypatch.setenv("JOBHUNTER_BODY_RETRY_ROWS", "off")
+        monkeypatch.setenv("JOBHUNTER_SCORE_RETRY_ROWS", "off")
+        assert set(main._retry_reads_for_run({})) == {"body_retry.json", "score_retry.json"}
+        assert sorted(asked) == ["body_retry.json", "score_retry.json"]
+
+    def test_a_failing_read_in_node_filter_raises_with_the_file_named(self, files, monkeypatch):
+        def read(name):
+            raise OSError("network down")
+        monkeypatch.setattr(main.storage, "read_text", read)
+        with pytest.raises(storage.StorageUnavailable, match="body_retry.json"):
+            main._retry_reads_for_run({})
