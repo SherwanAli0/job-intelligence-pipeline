@@ -878,9 +878,10 @@ _LEVEL_ONLY_PHRASES = frozenset(p for p in _GERMAN_FLUENCY_PHRASES
 # arrived as one line, where a capitalised word opens the next item; then the
 # softener itself must be in lower case, so that a heading such as "Preferred
 # Qualifications" behind "Fluent German" softens nothing. Never across a comma
-# or a stop: "Fluent German, ideally SAP" keeps the demand.
+# or a stop: "Fluent German, ideally SAP" keeps the demand. A level noun may
+# stand between: "Deutschkenntnisse auf C1-Niveau wären ein Plus" (2026-12-10).
 _RE_SOFT_RIGHT_BEHIND = re.compile(
-    r"(?i:[ \t(\-–:]*(?:(?:is|are|ist|sind|would\s+be|w(?:ä|ae)ren?)\s+)?"
+    r"(?i:[ \t(\-–:]*(?:(?:sprachniveau|niveau|level)\)?[ \t]+)?(?:(?:is|are|ist|sind|would\s+be|w(?:ä|ae)ren?)\s+)?"
     r"(?:(?:highly|very|most|strongly|sehr|gerne?)\s+)?"
     r"(?P<soft>desirable|preferred|preferable|welcome|willkommen|nice[- ]to[- ]have|optional"
     r"|(?:a|an|ein|eine)\s+(?:big\s+|great\s+|gro(?:ß|ss)e[rs]?\s+)?(?:plus|advantage|asset|bonus|vorteil)"
@@ -999,6 +1000,16 @@ def _tie_word(w: str) -> bool:
     return w in _TIE_WORDS or bool(_RE_TIE_LEVEL.match(w))
 
 
+# A level with its preposition between German and the plus (2026-12-10): the
+# words "auf", "on", "of", "dem" are no words of the demand, so "Deutschkenntnisse
+# auf C1-Niveau sind wünschenswert" and "German skills of at least B2 level would
+# be an advantage" read as German at C1 or B2 with another item's plus, and an
+# English ad with German as a plus was dropped at the pre-screen.
+_RE_TIE_LEVEL_SAID = re.compile(
+    r"\b(?:auf|on|at|of)\s+(?:(?:a|an|the|dem|einem)\s+)?(?:(?:mindestens|mind|min|minimum|at\s+least)\s+)?"
+    r"(?:[abc][12]|" + evidence._DEMAND_LEVEL_ALT + r")(?:[\s-]*(?:sprachniveau|niveau|level|stufe))?(?![\w-])")
+
+
 # A level belongs to the language it is said of, too: the reader lets German
 # share the level of the language behind it across a spaced dash as across the
 # hyphen of "Deutsch- und Englischkenntnisse", so "Fluent German - English B1
@@ -1059,7 +1070,9 @@ def _plus_is_germans(near: str) -> bool:
     soft = evidence._RE_SOFT_BEHIND.search(t, m.end(), line_end)
     if not soft or _RE_TIE_BREAK.search(t, m.end(), soft.start()) or re.match(r"\s*:", t[soft.end():]):
         return False
-    gap = t[m.end():soft.start()]
+    # A level said with a preposition ties as well: "Deutschkenntnisse auf
+    # C1-Niveau sind wünschenswert", "German on a C1 level is desirable" (2026-12-10).
+    gap = _RE_TIE_LEVEL_SAID.sub(" ", t[m.end():soft.start()])
     words = _RE_TIE_TOKEN.findall(gap)
     other = [i for i, w in enumerate(words) if w in evidence._DEMAND_FORMS and evidence._DEMAND_FORMS[w] != "german"]
     if not other:
@@ -1219,6 +1232,7 @@ _SENTENCE_LEVEL_RANKS = (
 _RE_SENTENCE_PLUS = re.compile(
     r"\b(?:idealerweise|im\s+idealfall|ideally|vorzugsweise|preferably|preferred|gerne?|optional\w*"
     r"|w(?:ü|ue)nschenswert\w*|von\s+vorteil|vorteilhaft\w*|erw(?:ü|ue)nscht|nice[\s-]to[\s-]have\w*|plus"
+    r"|good[\s-]to[\s-]have\w*"
     r"|pluspunkt\w*|bonus|desirable|advantage\w*|beneficial|helpful|hilfreich|willkommen|welcome|kein\s+muss"
     r"|nicht\s+(?:zwingend|unbedingt)|not\s+(?:required|necessary|mandatory)|wenn|falls|if)\b")
 _RE_CLAUSE_STOP = re.compile(r"[,.;:!?\n•|]")
@@ -1227,6 +1241,25 @@ _RE_PLUS_RIGHT_BEHIND = re.compile(
     r"\s*(?:\)\s*)?(?:(?:is|are|ist|sind|w(?:ä|ae)ren?|would\s+be)\s+)?(?:(?:a|an|ein|eine)\s+)?"
     r"(?:(?:big|great|huge|gro(?:ß|ss)e[rs]?)\s+)?(?:plus|vorteil|von\s+vorteil|advantage\w*|bonus|asset"
     r"|w(?:ü|ue)nschenswert|desirable|preferred|optional|nice[\s-]to[\s-]have|welcome|willkommen)\b")
+# Behind a minimum level, a plus joined to it by nothing but the words of the
+# demand (_tie_word) is German's own (2026-12-10): "Deutsch auf mindestens B2
+# Niveau ist wünschenswert", "German skills of at least B2 level would be an
+# advantage". Not a plus said of another item or language: "German (min. C1) and
+# a driving licence is an advantage", "German (min. C1) - English is a plus".
+_RE_LEVEL_NOUN_AHEAD = re.compile(r"[\s-]*(?:sprachniveau|niveau|level|stufe)\b")
+_RE_LEVEL_CLAUSE_END = re.compile(r"[,.;:!?\n•|(\[]|\s[-–—]\s")
+
+
+def _plus_behind_level(d_low: str, at: int) -> bool:
+    """Is a minimum level ending at d_low[at] called a plus right after it in German's clause?"""
+    noun = _RE_LEVEL_NOUN_AHEAD.match(d_low, at)
+    at = noun.end() if noun else at
+    stop = _RE_LEVEL_CLAUSE_END.search(d_low, at, at + 60)
+    rest = d_low[at:stop.start() if stop else at + 60]
+    plus = _RE_SENTENCE_PLUS.search(rest)
+    if not plus or plus.group(0) in ("wenn", "falls", "if"):
+        return False
+    return all(_tie_word(w) for w in _RE_TIE_TOKEN.findall(evidence._fold(rest[:plus.start()])))
 # English joined to the German right in front of it: "- und Englisch", "and English", "als auch in Englisch".
 _RE_JOINED_LANGUAGE = re.compile(
     r"\s*-?\s*(?:kenntnisse\s+)?(?:und|and|&|sowie|als\s+auch|as\s+well\s+as)\s+(?:in\s+)?(?:englisch|english)\w*")
@@ -1275,9 +1308,11 @@ def _sentence_wording_hit(d_low: str, text, candidate: int):
                 front = d_low[max(cut, m.start() - 60):m.start()]
             if gap is not None:
                 # A minimum level: a plus right behind it is German's own ("Deutsch (mindestens
-                # B2) ist ein Plus"); one further along the line may be another item's ("German
+                # B2) ist ein Plus"), and since 2026-12-10 one further along German's clause
+                # with no other language before it ("Deutsch auf mindestens B2 Niveau ist
+                # wünschenswert"); one after another language may be that language's ("German
                 # (min. C1) - English is a plus"), which _phrase_spared reads.
-                soft_behind = bool(_RE_PLUS_RIGHT_BEHIND.match(d_low, m.end()))
+                soft_behind = bool(_RE_PLUS_RIGHT_BEHIND.match(d_low, m.end())) or _plus_behind_level(d_low, m.end())
             else:
                 stop = _RE_CLAUSE_STOP.search(d_low, m.end(), m.end() + 60)
                 soft_behind = bool(_RE_SENTENCE_PLUS.search(d_low[m.end():stop.start() if stop else m.end() + 60]))
@@ -1339,6 +1374,73 @@ _RE_SENTENCE_STOP = re.compile(
     r"(?<!\betc)(?<!\bvs)(?<!\bggf)(?<!\bu\.a)(?<!\bapprox)\.(?=\s|$)", re.IGNORECASE)
 
 
+# -- A plus heading above the hit, a plus label in front of it (2026-12-10) ---------
+# Since 9 December the softener window below ends at the hit's sentence, and a
+# line break ends one, so a plus heading on a line above no longer reached the
+# items under it: "Nice to have:\n- Fluent German", "Das wäre von Vorteil:\n-
+# Verhandlungssichere Deutschkenntnisse" and such lists counted as demands, and
+# an English ad with German as a plus was dropped at the pre-screen; the check of
+# 4 December, whose window crossed lines, let them through. A hit is now no
+# demand when the nearest heading above its line is a plus heading, read the way
+# the level reader reads headings (evidence._under_soft_heading): a softener
+# alone on its line ("Nice to have", "Von Vorteil", "Bonus") or a line of up to
+# 60 characters ending with ":" that holds a softener of the list above ("Das
+# wäre von Vorteil:", "Advantageous:"). The lines between are passed over up to
+# a heading of another kind ("Requirements", a line ending with ":") or 14
+# lines, as the level reader does, so a German line below a longer plus list is
+# no demand either. A plus label that opens the hit's clause counts the same
+# way: "Bonus: German (at least B2)", "Pluspunkte: Du schreibst klar auf Deutsch",
+# "Good to have: German speaking - fluent". A softener in a sentence of its own
+# still softens nothing: "Experience with dbt is nice to have.\nFluent German is
+# required." demands German.
+_GERMAN_SOFTENING_FOLDED = tuple(evidence._fold(s) for s in _GERMAN_SOFTENING)
+_RE_PLUS_DENIED = re.compile(r"\b(?:not|nicht|no|kein\w*)\s+$")
+
+
+def _plus_heading_line(line: str) -> bool:
+    """Is this line (folded as evidence._demand_text writes it, stripped) a plus heading?"""
+    if len(line) <= 60 and evidence._RE_SOFT_HEADING.match(line):
+        return True
+    return bool(evidence._RE_COLON_HEADING.match(line)) and any(s in line for s in _GERMAN_SOFTENING_FOLDED)
+
+
+def _under_plus_heading(d_low: str, start: int) -> bool:
+    """Is the nearest heading above the line of d_low[start] a plus heading? (see above)"""
+    t = evidence._demand_text(d_low[:start])
+    begin = t.rfind("\n") + 1                 # where the hit's own line begins
+    for _ in range(14):
+        if begin <= 0:
+            return False
+        end = begin - 1
+        begin = t.rfind("\n", 0, end) + 1
+        line = t[begin:end].strip()
+        if not line:
+            continue
+        if _plus_heading_line(line):
+            return True
+        if (evidence._RE_COLON_HEADING.match(line) or evidence._RE_REQ_HEADER.match(line)
+                or evidence._RE_OTHER_HEADER.match(line)):
+            return False
+    return False
+
+
+def _plus_label_before(d_low: str, start: int) -> bool:
+    """Does a label with a plus word and a colon open the clause of d_low[start],
+    within 60 characters and with no bracket or spaced dash between? ("Bonus:
+    German (at least B2)", not "Preferred Qualifications: SAP - Fluent German";
+    see above)"""
+    line_start = d_low.rfind("\n", 0, start) + 1
+    stops = list(_RE_CLAUSE_STOP.finditer(d_low, line_start, start))
+    if not stops or stops[-1].group(0) != ":" or start - stops[-1].end() > 60:
+        return False
+    if _RE_TIE_CLAUSE.search(d_low, stops[-1].end(), start):
+        return False                    # another item between the label and the hit
+    label = d_low[stops[-2].end() if len(stops) > 1 else line_start:stops[-1].start()]
+    if len(label) > 60:
+        return False
+    return any(not _RE_PLUS_DENIED.search(label[:p.start()]) for p in _RE_SENTENCE_PLUS.finditer(label))
+
+
 def _phrase_spared(d_low: str, text, start: int, end: int, phrase: str, candidate: int) -> bool:
     """A hit at d_low[start:end] that is no demand: a softener within 50
     characters, German offered as an alternative to English, or (2026-12-02)
@@ -1347,7 +1449,9 @@ def _phrase_spared(d_low: str, text, start: int, end: int, phrase: str, candidat
     2026-12-09: the 50 characters end where the hit's sentence ends, on both
     sides. "Erste Erfahrungen mit Python sind von Vorteil. Deutsch und Englisch
     nutzt du sicher" demands German; the "von Vorteil" is said of Python
-    (JOBHUNTER_GERMAN_SENTENCES=off: across sentences, as before)."""
+    (JOBHUNTER_GERMAN_SENTENCES=off: across sentences, as before).
+    2026-12-10: a plus heading above the hit's line, or a plus label opening
+    its clause, spares it as well (see above)."""
     lo, hi = max(0, start - 50), end + 50
     if _german_sentences_on():
         lo = max([lo] + [m.end() for m in _RE_SENTENCE_STOP.finditer(d_low, lo, start)])
@@ -1356,6 +1460,8 @@ def _phrase_spared(d_low: str, text, start: int, end: int, phrase: str, candidat
     window = d_low[lo:hi]
     if any(soft in window for soft in _GERMAN_SOFTENING):
         return True                     # soft requirement - don't disqualify on this match
+    if _german_sentences_on() and (_under_plus_heading(d_low, start) or _plus_label_before(d_low, start)):
+        return True                     # an item under a plus heading or behind a plus label (2026-12-10)
     if evidence.german_or_english(d_low, start, end):
         return True                     # "very good German or English": English is enough
     # a plus, at most the candidate's level, or another language's level (2026-12-02)
