@@ -205,7 +205,7 @@ the repository.
 | [handler.py](src/handler.py) / [storage.py](src/storage.py) | AWS entrypoint, S3 state and the overlap claim guard |
 | [secrets_loader.py](src/secrets_loader.py) / [metrics.py](src/metrics.py) | SSM secrets into the environment; optional CloudWatch metrics |
 | [robots.py](src/robots.py) / [robots_audit.py](src/robots_audit.py) | robots.txt rules every scraper request is checked against, and the audit that lists what they do not allow |
-| [tests/](tests/) | 4,361 offline tests (`pytest --collect-only -q`, 2026-12-10), run on every push to `main` and every pull request |
+| [tests/](tests/) | 4,444 offline tests (`pytest --collect-only -q`, 2026-12-10), run on every push to `main` and every pull request |
 | [data/](data/) | The two state files the rollback workflow commits: a snapshot from July 2026, production state lives in S3 |
 | [examples/](examples/) | Fictional profile file that shows the schema of the private one |
 | [aws/](aws/) | Task, schedule and IAM definitions, and `run-now.ps1` for a manual run |
@@ -1075,11 +1075,13 @@ decision of 4 December; the schedule lives in AWS), and afterwards the 10:00 and
 email runs and the LinkedIn-only reads return. Three changes make the code fit both:
 
 **Web search through the Claude API** ([web_search.py](src/web_search.py)), source
-`ClaudeWebSearch`, in place of Brave up to and including 13 December (Berlin date). Five
-searchers run at once in every run, each taking the next of twelve search groups, the group
-searched longest ago first: nine groups of large employers (Bonn, Cologne, the Rhineland,
-the Ruhr and the rest of North Rhine-Westphalia, consulting, tech, AI and industry, mobility
-and finance) and the 24 Brave queries in three groups of eight. A request names the model
+`ClaudeWebSearch`, in place of Brave up to and including 13 December (Berlin date). Up to
+five searchers run at once, each taking the next of twelve search groups, the group
+searched longest ago first (under the $7 cap below, a run's share usually holds one request,
+so most runs start one searcher and the later runs of a day more): nine groups of large
+employers (Bonn, Cologne, the Rhineland, the Ruhr and the rest of North Rhine-Westphalia,
+consulting, tech, AI and industry, mobility and finance) and the 24 Brave queries in three
+groups of eight. A request names the model
 `claude-sonnet-5-5` (the owner's choice; a switch selects `claude-opus-5-5`; thinking stays
 adaptive, and the effort comes from a switch, `medium` by default), the web search server
 tool with dynamic filtering (`web_search_20260209`, the version the documentation names for
@@ -1261,8 +1263,9 @@ the sections of 2 and 4 December above (the sentences that say "since 4 December
   reads "German speaking - Professional proficiency minimum", German in verb sentences ("Auf
   Deutsch kommunizierst du sicher", "Du schreibst klar auf Deutsch", "Deutsch und Englisch
   nutzt du sicher") and a minimum level up to 70 characters along German's sentence ("...
-  (mindestens B2)"); a softener counts only within the demand's sentence. A plus word in the
-  clause, another language's level, or a level at or below the profile's still sets a
+  (mindestens B2)"); a softener counts only within the demand's sentence, or as a plus
+  heading above its line or a plus label in front of it (since 10 December, below). A plus
+  word in the clause, another language's level, or a level at or below the profile's still sets a
   wording aside. A German cap the model applied is still refused when the check finds no
   demand, but the score no longer rises when the model's reason quotes a German level above
   the profile's that the ad itself states next to German without a plus (counted as
@@ -1300,13 +1303,15 @@ the sections of 2 and 4 December above (the sentences that say "since 4 December
   answered in the text fetch unasked, and those ads came back only if a scrape listed them
   again, which LinkedIn ads rarely do. Now a host that refuses (429, 451 or 503; LinkedIn also
   403 and 999) is asked nothing for 60 seconds after its first refusal, 120 after its second
-  and 240 after its third (the LinkedIn lane's waits; a longer Retry-After counts, up to 240).
+  and 240 after its third (the LinkedIn lane's waits; a longer Retry-After counts, up to 240,
+  and a host that asks for longer than that, or than the time left, is left alone for the run).
   The refused page goes to the end of that host's queue, and the pages of other hosts go on
   meanwhile. The fourth refusal, a waiting budget of 480 seconds spent with nothing else to
   ask, or the text fetch's limit of 900 seconds leaves the host alone for the run, and a
   Workday employer that refused the reader is still not asked (its ads come back with the
   next list). LinkedIn pages go one at a time at the pace the lane ended with (12 seconds in
-  every run of those days; slower after a refusal, never under 3), where they went two at a
+  every run of those days), 1.5 times as slow after a refusal and a third faster after every
+  20 answered pages (12, 8, 5.3, then 3.6 seconds), never under 3, where they went two at a
   time half a second apart. No page is asked more often than before: twice at most, and never
   with more requests than the old fetch sent for it (that fetch asked a refused page again two
   seconds later and a LinkedIn page again a second after an empty answer). A second ask is one
@@ -1327,7 +1332,8 @@ the sections of 2 and 4 December above (the sentences that say "since 4 December
   [notifier.py](src/notifier.py)). A row whose text could not be fetched (refused, failed, out
   of time, or never asked) was kept as an id only and came back only when a source listed it
   again. A row that has passed every check that does not need the text (the filters before
-  the English filter, which drops it for lack of text) is now kept whole in
+  the English filter, which drops it for lack of text; since 10 December the two checks that
+  read the text wait for it, below) is now kept whole in
   `body_retry_jobs.json` beside `body_retry.json`, like the rows of jobs without a score. The
   next runs add it after the source counts, so it counts neither as its source delivering nor
   in the dead-source checks, and before the merge of copies, so a copy listed again joins it;
@@ -1345,6 +1351,64 @@ the sections of 2 and 4 December above (the sentences that say "since 4 December
   extend: each file is read and saved under its own name, and the files added on 4 and 9 December
   (`score_retry_jobs.json`, `body_retry_from.json`, `web_search_budget.json`,
   `source_reads.json`) are handled the same way.
+
+**Repairs of 10 December**
+
+- **A plus heading above a line spares the German on it again** ([scorer.py](src/scorer.py)).
+  Since 9 December a softener counted only within the demand's sentence, and a line break
+  ends one, so "Nice to have:" above "- Fluent German", or "Das wäre von Vorteil:" above
+  "- Verhandlungssichere Deutschkenntnisse", no longer reached the line under it: such an
+  English ad was dropped at the pre-screen as demanding German. A demand is now set aside
+  when the nearest heading above its line is a plus heading, read as the level reader reads
+  headings (a softener alone on its line, or a line ending with ":" that holds one), with the
+  lines between passed over up to another heading or 14 lines; a plus label opening the
+  demand's clause counts the same way ("Bonus: German (at least B2)", "Pluspunkte: Du
+  schreibst klar auf Deutsch"). A softener in a sentence of its own still softens nothing
+  ("Experience with dbt is nice to have." above "Fluent German is required.").
+- **German as a plus with its level in between** ([scorer.py](src/scorer.py)). "Deutschkenntnisse
+  auf C1-Niveau sind wünschenswert", "German on a C1 level is desirable", "Deutsch auf
+  mindestens B2 Niveau ist wünschenswert" and "German skills of at least B2 level would be an
+  advantage" were read as demands, because the level and its preposition stood between German
+  and its plus; now the plus is German's when only the words of the demand stand between. A
+  plus of another item or language behind German's level leaves the demand ("German (min. C1)
+  and a driving licence is an advantage", "German at least B2 - French is a plus"). On the 1,662
+  saved judged and emailed rows of 1 to 9 December these two repairs change no verdict: the 24
+  rows that the German check of 9 December newly reads as demanding German still are, and so
+  are the ten demand lines of its tests.
+- **A German cap kept only for German as a language** ([scorer.py](src/scorer.py)). The rule
+  that keeps a German cap when the reason quotes a level the ad states took "our German
+  office", "the German market", "Deutschland" and "im deutschen Markt" for German, and the
+  "fluent" of "fluent English" for German's level, so an English-only ad kept a cap the model
+  set by mistake. Now German counts as a language only, a misspelt "Deutschkentnisse" still
+  counts, and a level with another language within 25 characters behind it is that
+  language's. The ten German caps of the saved rows keep their verdicts and scores.
+- **Rows without their text wait for it before the checks that read it** ([main.py](src/main.py),
+  [scrapers.py](src/scrapers.py)). The Tech-relevance and Focus-area filters read the ad text
+  when there is one; without it they judged a row on its title and place and dropped it for
+  good: 1,479 rows in the 63 runs of 4 to 9 December (median 18 a run, at most 61; 96% of the
+  failed pages were Workday's), while only 52 reached the English filter and could be kept.
+  Of the 153 jobs scored 45 or more in those days, 58 would have failed these two checks
+  without their text. A row without its text now passes both, is kept whole and asked again
+  in the next runs; with its text it goes through every check like any row, and when its
+  attempts end it reaches the list to check by hand only if its title and place pass those
+  checks, else it is dropped with an audit row (`text_retry.ended_on_title`). The Location
+  filter still drops a place it knows is outside the EU. The later text fetch asks a Workday
+  host, and any host once it has refused in the run, one page at a time. The added requests:
+  at most about 23 kept rows a run more on the figures of 4 to 9 December, each asked at most
+  once a run until it has its text, three asks fail, or 14 days pass while its site refuses
+  (a refusing host is asked at most four times a run), within the text fetch's limits (300
+  kept rows, 300 pages and 900 seconds a run); the code live before these changes sent about
+  255 requests to Workday hosts in every Workday read (221 single ads, at least 34 page asks,
+  each refused page twice).
+- **One failed read of the kept rows loses nothing** ([main.py](src/main.py)). When
+  `body_retry_jobs.json` could not be read, the run met none of the kept rows and wrote both
+  retry files from what it saw, so every kept row and its count were gone without a word. Now
+  the run keeps every count it does not meet, never writes the rows file over without having
+  read it, and the email says that the kept rows could not be read.
+- **A Retry-After longer than the run waits leaves the host alone** ([scrapers.py](src/scrapers.py)).
+  A host that asked for an hour was asked again after 240 seconds; now a Retry-After above
+  240 seconds, or above the time the text fetch has left, leaves the host alone for the run,
+  and its rows keep their counts.
 
 **Where the parts meet.** On 4 December the list to check by hand got the note "Same role
 emailed before for another site" that scored rows show. On 9 December: a job kept for a
@@ -1379,6 +1443,7 @@ one; and no email warning for ads that wait for their text.
 | `JOBHUNTER_TEXT_FETCH_SECONDS` | the most the whole later text fetch may take, LinkedIn's pace included; pages not asked by then wait for the next run | 900 |
 | `JOBHUNTER_BODY_RETRY_ROWS` | `off`: an ad without text is kept as an id only, comes back only when a source lists it again, and is dropped when its attempts end | on |
 | `JOBHUNTER_BODY_RETRY_KEEP_COUNT` | `off`: an ad without text keeps its count only when it failed in this run, and every failure counts | on |
+| `JOBHUNTER_ROWS_WAIT_FOR_TEXT` | `off`: a row without its text is judged by the Tech-relevance and Focus-area filters on its title and place, and kept as an id only when they drop it | on |
 | `JOBHUNTER_WEB_SEARCH_UNTIL` | last Berlin date with web search; `off` switches it off at once | 2026-12-13 |
 | `JOBHUNTER_WEB_SEARCH_DAILY_USD` | daily cap in US dollars for web search; `0` sends nothing | 7.0 |
 | `JOBHUNTER_WEB_SEARCH_MODEL` | `claude-sonnet-5-5` or `claude-opus-5-5`; any other value uses the default | claude-sonnet-5-5 |
@@ -1389,7 +1454,11 @@ one; and no email warning for ads that wait for their text.
 | `JOBHUNTER_BRAVE_OFF_UNTIL` | last Berlin date on which Brave sends no request; a past date turns it on again | 2026-12-13 |
 | `JOBHUNTER_SLOW_SOURCE_HOURS` | Adzuna, Remotive, Jobicy and Workday read at most once in so many hours; `0` every run | 10 |
 
-The other fixes of 4 December have no switch of their own: `JOBHUNTER_SAME_JOB=off`,
+The repairs of 10 December to the German check and the quote rule, the long Retry-After and
+the one page at a time follow the switches of what they repair (`JOBHUNTER_GERMAN_SENTENCES`,
+`JOBHUNTER_GERMAN_PHRASES=old`, `JOBHUNTER_SCORE_CAP_RAISE=old`, `JOBHUNTER_TEXT_FETCH_WAIT`);
+a failed read of the kept rows has no switch. The other fixes of 4 December have no switch
+of their own: `JOBHUNTER_SAME_JOB=off`,
 `JOBHUNTER_SCORE_CAP=field` or `off` and `JOBHUNTER_GERMAN_PHRASES=old` still turn their
 whole rules off, and the LinkedIn lane of 4 December follows `JOBHUNTER_LINKEDIN_SHARE`.
 `JOBHUNTER_SCORE_MAX_TOKENS` defaults to 4,096 on Haiku 4.5 and to 16,000 on the two newer
@@ -1431,10 +1500,12 @@ What the changes cannot do:
 - **Fewer Workday texts from the reader.** The reader's own pace (six employers at once, 0.3
   seconds between list pages, 0.15 between single ads) brings refusals in every run. Under
   the refusals of 4 to 9 December nearly every employer refused its list in every run, so the
-  reader would get about 2 ad texts a read instead of about 52. The other ads are kept with
-  their rows, and the following runs ask their pages through the working link, also the runs
-  that leave Workday out; an employer that refuses every time has its ads listed by hand
-  after 14 days. None of the 23 new Workday ads judged in those days reached 45. Slowing the
+  reader would get about 2 ad texts a read instead of about 52. The other ads wait without
+  their text: since 10 December they are kept whole whatever their title and place say (a
+  place abroad still drops them), and the following runs ask their pages through the working
+  link, one page at a time on each Workday host, also the runs that leave Workday out; an
+  employer that refuses every time has its ads listed by hand after 14 days when their title
+  and place pass. None of the 23 new Workday ads judged in those days reached 45. Slowing the
   reader, and skipping the full-time pass's list for an employer the base pass left alone
   (about half of the list refusals), are the owner's decisions.
 - **A longer text fetch.** LinkedIn pages at the lane's pace and the waits make the later
@@ -1444,13 +1515,13 @@ What the changes cannot do:
   Pages not asked within the limit are kept for the next run. A run's `text_retry.text_fetch`
   says how long it took. Fifteen more minutes of the task (0.5 vCPU, 2 GB) cost under a cent
   a run; no request goes to the model API for this.
-- **Rows without text are still judged on title and place.** Before the English filter a row
-  without its text is checked for tech work in its title, for a place in Germany and for the
-  focus area on its title and place alone. A row outside North Rhine-Westphalia whose title
-  and place name no remote or hybrid work (internships excepted), or whose title names no tech
-  work, is dropped there and kept as an id only, as before (`text_retry.ids_only`). From 4 to 9
-  December 51 rows, 19 jobs, reached the English filter without their text, nearly all from
-  Workday, whose links were broken then.
+- **Rows without text and the place.** Since 10 December a row without its text waits for it
+  before the Tech-relevance and Focus-area filters; only the Location filter judges it on its
+  place alone, and drops a place it knows is outside the EU or a role locked to another
+  country (kept as an id only, `text_retry.ids_only`). A row elsewhere in Europe is kept and
+  asked until its text decides. When its attempts end, its title and place decide whether it is
+  listed by hand, so a remote job outside North Rhine-Westphalia whose title and place do not
+  say so and whose page never answers is dropped then (`text_retry.ended_on_title`).
 - **A kept row can be a closed ad**: it fails its three asks and is then listed by hand. And
   a kept row and a copy of the same job under another title spelling are joined only by the
   loose key before the filters, so an email can show the copy with a score and the kept row
@@ -1466,8 +1537,8 @@ What the changes cannot do:
   language (16 to 24 of the 153 emailed rows of those days had been sent before), and Adzuna
   ads judged again in every run because each read gives them a new link (173 of 214 Adzuna
   verdicts).
-- **The cost** is an estimate except the measured Haiku 4.5 figures; no request was sent to
-  the API from these changes.
+- **The cost** is an estimate except the measured Haiku 4.5 figures; the only requests to the
+  model API from these changes were the three calibration runs named below.
 
 Measured in tests: [tests/test_fixes_1209_score_keys.py](tests/test_fixes_1209_score_keys.py)
 (36, 34 failed on the scorer before), [tests/test_fixes_1209_german.py](tests/test_fixes_1209_german.py)
@@ -1493,15 +1564,26 @@ that model by the switch; a Workday test hands the full-time pass the link with 
 a fake model name in one test; eleven tests of the text fetch, the quick second ask, the slow
 lane of two and the ids-only retry run with the new switch that keeps that behaviour set to
 `off`, every assertion kept; and the expected keys of a run's statistics gained
-`text_retry`. The full suite: 4,359 passed, 1 skipped, and 2 errors
+`text_retry`. For the repairs of 10 December: [tests/test_fixes_1210_german.py](tests/test_fixes_1210_german.py)
+(66, 36 failed on the code before them) and [tests/test_fixes_1210_text_rows.py](tests/test_fixes_1210_text_rows.py)
+(13, 11 failed), and four new tests of the long Retry-After in the text-fetch file (all four
+failed); changed on
+purpose: the text-fetch test of a Retry-After of 1000 seconds now pins the cap with 240 (1000
+leaves the host alone, a new test), the ids-only test of a row dropped for its title runs
+with `JOBHUNTER_ROWS_WAIT_FOR_TEXT=off`, and two 4 December test files use invented job
+titles and employers. The full suite: 4,442 passed, 1 skipped, and 2 errors
 that happen on Windows only (an environment variable longer than Windows allows); every
 module in [src/](src/) imports in a fresh interpreter. On the saved state of 4 to 9
 December, read again offline: of the 739 jobs the model judged since 4 December 13:30, 12
 now count as demanding German and none the other way, among them 7 of the 153 emailed; each
 states German above the profile's level in its own words. From the task logs of those days:
 about 247 Workday requests a read would have been saved, about 214 single ads and at least
-33 in the later text fetch. Not measured: a production run with these changes, a
-calibration run on Claude Sonnet 5.5, and a live request.
+33 in the later text fetch. Three calibration runs of the golden set on 9 December, on this
+branch as it stood that day: Claude Sonnet 5.5 at effort medium put 11 and 10 of 15 jobs in
+their expected score band, Claude Haiku 4.5 11 of 15, and the pre-screen was right for 21 of
+21 in each; the misses were mostly on-site jobs in Berlin or another city out of reach scored
+high, which the place filters drop before the model in a run. Not measured: the web search
+and a production run with these changes.
 
 ## Evidence retrieval (RAG)
 
@@ -1569,7 +1651,7 @@ not been re-measured.
 
 | Figure | Value | Measured | Source |
 |---|---|---|---|
-| Offline tests | 4,361 collected, run in CI on every push | 2026-12-10 | `pytest --collect-only -q`, Python 3.11, `constraints.txt` |
+| Offline tests | 4,444 collected, run in CI on every push | 2026-12-10 | `pytest --collect-only -q`, Python 3.11, `constraints.txt` |
 | Configured company boards | 317 distinct slugs + 43 Workday tenants | 2026-12-02 | [config.py](src/config.py) |
 | Postings scraped per run | 8,589 to 9,019 before dedup, 7,415 to 7,776 after | 2026-07-19 and 07-20 (4 runs) | [run_stats.jsonl](data/run_stats.jsonl) |
 | Posting IDs in seen-state | 26,501 | 2026-07-20 snapshot | [seen_jobs.json](data/seen_jobs.json) |
