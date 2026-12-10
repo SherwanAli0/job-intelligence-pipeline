@@ -821,6 +821,7 @@ def _enrich_jobspy_descriptions(jobs: list[dict], quiet: bool = False,
 # JOBHUNTER_TEXT_FETCH_SECONDS set the two limits.
 _TEXT_LEFT_AFTER = 4          # the refusal in a run that leaves a host alone for the rest of it
 _TEXT_WAIT_MAX = 240          # a longer Retry-After counts, up to this; above it the host is left alone
+_TEXT_WD_GAP = 0.3            # between two pages of a Workday host, as the Workday reader pauses between list pages
 _TEXT_WAIT_SECONDS = 480      # waiting with nothing else to ask, in one text fetch
 _TEXT_FETCH_SECONDS = 900     # the whole text fetch, LinkedIn's pace and the waits included
 _TEXT_CALLS = 2               # asks of one page in a run: the first, and one more
@@ -963,15 +964,20 @@ def _text_fetch_waiting(need: list[dict]) -> list[dict]:
 
     def host_of(url: str) -> dict:
         name = _url_host(url)
-        h = hosts.get(name)
+        # Every LinkedIn host name shares one entry (2026-12-10): one LinkedIn page
+        # at a time at one pace, whichever name its link carries.
+        key = "linkedin.com" if "linkedin.com" in name else name
+        h = hosts.get(key)
         if h is None:
-            li = "linkedin.com" in name
-            h = hosts[name] = {"name": name, "queue": deque(), "busy": 0, "refusals": 0, "epoch": 0,
-                               "until": begun, "next": begun + (pace[0] if li else 0.0),
-                               "left": "", "li": li, "wd": name.endswith("myworkdayjobs.com"),
-                               "started": float("-inf")}
+            li = key == "linkedin.com"
+            h = hosts[key] = {"name": name, "names": {name}, "queue": deque(), "busy": 0, "refusals": 0,
+                              "epoch": 0, "until": begun, "next": begun + (pace[0] if li else 0.0),
+                              "left": "", "li": li, "wd": name.endswith("myworkdayjobs.com"),
+                              "started": float("-inf")}
             if _wd_refused_run(name):
                 h["left"] = report["left_alone"][name] = "it refused the Workday reader in this run"
+        else:
+            h["names"].add(name)
         return h
 
     def onward(item: dict) -> None:
@@ -998,7 +1004,7 @@ def _text_fetch_waiting(need: list[dict]) -> list[dict]:
         """Ask the host nothing more in this run; its queued rows go on to their next page."""
         h["left"] = report["left_alone"][h["name"]] = why
         with _BODY_LOCK:
-            _TEXT_REFUSED.add(h["name"])
+            _TEXT_REFUSED.update(h["names"])
         queued = list(h["queue"])
         h["queue"].clear()
         for item in queued:
@@ -1070,6 +1076,8 @@ def _text_fetch_waiting(need: list[dict]) -> list[dict]:
             info.get("statuses") or ([] if info.get("requests") else ["error"]))
         if h["li"]:
             h["next"] = now + pace[0]
+        elif h["wd"]:
+            h["next"] = now + _TEXT_WD_GAP           # 2026-12-10: not back to back
         j = item["job"]
         if text:
             item["answered"] = item["got"] = True
@@ -3438,6 +3446,19 @@ def _wd_retry_wait(r) -> float:
         return 30.0
 
 
+def _wd_asks_longer(r) -> bool:
+    """Does a refused answer ask for a longer wait (Retry-After in seconds) than the
+    reader gives (_WD_RETRY_CAP)? Then the employer is left alone for the run instead
+    of being asked again before it said it may be (2026-12-10). The answer is
+    no with JOBHUNTER_REFUSALS_LEFT_ALONE=off, as before."""
+    if not refusals_left_alone():
+        return False
+    try:
+        return float((getattr(r, "headers", None) or {}).get("Retry-After")) > _WD_RETRY_CAP
+    except (TypeError, ValueError):
+        return False
+
+
 def _wd_answers_reset() -> None:
     with _WD_STATS_LOCK:
         _WD_ANSWERS.clear()
@@ -3532,8 +3553,8 @@ def _wd_fetch_description(host: str, tenant: str, site: str, external_path: str)
         r = _guarded_get(detail_url, headers=_wd_headers(host), timeout=10)
         if r.status_code != 200:
             _wd_note("detail", r.status_code, tenant)
-            if r.status_code in _REFUSALS:
-                _wd_refuse(host)            # 2026-12-09: no further single ad of it in this run
+            if r.status_code in _REFUSALS or (r.status_code == 403 and refusals_left_alone()):
+                _wd_refuse(host)            # 2026-12-09: no further single ad of it in this run (403 since 12-10)
             return ""
         info = (r.json().get("jobPostingInfo") or {})
         desc_html = info.get("jobDescription", "") or ""
@@ -3653,7 +3674,7 @@ def _workday_cxs_tenant(entry, deadlines=None, mode="all", known=frozenset()) ->
                     retried = True
                     _wd_note("list", r.status_code, tenant)
                     wait = _wd_retry_wait(r)
-                    if time.time() + wait < list_stop:
+                    if time.time() + wait < list_stop and not _wd_asks_longer(r):
                         time.sleep(wait)
                         continue            # the same page once more
                     refused = True
