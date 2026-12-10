@@ -334,12 +334,16 @@ class TestTheEmailedMemory:
         log = _emailed_log((self.MORNING, _ago(days=main._LANG_COPY_DAYS + 3)))
         assert "li-de" not in _blocked(monkeypatch, log, [german])
 
-    def test_the_second_site_of_one_role_is_blocked(self, monkeypatch):
+    def test_the_second_site_of_one_role_goes_on_and_says_so(self, monkeypatch):
+        """Since 2026-12-04: the emailed record and the new ad both name a place
+        and the places differ, so the ad is not blocked; its row names the
+        earlier town (it was blocked until then, for good and without a word)."""
         dus = _job("Werkstudent KI & Datenanalyse Firmenkundengeschäft (all genders) - Düsseldorf",
                    "Provinzial Konzern", "Düsseldorf, North Rhine-Westphalia, Germany", "linkedin", "dus", DE)
         ms = _job("Werkstudent KI & Datenanalyse Firmenkundengeschäft (all genders) - Münster",
                   "Provinzial Konzern", "Nordrhein-Westfalen, Münster", "Adzuna", "ms", DE)
-        assert "ms" in _blocked(monkeypatch, _emailed_log((dus, _ago(days=1))), [ms])
+        assert "ms" not in _blocked(monkeypatch, _emailed_log((dus, _ago(days=1))), [ms])
+        assert ms["_other_site"][0]["towns"] == "Düsseldorf"
 
     def test_the_workday_copy_of_an_emailed_arbeitsagentur_ad_is_blocked(self, monkeypatch):
         ba = _job("Working Student (d/f/m) – Data Analytics in Master Data Governance",
@@ -355,7 +359,10 @@ class TestTheEmailedMemory:
         assert blocked == {}
 
     def test_keys_saved_before_keep_blocking(self, monkeypatch):
-        """A record of the old format: no place, no copies."""
+        """A record of the old format: no place, no copies. Since 2026-12-04 it
+        blocks what main blocks (the key, the loose key, the link): whether a
+        new ad is at its place cannot be told, so another spelling ("c") is no
+        longer blocked by it and can be emailed once more."""
         x = _job("Working Student Data", "X GmbH", "Köln, Germany", "Greenhouse", "old")
         log = json.dumps({"key": main._digest_key(x), "shown_at": "2026-08-02T08:00:00+00:00",
                           "url_hash": "", "title": x["title"], "company": x["company"]}) + "\n"
@@ -363,7 +370,7 @@ class TestTheEmailedMemory:
         loose = _job("Working Student Data (m/w/d)", "X AG", "Bonn, Germany", "linkedin", "b")
         respelled = _job("Werkstudent Data", "X", "Bonn, Germany", "indeed", "c")
         other = _job("Working Student Data Platform", "X GmbH", "Köln, Germany", "indeed", "d")
-        assert set(_blocked(monkeypatch, log, [same, loose, respelled, other])) == {"a", "b", "c"}
+        assert set(_blocked(monkeypatch, log, [same, loose, respelled, other])) == {"a", "b"}
 
     def test_the_copies_merged_into_an_emailed_job_are_read_back(self, monkeypatch):
         rec = {"key": "k1", "url_hash": "h1", "also_keys": ["k2", 3], "also_url_hashes": ["h2"]}

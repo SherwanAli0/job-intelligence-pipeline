@@ -6,6 +6,7 @@ Pipeline:
   2. _score_batch()      - Claude Haiku scores the remaining jobs in batches of 10
 """
 
+import hashlib
 import json
 import os
 import re
@@ -35,9 +36,23 @@ TOKEN_USAGE: dict = {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0,
 # USD per million tokens. Multipliers on the input rate: cache read 0.1x,
 # cache write 1.25x for the default 5-minute TTL and 2x for the 1-hour TTL
 # (the batch path uses 1h). The Message Batches API bills everything at 50%.
+# 2026-12-04: Claude Haiku 5.5 has two rate cards, chosen per request by the
+# length of its prompt (uncached input, cache reads and cache writes together):
+# 100,000 tokens or fewer, and more. The multipliers are the same on both. At
+# the default 5,000 characters per ad a request stays under 45,000 tokens; ten
+# long page texts with JOBHUNTER_SNIPPET_CHARS near its top of 20,000 can pass
+# the step, so _record_usage prices each request on its own card.
+# Claude Sonnet 5.5 (2026-12-04, when it is the scoring model): 2 / 10 USD on
+# one card, cache writes at the usual 1.25x and 2x ($2.50 and $4), but cache
+# reads at $0.10 per million, 0.05 of the input price ("cache_read" below
+# overrides the 0.1x multiplier for that model only).
 _PRICES = {
     "claude-haiku-4-5-20251001": {"in": 1.00, "out": 5.00},
+    "claude-haiku-5-5": {"in": 0.10, "out": 0.50},
+    "claude-haiku-5-5|long": {"in": 0.50, "out": 2.50},
+    "claude-sonnet-5-5": {"in": 2.00, "out": 10.00, "cache_read": 0.10},
 }
+_LONG_PROMPT_FROM = {"claude-haiku-5-5": 100_000}    # a longer prompt is billed on the "|long" card
 _DEFAULT_PRICE = {"in": 3.00, "out": 15.00}
 _CACHE_READ_MULT = 0.10
 _CACHE_WRITE_5M_MULT = 1.25
@@ -78,6 +93,8 @@ def _record_usage(model: str, usage, batched: bool = False) -> None:
         cr = int(getattr(usage, "cache_read_input_tokens", 0) or 0)
         cw = int(getattr(usage, "cache_creation_input_tokens", 0) or 0)
         cw1h = _cache_write_1h_tokens(usage, cw, batched)
+        if i + cr + cw > _LONG_PROMPT_FROM.get(model, float("inf")):
+            model = f"{model}|long"         # this request's rate card (2026-12-04)
         TOKEN_USAGE["input"] += i
         TOKEN_USAGE["output"] += o
         TOKEN_USAGE["cache_read"] += cr
@@ -104,7 +121,7 @@ def estimated_cost_usd() -> float:
         w5m = max(0, int(u.get("cache_write", 0) or 0) - w1h)
         total += (u["in"] / 1e6) * p["in"] * discount
         total += (u["out"] / 1e6) * p["out"] * discount
-        total += (u["cache_read"] / 1e6) * p["in"] * _CACHE_READ_MULT * discount
+        total += (u["cache_read"] / 1e6) * p.get("cache_read", p["in"] * _CACHE_READ_MULT) * discount
         total += (w5m / 1e6) * p["in"] * _CACHE_WRITE_5M_MULT * discount
         total += (w1h / 1e6) * p["in"] * _CACHE_WRITE_1H_MULT * discount
     return round(total, 4)
@@ -174,6 +191,63 @@ def _env_int(name: str, default: int, lo: int, hi: int) -> int:
     return max(lo, min(hi, value))
 
 
+def _env_choice(name: str, default: str, allowed: tuple) -> str:
+    """A setting from the environment that must be one of `allowed` (2026-12-04).
+    Empty means the default (the calibration workflow passes an input left
+    empty that way). An unknown value is reported and falls back to the
+    default, as in _env_int: a typo must not leave a run's jobs without a score."""
+    raw = os.environ.get(name, "").strip().lower()
+    if not raw:
+        return default
+    if raw not in allowed:
+        print(f"  [Scorer] {name}={raw!r} is not one of {', '.join(allowed)}: using {default}")
+        return default
+    return raw
+
+
+# -- The scoring model (2026-12-04) --------------------------------------------
+# JOBHUNTER_SCORER_MODEL chooses the model that scores the ads. The default is
+# Claude Haiku 4.5, with its request exactly as before: no thinking field, no
+# effort, 4,096 tokens of room. The owner's decision of 4 December 2026: in the
+# calibration runs Claude Haiku 5.5 scored a wanted junior job too low in some
+# runs, so the proven model stays the default; until 13 December the two-hourly
+# schedule passes claude-sonnet-5-5 (with JOBHUNTER_SCORER_EFFORT=medium), and
+# the usual schedules after it score with the default again. Claude Haiku 5.5
+# (0.10 / 0.50 USD per million tokens against 1 / 5) stays a choice. The
+# application kit asks the same model (application_kit.py).
+HAIKU_45_MODEL = "claude-haiku-4-5-20251001"
+HAIKU_55_MODEL = "claude-haiku-5-5"
+# Claude Sonnet 5.5 can score as well (2026-12-04), with the request of Claude
+# Haiku 5.5: adaptive thinking, the effort switch, the answer read from its text
+# blocks and a declined group asked once on the fallback model. Two things
+# differ, both from its migration notes: thinking switched off is sent as
+# "between_tools" (its "disabled" is refused with a 400), and its cache reads
+# cost 0.05 of the input price, not 0.1 (_PRICES).
+SONNET_55_MODEL = "claude-sonnet-5-5"
+_EFFORT_MODELS = (HAIKU_55_MODEL, SONNET_55_MODEL)    # think adaptively and take an effort level
+# The name stays HAIKU_MODEL: main.py and calibrate.py import it as the scoring model.
+HAIKU_MODEL = _env_choice("JOBHUNTER_SCORER_MODEL", HAIKU_45_MODEL,
+                          (HAIKU_45_MODEL, HAIKU_55_MODEL, SONNET_55_MODEL))
+# Thinking and effort on Claude Haiku 5.5, which thinks adaptively unless told
+# otherwise. Where Haiku 4.5 ran without thinking, the docs advise leaving
+# thinking adaptive and choosing a lower effort rather than switching it off:
+# the model then thinks little and skips thinking on easy groups. "low" is
+# their level for simple, high-volume requests and for their own examples of
+# classification on this model, and it stays closest to the thinking-free
+# judging that the prompt and the golden set were tuned on. The calibration
+# workflow compares the levels ("medium" is the model's own default). Neither
+# field goes to Claude Haiku 4.5, which rejects effort. Both switches apply to
+# Claude Sonnet 5.5 too, whose notes name "low" for classification as well.
+SCORER_THINKING = _env_choice("JOBHUNTER_SCORER_THINKING", "adaptive", ("adaptive", "disabled"))
+SCORER_EFFORT = _env_choice("JOBHUNTER_SCORER_EFFORT", "low", ("low", "medium", "high", "xhigh", "max"))
+# Claude Haiku 5.5 runs safety classifiers that can decline a request
+# (stop_reason "refusal", new against Haiku 4.5), and the API has no fallback
+# of its own for this model. A declined group is asked once on this model
+# (_score_group); "off" for none.
+SCORER_FALLBACK_MODEL = _env_choice("JOBHUNTER_SCORER_FALLBACK_MODEL", HAIKU_45_MODEL,
+                                    (HAIKU_45_MODEL, HAIKU_55_MODEL, "off"))
+
+
 BATCH_SIZE = 10
 
 # Room for the answer to one group of BATCH_SIZE ads (2026-12-01). At 1,500
@@ -182,7 +256,14 @@ BATCH_SIZE = 10
 # reason, missing_keywords and cv_hint can need more. The longest reasons run
 # to about 800 characters, so ten full verdicts come to about 12,000
 # characters, some 3,500 tokens. Only the tokens written are billed.
-SCORE_MAX_TOKENS = _env_int("JOBHUNTER_SCORE_MAX_TOKENS", 4096, 1000, 16000)
+# 2026-12-04: on Claude Haiku 5.5 thinking counts toward this limit and the
+# same text counts as about 30% more tokens (some 4,600 for ten full
+# verdicts), so the default there is 16,000, the most a request that is not
+# streamed should ask for. The same holds for Claude Sonnet 5.5 (its tokens
+# count like Claude Sonnet 5's, also about 30% more than Haiku 4.5's). Claude
+# Haiku 4.5 keeps 4,096.
+SCORE_MAX_TOKENS = _env_int("JOBHUNTER_SCORE_MAX_TOKENS",
+                            16000 if HAIKU_MODEL in _EFFORT_MODELS else 4096, 1000, 16000)
 
 # Mean Haiku score per batch from the last run - a drift signal for
 # run_stats.jsonl. If batch means trend up or down over weeks with a stable
@@ -207,16 +288,22 @@ SCORE_BATCH_MEANS: list = []
 #   cap_no_kind       caps applied although the answer named no kind of the list
 #   cap_unconfirmed   cap fields below the score whose reason does not say that
 #                     cap applied (kept)
+# 2026-12-09 (_apply_scores, _job_keys):
+#   key_mismatch      verdicts not applied because their key was missing or was
+#                     not the key of the job at their index (the job is asked again)
+#   cap_quote_kept    German caps kept although the German check finds no demand:
+#                     the reason quotes a German level above the candidate's that
+#                     the ad states too (_quoted_german_level)
 SCORE_CHECKS: dict = {"unscored": 0, "left_out": 0, "cut_off": 0, "asked_again": 0,
                       "capped": 0, "cap_mismatch": 0, "cap_ignored": 0,
                       "cap_refused": 0, "cap_refused_kept": 0, "cap_no_kind": 0,
-                      "cap_unconfirmed": 0}
+                      "cap_unconfirmed": 0, "key_mismatch": 0, "cap_quote_kept": 0}
 
 # Two-stage scoring (budget mode):
 #   Stage 2 - Haiku scores everything that survives the pre-screen (cheap bulk)
 #   Stage 3 - Sonnet re-scores only the finalists Haiku rates >= the floor,
 #             replacing their scores/reasons with sharper judgments.
-HAIKU_MODEL = "claude-haiku-4-5-20251001"
+# HAIKU_MODEL, the model of stage 2, is chosen above with its switches (2026-12-04).
 # Sonnet 5: better than Sonnet 4.6 AND cheaper (intro $2/$10 per MTok through
 # 2026-08-31, then $3/$15 - never more than 4.6 cost). Sonnet 5 runs adaptive
 # thinking by default, so scoring calls explicitly disable it (see
@@ -258,6 +345,11 @@ _CAP_KINDS = ("work_authorization", "employment_form", "german", "experience", "
               "domain", "research", "stack", "off_target", "place", "other")
 _CAP_KIND_LIST = ", ".join(_CAP_KINDS)          # as the OUTPUT FORMAT of the prompt names them
 
+# Every verdict repeats the key of the job it judges, as its first field
+# (2026-12-09, _job_keys). JOBHUNTER_SCORE_KEYS=off restores the request and
+# the reading of before: no keys, the index alone.
+SCORE_KEYS = os.environ.get("JOBHUNTER_SCORE_KEYS", "on").strip().lower() != "off"
+
 _SCORE_SCHEMA = {
     "type": "object",
     "properties": {
@@ -266,6 +358,7 @@ _SCORE_SCHEMA = {
             "items": {
                 "type": "object",
                 "properties": {
+                    **({"key": {"type": "string"}} if SCORE_KEYS else {}),
                     "index": {"type": "integer"},
                     "score": {"type": "integer"},
                     "reason": {"type": "string"},
@@ -281,7 +374,7 @@ _SCORE_SCHEMA = {
                     "cap_kind": {"type": "string", "enum": list(_CAP_KINDS)},
                     "uncapped_score": {"type": "integer"},
                 },
-                "required": ["index", "score", "reason"],
+                "required": (["key"] if SCORE_KEYS else []) + ["index", "score", "reason"],
                 "additionalProperties": False,
             },
         }
@@ -305,9 +398,54 @@ def _thinking_kwargs(model: str) -> dict:
     # Sonnet 5 defaults to adaptive thinking when the field is omitted; scoring
     # is a structured judgment task where thinking spend buys little - disable
     # explicitly. Haiku 4.5 (older API generation) is thinking-off by default.
+    # 2026-12-04: Claude Haiku 5.5 gets the field as JOBHUNTER_SCORER_THINKING
+    # says, the same on every request of a run: thinking and effort are part of
+    # the prompt cache's key, so they must not vary between groups or tracks.
     if model == SONNET_MODEL:
         return {"thinking": {"type": "disabled"}}
+    if model == HAIKU_55_MODEL:
+        return {"thinking": {"type": SCORER_THINKING}}
+    if model == SONNET_55_MODEL:
+        # "disabled" is a 400 on Claude Sonnet 5.5; its lowest setting is
+        # "between_tools", no thinking before the answer (scoring calls no
+        # tool). Only this model accepts that value: the fallback model gets
+        # the request of its own model, never this field.
+        return {"thinking": {"type": "between_tools" if SCORER_THINKING == "disabled" else SCORER_THINKING}}
     return {}
+
+
+def _effort(model: str):
+    """The effort a scoring request to `model` names (2026-12-04), or None for
+    a model that takes no effort. Thinking switched off above effort high is
+    refused with a 400 on both models that take one, which would leave every
+    job of a run without a score: effort is held at high then."""
+    if model not in _EFFORT_MODELS:
+        return None
+    if SCORER_THINKING == "disabled" and SCORER_EFFORT in ("xhigh", "max"):
+        return "high"
+    return SCORER_EFFORT
+
+
+def _output_config(model: str, base: dict | None = None) -> dict:
+    """output_config of a request (2026-12-04): `base` (the answer schema of
+    scoring by default) plus the effort on the models that take one
+    (structured outputs carry over to them, thinking or not). Other models get
+    the base object as it is."""
+    base = _OUTPUT_CONFIG if base is None else base
+    effort = _effort(model)
+    return base if effort is None else {**base, "effort": effort}
+
+
+def scoring_settings(model: str = "") -> str:
+    """The scoring model and its settings in one line, for the log of a run and
+    of a calibration run (2026-12-04)."""
+    model = model or HAIKU_MODEL
+    if model in _EFFORT_MODELS:
+        text = f"{model} (thinking {_thinking_kwargs(model)['thinking']['type']}, effort {_effort(model)})"
+    else:
+        text = f"{model} (no thinking field, no effort)"
+    fallback = _fallback_model(model)
+    return text + (f"; a declined group is asked once on {fallback}" if fallback else "")
 
 # -- Hard disqualifiers - checked BEFORE any Claude API call -------------------
 # These patterns catch clear mismatches and set score=0 without spending tokens.
@@ -740,9 +878,10 @@ _LEVEL_ONLY_PHRASES = frozenset(p for p in _GERMAN_FLUENCY_PHRASES
 # arrived as one line, where a capitalised word opens the next item; then the
 # softener itself must be in lower case, so that a heading such as "Preferred
 # Qualifications" behind "Fluent German" softens nothing. Never across a comma
-# or a stop: "Fluent German, ideally SAP" keeps the demand.
+# or a stop: "Fluent German, ideally SAP" keeps the demand. A level noun may
+# stand between: "Deutschkenntnisse auf C1-Niveau wären ein Plus" (2026-12-10).
 _RE_SOFT_RIGHT_BEHIND = re.compile(
-    r"(?i:[ \t(\-–:]*(?:(?:is|are|ist|sind|would\s+be|w(?:ä|ae)ren?)\s+)?"
+    r"(?i:[ \t(\-–:]*(?:(?:sprachniveau|niveau|level)\)?[ \t]+)?(?:(?:is|are|ist|sind|would\s+be|w(?:ä|ae)ren?)\s+)?"
     r"(?:(?:highly|very|most|strongly|sehr|gerne?)\s+)?"
     r"(?P<soft>desirable|preferred|preferable|welcome|willkommen|nice[- ]to[- ]have|optional"
     r"|(?:a|an|ein|eine)\s+(?:big\s+|great\s+|gro(?:ß|ss)e[rs]?\s+)?(?:plus|advantage|asset|bonus|vorteil)"
@@ -795,6 +934,11 @@ def _phrase_hit_stands(d_low: str, text, start: int, end: int, phrase: str, cand
         demands = evidence.language_demands(near)
         if any(d["lang"] == "german" and not d["soft"] and d["rank"] > candidate for d in demands):
             return True
+        # German's level as a plus counts only when the plus is German's own
+        # ("English is a plus - C1 level German" demands C1; 2026-12-04).
+        if (any(d["lang"] == "german" and d["soft"] and d["label"] == level and d["rank"] > candidate
+                for d in demands) and evidence.mentions_of(near) == 1 and not _plus_is_germans(near)):
+            return True
         # The reader gives the level to a language: English's, or German's as a plus.
         return not any(d["label"] == level for d in demands)
     soft = _RE_SOFT_RIGHT_BEHIND.match(src, end)
@@ -805,9 +949,151 @@ def _phrase_hit_stands(d_low: str, text, start: int, end: int, phrase: str, cand
     demands = [d for d in evidence.language_demands(near) if d["lang"] == "german"]
     if not demands or any(not d["soft"] and d["rank"] > candidate for d in demands):
         return True
+    if _level_borrowed(near, candidate, demands):
+        return True
     # Every reading is a plus or at most the candidate's level. Without capital letters a
     # "plus" may be the heading of the next item, so only the level counts then.
-    return not spelled and any(d["soft"] for d in demands)
+    if not spelled:
+        return any(d["soft"] for d in demands)
+    # A plus for a level above the candidate's counts only when it is German's
+    # own (2026-12-04, _plus_is_germans).
+    return any(d["soft"] and d["rank"] > candidate for d in demands) and not _plus_is_germans(near)
+
+
+# A plus belongs to the demand it is said of (2026-12-04). The level reader
+# calls a German demand soft when a softener stands anywhere in its comma
+# clause, also when it is said of another language or another item, so the
+# reading above lost demands that the phrase list alone had kept: "Fluent
+# German required (English is a plus)", "Fluent German and English is a plus",
+# "Sehr gute Deutschkenntnisse | Englischkenntnisse wünschenswert", "English is
+# a plus - C1 level German" (656 of 10,206 lines written for the check of 4
+# December 2026). A plus now counts for German only when it is tied to German
+# in German's own clause: behind it with nothing but the words of the demand
+# in between ("German native-level skills are highly welcome", "German (B2) is
+# a plus", "Fluent German - a plus"), or with another language that shares it
+# ("Deutsch- und Englischkenntnisse sind von Vorteil", "German and English
+# skills are a plus"); in front, opening the clause ("Idealerweise sehr gute
+# Deutschkenntnisse") or leading into German ("... und idealerweise sehr gute
+# Deutschkenntnisse"); or the reader's other signs: a denial in front, German
+# or English, a "Nice to have" heading above.
+_TIE_WORDS = frozenset("""
+is are ist sind was were war waren ware would be been being will also auch zwar very highly most strongly really
+sehr gern gerne definitely considered as als a an ein eine einen einem language languages sprache sprachen skill
+skills knowledge kenntnisse sprachkenntnisse level niveau native fluent fluency proficient proficiency written
+spoken verbal oral writing speaking wort schrift schriftlich mundlich minimum mindestens min at least in both
+beide beiden strong big great huge definite real clear nice additional further distinct gross grosse grosses
+grosser grossen absolute absolutely certainly business professional good gut gute guten gutes guter excellent
+advanced working full near mother tongue
+""".split())
+_RE_TIE_LEVEL = re.compile(r"^(?:[abc][12]|" + evidence._DEMAND_LEVEL_ALT + r")$")
+_RE_TIE_TOKEN = re.compile(r"[a-z0-9]+")
+_RE_TIE_COORD = re.compile(r"^(?:und|and|oder|or|sowie)$")
+_RE_TIE_BREAK = re.compile(r"[.;!?\n]")
+_RE_TIE_CLAUSE = re.compile(r"[.;!?\n,|()\[\]]|\s[-–—]\s")
+# Softeners that point to what follows: an adverb, or a heading with a colon.
+_RE_TIE_AHEAD = re.compile(
+    r"(?:\b(?:idealerweise|im idealfall|ideally|vorzugsweise|preferably|gerne?|optionally)\b"
+    r"|(?:" + evidence._SOFT + r")\s*:)")
+
+
+def _tie_word(w: str) -> bool:
+    return w in _TIE_WORDS or bool(_RE_TIE_LEVEL.match(w))
+
+
+# A level with its preposition between German and the plus (2026-12-10): the
+# words "auf", "on", "of", "dem" are no words of the demand, so "Deutschkenntnisse
+# auf C1-Niveau sind wünschenswert" and "German skills of at least B2 level would
+# be an advantage" read as German at C1 or B2 with another item's plus, and an
+# English ad with German as a plus was dropped at the pre-screen.
+_RE_TIE_LEVEL_SAID = re.compile(
+    r"\b(?:auf|on|at|of)\s+(?:(?:a|an|the|dem|einem)\s+)?(?:(?:mindestens|mind|min|minimum|at\s+least)\s+)?"
+    r"(?:[abc][12]|" + evidence._DEMAND_LEVEL_ALT + r")(?:[\s-]*(?:sprachniveau|niveau|level|stufe))?(?![\w-])")
+
+
+# A level belongs to the language it is said of, too: the reader lets German
+# share the level of the language behind it across a spaced dash as across the
+# hyphen of "Deutsch- und Englischkenntnisse", so "Fluent German - English B1
+# is enough" read as German at B1 (2026-12-04). Read on German's own clause
+# (up to " - " or "|"), a demand above the candidate's level stands. Brackets
+# stay part of the clause: "Very good German skills (minimum B1)" is B1.
+_RE_LEVEL_CLAUSE = re.compile(r"[.;!?\n|]|\s[-–—]\s")
+
+
+def _level_borrowed(near: str, candidate: int, demands: list) -> bool:
+    """`demands`: the reader's German demands on all of `near`."""
+    t = evidence._demand_text(near)
+    hits = [m for m in evidence._RE_DEMAND_MENTION.finditer(t) if evidence._DEMAND_FORMS[m.group(1)] == "german"]
+    if len(hits) != 1:
+        return False
+    m = hits[0]
+    start = max([0] + [c.end() for c in _RE_LEVEL_CLAUSE.finditer(t, 0, m.start())])
+    stop = next((c.start() for c in _RE_LEVEL_CLAUSE.finditer(t, m.end())), len(t))
+    if (start, stop) == (0, len(t)):
+        return False                    # nothing to cut: the reading above stands
+    own = [d for d in evidence.language_demands(t[start:stop]) if d["lang"] == "german"]
+    if any(not d["soft"] and d["rank"] > candidate for d in own):
+        return True
+    # German's own clause names no level and the one read for it is another
+    # language's: the hit's own words are the demand ("Proficiency in German -
+    # English B1 is enough").
+    return not own and any(evidence._DEMAND_FORMS.get(w.group(1)) not in (None, "german")
+                           for d in demands for w in evidence._RE_DEMAND_MENTION.finditer(d["quote"]))
+
+
+def _plus_is_germans(near: str) -> bool:
+    """Is the plus the level reader read for the German named once in `near`
+    German's own? See the comment above."""
+    t = evidence._demand_text(near)
+    hits = [m for m in evidence._RE_DEMAND_MENTION.finditer(t) if evidence._DEMAND_FORMS[m.group(1)] == "german"]
+    if len(hits) != 1:
+        return True                     # the reader's verdict stands where German is not named once
+    m = hits[0]
+    if evidence.german_or_english(t, m.start(), m.end()) or evidence._under_soft_heading(t, m.start()):
+        return True
+    floor = max([0] + [b.end() for b in _RE_TIE_BREAK.finditer(t, 0, m.start())])
+    comma = t.rfind(",", floor, m.start())
+    if evidence._RE_NEGATED.search(t[(comma + 1) if comma != -1 else floor:m.start()]):
+        return True                     # "keine fliessenden Deutschkenntnisse"
+    # In front, in German's own clause.
+    clause_start = max([0] + [c.end() for c in _RE_TIE_CLAUSE.finditer(t, 0, m.start())])
+    front = t[clause_start:m.start()]
+    if evidence._RE_SOFT_START.search(front):
+        return True
+    segment = evidence._RE_COORD_SPLIT.split(front)[-1]
+    for soft in _RE_TIE_AHEAD.finditer(segment):
+        if all(_tie_word(w) for w in _RE_TIE_TOKEN.findall(segment[soft.end():])):
+            return True
+    # Behind: the first softener on German's line, joined to German by nothing
+    # but the words of the demand or a language that shares the plus.
+    line_end = t.find("\n", m.end())
+    line_end = len(t) if line_end == -1 else line_end
+    soft = evidence._RE_SOFT_BEHIND.search(t, m.end(), line_end)
+    if not soft or _RE_TIE_BREAK.search(t, m.end(), soft.start()) or re.match(r"\s*:", t[soft.end():]):
+        return False
+    # A level said with a preposition ties as well: "Deutschkenntnisse auf
+    # C1-Niveau sind wünschenswert", "German on a C1 level is desirable" (2026-12-10).
+    gap = _RE_TIE_LEVEL_SAID.sub(" ", t[m.end():soft.start()])
+    words = _RE_TIE_TOKEN.findall(gap)
+    other = [i for i, w in enumerate(words) if w in evidence._DEMAND_FORMS and evidence._DEMAND_FORMS[w] != "german"]
+    if not other:
+        return all(_tie_word(w) or (_RE_TIE_COORD.match(w) and 0 < i < len(words) - 1
+                                    and _tie_word(words[i - 1]) and _tie_word(words[i + 1]))
+                   for i, w in enumerate(words))
+    # Another language between German and the plus shares it only as one
+    # group: "Deutsch- und Englischkenntnisse", "Deutsch/Englisch", "Deutsch
+    # und Englischkenntnisse", "German and English skills are a plus"; never
+    # with "is": "Fluent German and English is a plus" is English's plus.
+    k = other[0]
+    if len(other) > 1 or not (k == 1 and _RE_TIE_COORD.match(words[0]) or k == 0 and "/" in gap.split(words[0])[0]):
+        return False
+    rest = words[k + 1:]
+    if any(w in ("is", "ist", "was", "war") for w in rest) or not all(_tie_word(w) for w in rest):
+        return False
+    hyphen = bool(re.match(r"\s*-", gap)) or k == 0
+    fused = m.group(1) == "deutsch" and words[k].endswith("kenntnisse")
+    plural = any(w in ("are", "sind", "were", "waren") for w in rest)
+    shared_noun = bool(rest) and rest[0] in ("skills", "kenntnisse", "knowledge", "language", "sprachkenntnisse")
+    return hyphen or fused or plural or shared_noun
 
 
 def _candidate_german_rank() -> int:
@@ -870,13 +1156,312 @@ def _german_wordings_on() -> bool:
             and os.environ.get("JOBHUNTER_GERMAN_WORDINGS", "on").strip().lower() != "off")
 
 
+# -- German demands that reached emails from 4 to 9 December 2026 (2026-12-09) ---
+# The check of 9 December found 8 of 153 emailed jobs asking for German above
+# B1. Two ways the check missed them:
+#
+# 1. A heading glued to the line before it, in a list that arrived as one line:
+#      "Very good English and German skills (both min. C1) Nice-to-haves First ..."
+#      "excellent spoken and written German language skills Beneficial are First ..."
+#    The level reader took "Nice-to-haves" and "Beneficial" for a plus said of
+#    German. With the original spelling a capitalised plus word standing right
+#    after a word, followed by more capitalised text, opens the next item; the
+#    check now reads it on a line of its own (_unglue_soft_headings), as the
+#    phrase list already did (_RE_SOFT_HEADING_AHEAD). A plus word joined to the
+#    line by "is", "are", "a", "ist", "sind" ... ("Fluent German is a Plus ...")
+#    stays a plus, and so does one that ends the text.
+# 2. Wordings no reading knew, the level in a verb sentence, behind "speaking"
+#    or further along German's sentence than the level reading looks:
+#      "GERMAN speaking - Professional proficiency minimum."
+#      "Auf Deutsch kommunizierst du sicher, auf Englisch kannst du dich verständigen."
+#      "Deutsch und Englisch nutzt du sicher im beruflichen Alltag"
+#      "Du schreibst klar auf Deutsch und fühlst dich auf Englisch sicher."
+#      "Deutschkenntnisse auf ... Anwendungsniveau (mindestens B2)", the level up to 70 characters on
+#    Each wording carries its level word, which must be above the candidate's
+#    level ("gut" is B2). A plus word in front in its own clause ("Idealerweise
+#    schreibst du klar auf Deutsch") or behind it in its clause ("... sicher -
+#    das ist ein Plus") sets it aside, and so does everything that sets a
+#    phrase-list hit aside (_phrase_spared). "Sich verständigen" is left out:
+#    making oneself understood is what a speaker at B1 does.
+# JOBHUNTER_GERMAN_SENTENCES=off leaves both out (the check of 4 December).
+_GERMAN_LEVEL_SIGN = (r"verhandlungssicher\w*|flie(?:ß|ss)end\w*|muttersprachlich\w*|souver(?:ä|ae)n\w*|einwandfrei\w*"
+                      r"|stilsicher\w*|(?:ü|ue)berzeugend\w*|pr(?:ä|ae)zise\w*|fehlerfrei\w*|exzellent\w*|hervorragend\w*"
+                      r"|perfekt\w*|ausgezeichnet\w*|sicher|klar|gut")
+_GERMAN_SENTENCE_WORDINGS = (
+    # "GERMAN speaking - Professional proficiency minimum", "German speaking: fluent"; never the
+    # level of another language behind it ("German-speaking, fluent in English").
+    re.compile(r"(?<![\w-])(?:german|deutsch)[\s-]+(?:speaking|spoken|speaker)\s*(?:[-–—:(,]\s*)?"
+               r"(?:(?:minimum|min\.?|at\s+least|mindestens)\s*:?\s*)?"
+               r"(?P<level>full\s+professional(?:\s+(?:working\s+)?proficiency)?|professional(?:\s+working)?\s+proficiency"
+               r"|native(?:[\s-]+level)?|bilingual|business[\s-]+(?:fluent|level)|fluent(?:ly)?|fluency|c[12]"
+               r"|flie(?:ß|ss)end\w*|verhandlungssicher\w*)(?![\w-])"
+               r"(?![^.;,\n]{0,25}\b(?:english|englisch|french|franz\w*|spanish|spanisch\w*|italian|italienisch\w*|dutch"
+               r"|niederl\w*|polish|polnisch\w*|chinese|chinesisch\w*|mandarin|japanese|japanisch\w*|arabic|arabisch\w*"
+               r"|turkish|t(?:ü|ue)rkisch\w*|russian|russisch\w*|portuguese|portugiesisch\w*)\b)"),
+    # The language first, then the verb and its subject: "Auf Deutsch kommunizierst du sicher",
+    # "Deutsch und Englisch nutzt du sicher", "In Deutsch drückst du dich souverän aus".
+    re.compile(r"(?<![\w-])(?P<langs>(?:(?:auf|in)\s+)?(?:deutsch|englisch)(?:e[nr]?\s+sprache)?"
+               r"(?:\s*(?:-|und|&|sowie|/|,)\s*(?:(?:auf|in)\s+)?(?:deutsch|englisch)(?:e[nr]?\s+sprache)?)*)"
+               r"\s+(?:kommunizierst|sprichst|schreibst|nutzt|benutzt|verwendest|beherrschst|unterh(?:ä|ae)ltst"
+               r"|pr(?:ä|ae)sentierst|formulierst|dr(?:ü|ue)ckst|bewegst|kommunizieren|sprechen|schreiben|nutzen"
+               r"|benutzen|verwenden|beherrschen|formulieren|dr(?:ü|ue)cken|bewegen)"
+               r"\s+(?:du|sie|ihr)\s+(?:dich\s+|sich\s+|euch\s+)?"
+               r"(?:(?:jeweils|beide|beides|absolut|sehr|ganz|stets|problemlos|wirklich)\s+){0,2}"
+               r"(?P<level>" + _GERMAN_LEVEL_SIGN + r")(?![a-zäöüß])"),
+    # The verb first, then the level and German: "Du schreibst klar auf Deutsch", "Zudem
+    # kommunizierst du souverän in deutscher Sprache".
+    re.compile(r"(?<![\w-])(?:kommunizierst|sprichst|schreibst|formulierst|pr(?:ä|ae)sentierst|dr(?:ü|ue)ckst\s+dich"
+               r"|unterh(?:ä|ae)ltst\s+dich|bewegst\s+dich|kommunizieren|sprechen|schreiben|formulieren"
+               r"|pr(?:ä|ae)sentieren|dr(?:ü|ue)cken\s+sich|bewegen\s+sich)"
+               r"\s+(?:(?:du|sie)\s+(?:dich\s+|sich\s+)?)?(?:(?:sehr|absolut|ganz|stets|jeweils)\s+)?"
+               r"(?P<level>" + _GERMAN_LEVEL_SIGN + r")(?:\s+(?:und|sowie)\s+[a-zäöüß]+)?"
+               r"\s+(?:auf|in)\s+(?:der\s+)?deutsch(?:e[nr]?\s+sprache)?(?![a-zäöüß])"),
+    # A minimum level further along German's own sentence than the level reading looks: a long
+    # "Deutschkenntnisse auf ... Anwendungsniveau (mindestens B2)" (an emailed ad). Not when
+    # another language or a plus word stands between (the level may be theirs).
+    re.compile(r"(?<![\w-])(?:german|deutsch)\w*(?P<gap>[^.;\n]{0,70}?)(?:\(\s*)?"
+               r"(?:mindestens|mind\.?|min\.?|minimum|at\s+least)\s*(?:auf\s+|on\s+)?(?:(?:dem\s+)?(?:niveau|level)\s+)?"
+               r"(?P<level>b2|c1|c2)(?![a-z0-9])"),
+)
+# The rank of a level word of these wordings on the CEFR scale (B1 = 3).
+_SENTENCE_LEVEL_RANKS = (
+    (re.compile(r"^(?:c2|native|bilingual|muttersprachlich)"), 6),
+    (re.compile(r"^(?:gut|b2)"), 4),
+)
+# A plus word in front of a wording in its own clause, or behind it in its clause.
+_RE_SENTENCE_PLUS = re.compile(
+    r"\b(?:idealerweise|im\s+idealfall|ideally|vorzugsweise|preferably|preferred|gerne?|optional\w*"
+    r"|w(?:ü|ue)nschenswert\w*|von\s+vorteil|vorteilhaft\w*|erw(?:ü|ue)nscht|nice[\s-]to[\s-]have\w*|plus"
+    r"|good[\s-]to[\s-]have\w*"
+    r"|pluspunkt\w*|bonus|desirable|advantage\w*|beneficial|helpful|hilfreich|willkommen|welcome|kein\s+muss"
+    r"|nicht\s+(?:zwingend|unbedingt)|not\s+(?:required|necessary|mandatory)|wenn|falls|if)\b")
+_RE_CLAUSE_STOP = re.compile(r"[,.;:!?\n•|]")
+# A plus said right behind a minimum level, the bracket closed or not: "(mindestens B2) ist ein Plus".
+_RE_PLUS_RIGHT_BEHIND = re.compile(
+    r"\s*(?:\)\s*)?(?:(?:is|are|ist|sind|w(?:ä|ae)ren?|would\s+be)\s+)?(?:(?:a|an|ein|eine)\s+)?"
+    r"(?:(?:big|great|huge|gro(?:ß|ss)e[rs]?)\s+)?(?:plus|vorteil|von\s+vorteil|advantage\w*|bonus|asset"
+    r"|w(?:ü|ue)nschenswert|desirable|preferred|optional|nice[\s-]to[\s-]have|welcome|willkommen)\b")
+# Behind a minimum level, a plus joined to it by nothing but the words of the
+# demand (_tie_word) is German's own (2026-12-10): "Deutsch auf mindestens B2
+# Niveau ist wünschenswert", "German skills of at least B2 level would be an
+# advantage". Not a plus said of another item or language: "German (min. C1) and
+# a driving licence is an advantage", "German (min. C1) - English is a plus".
+_RE_LEVEL_NOUN_AHEAD = re.compile(r"[\s-]*(?:sprachniveau|niveau|level|stufe)\b")
+_RE_LEVEL_CLAUSE_END = re.compile(r"[,.;:!?\n•|(\[]|\s[-–—]\s")
+
+
+def _plus_behind_level(d_low: str, at: int) -> bool:
+    """Is a minimum level ending at d_low[at] called a plus right after it in German's clause?"""
+    noun = _RE_LEVEL_NOUN_AHEAD.match(d_low, at)
+    at = noun.end() if noun else at
+    stop = _RE_LEVEL_CLAUSE_END.search(d_low, at, at + 60)
+    rest = d_low[at:stop.start() if stop else at + 60]
+    plus = _RE_SENTENCE_PLUS.search(rest)
+    if not plus or plus.group(0) in ("wenn", "falls", "if"):
+        return False
+    return all(_tie_word(w) for w in _RE_TIE_TOKEN.findall(evidence._fold(rest[:plus.start()])))
+# English joined to the German right in front of it: "- und Englisch", "and English", "als auch in Englisch".
+_RE_JOINED_LANGUAGE = re.compile(
+    r"\s*-?\s*(?:kenntnisse\s+)?(?:und|and|&|sowie|als\s+auch|as\s+well\s+as)\s+(?:in\s+)?(?:englisch|english)\w*")
+
+
+def _german_sentences_on() -> bool:
+    """JOBHUNTER_GERMAN_SENTENCES=off: no sentence wordings and no glued
+    headings (the German check of 4 December 2026). Like the wordings above
+    they rest on the reading of the line."""
+    return _german_wordings_on() and os.environ.get("JOBHUNTER_GERMAN_SENTENCES", "on").strip().lower() != "off"
+
+
+def _sentence_level_rank(word: str) -> int:
+    for rx, rank in _SENTENCE_LEVEL_RANKS:
+        if rx.match(word.strip()):
+            return rank
+    return 5                                # fluent, verhandlungssicher, sicher, klar, professional proficiency ...
+
+
+def _sentence_wording_hit(d_low: str, text, candidate: int):
+    """(start, end, wording) of the first sentence wording above that demands
+    German above the candidate's level, or None."""
+    spelled = text is not None and len(text) == len(d_low)
+    for pattern in _GERMAN_SENTENCE_WORDINGS:
+        for m in pattern.finditer(d_low):
+            langs = m.groupdict().get("langs")
+            if langs is not None and "deutsch" not in langs:
+                continue                    # English alone
+            gap = m.groupdict().get("gap")
+            if gap is not None:
+                # English joined to German shares the level ("Deutsch und Englisch", "sowohl in
+                # Deutsch als auch in Englisch ... mindestens C1"); any other language between, or
+                # a plus word, may own it.
+                joined = _RE_JOINED_LANGUAGE.match(gap)
+                rest = gap[joined.end():] if joined else gap
+                if _RE_OTHER_LANGUAGE.search(rest) or _RE_SENTENCE_PLUS.search(gap):
+                    continue
+            if _sentence_level_rank(m.group("level")) <= candidate:
+                continue
+            # Its own clause in front: none when the original spelling shows the
+            # wording opening its item with a capital letter.
+            if spelled and text[m.start()].isupper():
+                front = ""
+            else:
+                cut = max([0] + [c.end() for c in _RE_CLAUSE_STOP.finditer(d_low, max(0, m.start() - 60), m.start())])
+                front = d_low[max(cut, m.start() - 60):m.start()]
+            if gap is not None:
+                # A minimum level: a plus right behind it is German's own ("Deutsch (mindestens
+                # B2) ist ein Plus"), and since 2026-12-10 one further along German's clause
+                # with no other language before it ("Deutsch auf mindestens B2 Niveau ist
+                # wünschenswert"); one after another language may be that language's ("German
+                # (min. C1) - English is a plus"), which _phrase_spared reads.
+                soft_behind = bool(_RE_PLUS_RIGHT_BEHIND.match(d_low, m.end())) or _plus_behind_level(d_low, m.end())
+            else:
+                stop = _RE_CLAUSE_STOP.search(d_low, m.end(), m.end() + 60)
+                soft_behind = bool(_RE_SENTENCE_PLUS.search(d_low[m.end():stop.start() if stop else m.end() + 60]))
+            if _RE_SENTENCE_PLUS.search(front) or soft_behind:
+                continue
+            if _RE_DEMAND_DENIED_BEFORE.search(front[-25:]) or _RE_WEAKER_IN_FRONT.search(front):
+                continue
+            if _phrase_spared(d_low, text, m.start(), m.end(), m.group(0), candidate):
+                continue
+            return m.start(), m.end(), m.group(0)
+    return None
+
+
+# A capitalised plus word glued to the end of the line before it, that opens
+# the next item: more text with a capital letter follows (see 1. above).
+_RE_GLUED_SOFT_HEADING = re.compile(
+    r"(?<=[^\s.,;:!?(\[/|•*\-–])[ \t]+"
+    r"(?=(?:Nice[- ]to[- ]haves?|Good[- ]to[- ]haves?|Preferred|Preferable|Desirable|Desired|Bonus|Optional|Plus"
+    r"|Pluspunkte?|Ideally|Idealerweise|W(?:ü|ue)nschenswert|Von Vorteil|Vorteilhaft|Gerne|Hilfreich|Helpful"
+    r"|Beneficial|Advantageous|Erw(?:ü|ue)nscht|What would be (?:great|nice))\b"
+    r"(?:[ \t]*:)?(?:[ \t]+(?:are|is|sind|ist|w(?:ä|ae)ren?|would be|qualifications?|skills?|experience"
+    r"|kenntnisse|qualifikationen|points?|au(?:ß|ss)erdem|zudem))*(?:[ \t]*:)?[ \t]+[A-ZÄÖÜ])")
+# Words that join a plus word to the line before it: then it is a plus said of that line.
+_SOFT_JOINS = frozenset("""is are was were be been being ist sind war waren wäre wären waere waeren a an ein
+                           eine einen very highly most sehr als as would also auch definitely considered really""".split())
+
+
+def _unglue_soft_headings(text: str) -> str:
+    """The text with a line break before every glued plus heading, at the
+    same length (the blank in front becomes the break)."""
+    def unglue(m):
+        word = re.search(r"([^\W\d_]+)\W*$", text[max(0, m.start() - 16):m.start()])
+        if word and word.group(1).lower() in _SOFT_JOINS:
+            return m.group(0)
+        return "\n" + m.group(0)[1:]
+    return _RE_GLUED_SOFT_HEADING.sub(unglue, text)
+
+
+def _german_view(d_low: str, text):
+    """(d_low, text) as the German check reads them: with the original
+    spelling, glued plus headings on lines of their own (2026-12-09)."""
+    if text is None or len(text) != len(d_low) or not _german_sentences_on():
+        return d_low, text
+    unglued = _unglue_soft_headings(text)
+    if unglued == text:
+        return d_low, text
+    breaks = [i for i, (a, b) in enumerate(zip(text, unglued)) if a != b]
+    low = list(d_low)
+    for i in breaks:
+        low[i] = "\n"
+    return "".join(low), unglued
+
+
+# The end of a sentence, for the softener window below: a stop, "!", "?" or
+# ";" before a blank or the end, or a line break; not the stop of "min.",
+# "ca.", "bzw.", "z.B.", "e.g." and the like.
+_RE_SENTENCE_STOP = re.compile(
+    r"\n|[!?;](?=\s|$)|(?<!\bmin)(?<!\bmind)(?<!\bca)(?<!\bbzw)(?<!\binkl)(?<!\bz\.b)(?<!\be\.g)(?<!\bi\.e)"
+    r"(?<!\betc)(?<!\bvs)(?<!\bggf)(?<!\bu\.a)(?<!\bapprox)\.(?=\s|$)", re.IGNORECASE)
+
+
+# -- A plus heading above the hit, a plus label in front of it (2026-12-10) ---------
+# Since 9 December the softener window below ends at the hit's sentence, and a
+# line break ends one, so a plus heading on a line above no longer reached the
+# items under it: "Nice to have:\n- Fluent German", "Das wäre von Vorteil:\n-
+# Verhandlungssichere Deutschkenntnisse" and such lists counted as demands, and
+# an English ad with German as a plus was dropped at the pre-screen; the check of
+# 4 December, whose window crossed lines, let them through. A hit is now no
+# demand when the nearest heading above its line is a plus heading, read the way
+# the level reader reads headings (evidence._under_soft_heading): a softener
+# alone on its line ("Nice to have", "Von Vorteil", "Bonus") or a line of up to
+# 60 characters ending with ":" that holds a softener of the list above ("Das
+# wäre von Vorteil:", "Advantageous:"). The lines between are passed over up to
+# a heading of another kind ("Requirements", a line ending with ":") or 14
+# lines, as the level reader does, so a German line below a longer plus list is
+# no demand either. A plus label that opens the hit's clause counts the same
+# way: "Bonus: German (at least B2)", "Pluspunkte: Du schreibst klar auf Deutsch",
+# "Good to have: German speaking - fluent". A softener in a sentence of its own
+# still softens nothing: "Experience with dbt is nice to have.\nFluent German is
+# required." demands German.
+_GERMAN_SOFTENING_FOLDED = tuple(evidence._fold(s) for s in _GERMAN_SOFTENING)
+_RE_PLUS_DENIED = re.compile(r"\b(?:not|nicht|no|kein\w*)\s+$")
+
+
+def _plus_heading_line(line: str) -> bool:
+    """Is this line (folded as evidence._demand_text writes it, stripped) a plus heading?"""
+    if len(line) <= 60 and evidence._RE_SOFT_HEADING.match(line):
+        return True
+    return bool(evidence._RE_COLON_HEADING.match(line)) and any(s in line for s in _GERMAN_SOFTENING_FOLDED)
+
+
+def _under_plus_heading(d_low: str, start: int) -> bool:
+    """Is the nearest heading above the line of d_low[start] a plus heading? (see above)"""
+    t = evidence._demand_text(d_low[:start])
+    begin = t.rfind("\n") + 1                 # where the hit's own line begins
+    for _ in range(14):
+        if begin <= 0:
+            return False
+        end = begin - 1
+        begin = t.rfind("\n", 0, end) + 1
+        line = t[begin:end].strip()
+        if not line:
+            continue
+        if _plus_heading_line(line):
+            return True
+        if (evidence._RE_COLON_HEADING.match(line) or evidence._RE_REQ_HEADER.match(line)
+                or evidence._RE_OTHER_HEADER.match(line)):
+            return False
+    return False
+
+
+def _plus_label_before(d_low: str, start: int) -> bool:
+    """Does a label with a plus word and a colon open the clause of d_low[start],
+    within 60 characters and with no bracket or spaced dash between? ("Bonus:
+    German (at least B2)", not "Preferred Qualifications: SAP - Fluent German";
+    see above)"""
+    line_start = d_low.rfind("\n", 0, start) + 1
+    stops = list(_RE_CLAUSE_STOP.finditer(d_low, line_start, start))
+    if not stops or stops[-1].group(0) != ":" or start - stops[-1].end() > 60:
+        return False
+    if _RE_TIE_CLAUSE.search(d_low, stops[-1].end(), start):
+        return False                    # another item between the label and the hit
+    label = d_low[stops[-2].end() if len(stops) > 1 else line_start:stops[-1].start()]
+    if len(label) > 60:
+        return False
+    return any(not _RE_PLUS_DENIED.search(label[:p.start()]) for p in _RE_SENTENCE_PLUS.finditer(label))
+
+
 def _phrase_spared(d_low: str, text, start: int, end: int, phrase: str, candidate: int) -> bool:
     """A hit at d_low[start:end] that is no demand: a softener within 50
     characters, German offered as an alternative to English, or (2026-12-02)
-    the words around it (_phrase_hit_stands)."""
-    window = d_low[max(0, start - 50):end + 50]
+    the words around it (_phrase_hit_stands).
+
+    2026-12-09: the 50 characters end where the hit's sentence ends, on both
+    sides. "Erste Erfahrungen mit Python sind von Vorteil. Deutsch und Englisch
+    nutzt du sicher" demands German; the "von Vorteil" is said of Python
+    (JOBHUNTER_GERMAN_SENTENCES=off: across sentences, as before).
+    2026-12-10: a plus heading above the hit's line, or a plus label opening
+    its clause, spares it as well (see above)."""
+    lo, hi = max(0, start - 50), end + 50
+    if _german_sentences_on():
+        lo = max([lo] + [m.end() for m in _RE_SENTENCE_STOP.finditer(d_low, lo, start)])
+        stop = _RE_SENTENCE_STOP.search(d_low, end, hi)
+        hi = stop.start() if stop else hi
+    window = d_low[lo:hi]
     if any(soft in window for soft in _GERMAN_SOFTENING):
         return True                     # soft requirement - don't disqualify on this match
+    if _german_sentences_on() and (_under_plus_heading(d_low, start) or _plus_label_before(d_low, start)):
+        return True                     # an item under a plus heading or behind a plus label (2026-12-10)
     if evidence.german_or_english(d_low, start, end):
         return True                     # "very good German or English": English is enough
     # a plus, at most the candidate's level, or another language's level (2026-12-02)
@@ -908,6 +1493,8 @@ def _german_demand_hit(d_low: str, text: str | None = None):
                 if _phrase_spared(d_low, text, m.start(), m.end(), m.group(0), candidate):
                     continue
                 return m.start(), m.end(), m.group(0)
+    if _german_sentences_on():
+        return _sentence_wording_hit(d_low, text, candidate)       # 2026-12-09
     return None
 
 
@@ -928,8 +1515,12 @@ def _requires_fluent_german(d_low: str, text: str | None = None) -> bool:
        asking for good German pass.
 
     Since 2026-12-02 the phrase list is followed by the wordings of
-    _GERMAN_DEMAND_WORDINGS (_german_demand_hit does both).
+    _GERMAN_DEMAND_WORDINGS (_german_demand_hit does both), since 2026-12-09
+    by the sentence wordings, and with the original spelling a plus heading
+    glued to the line before it is read as the start of the next item
+    (_german_view).
     """
+    d_low, text = _german_view(d_low, text)
     if _german_demand_hit(d_low, text) is not None:
         return True
     # `text` is the description in its original spelling: in a description that
@@ -986,7 +1577,7 @@ def _hard_disqualify(j: dict) -> tuple[bool, str, str]:
 
     # -- Check 2: Fluent German required (English JDs that bury the German req)
     if _requires_fluent_german(d_low, desc):
-        rank, wording = evidence.required_level(desc, "german")
+        rank, wording = evidence.required_level(_german_view(d_low, desc)[1], "german")
         what = (f"German above the candidate's level ('{wording}')"
                 if rank > _candidate_german_rank() else "fluent/native German")
         return True, f"Requires {what} \u2014 candidate is {CANDIDATE_FACTS['german_level']}", "german_required"
@@ -1115,6 +1706,18 @@ def _hard_disqualify(j: dict) -> tuple[bool, str, str]:
             return True, f"Master's required under qualifications header \u2014 candidate has {CANDIDATE_FACTS['completed_degree']}", "masters_required"
 
     return False, "", ""
+
+# What every entry of the answer must carry (OUTPUT FORMAT in _system_prompt).
+# 2026-12-09: the key of the job first (_job_keys); without keys the line of before.
+_ENTRY_RULE_INDEX = ('Each entry MUST have: {"index": N, "score": 0-100, "reason": "ONE concrete sentence: '
+                     'identify the cap that applied OR the tier match, and the single biggest factor."}')
+_ENTRY_RULE_KEYS = ('Each entry MUST have: {"key": "the Key of that job, copied exactly", "index": N, '
+                    '"score": 0-100, "reason": "ONE concrete sentence: identify the cap that applied OR the '
+                    'tier match, and the single biggest factor."}\n'
+                    'Write "key" first, copied from the job you are about to judge, then judge that job: '
+                    'the key tells which job a verdict belongs to.')
+_ENTRY_RULE = _ENTRY_RULE_KEYS if SCORE_KEYS else _ENTRY_RULE_INDEX
+
 
 def _system_prompt(cv_profile: str = CV_PROFILE) -> str:
     F = CANDIDATE_FACTS
@@ -1352,7 +1955,7 @@ OUTPUT FORMAT
 \u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550
 
 Return ONLY a valid JSON array. No preamble, no markdown fences, no commentary.
-Each entry MUST have: {{"index": N, "score": 0-100, "reason": "ONE concrete sentence: identify the cap that applied OR the tier match, and the single biggest factor."}}
+{_ENTRY_RULE}
 
 When a hard cap applied (the HARD CAPS above, the off-target cap at 25 and the work-authorization limit of 15 included), ALSO include "cap": the LOWEST cap that applied, as a number: 15, 20, 25, 35 or 50. Leave "cap" out when no cap applied. If your reason names a cap, "cap" MUST be set, and "score" must not be above it. Set "cap" only for a cap that actually limited your score, never for one you considered and rejected.
 With "cap", ALSO include "cap_kind", what that cap is about, one of: {_CAP_KIND_LIST} ("work_authorization" for a place of work or a work permit outside Germany, "place" for a place in Germany); and "uncapped_score", the score the job would get without that cap (any other cap still holds).
@@ -1373,11 +1976,18 @@ Examples of good reasons:
 Be terse. The reason exists so {F["candidate_name"]} can audit your decisions, not so you can be polite.
 """
 
-USER_TEMPLATE = """Score these {n} jobs. Return a JSON array with one object per job in the same order:
+_USER_TEMPLATE_INDEX = """Score these {n} jobs. Return a JSON array with one object per job in the same order:
 [{{"index": 0, "score": 75, "reason": "one-line reason"}}, ...]
 
 JOBS:
 {jobs_block}"""
+# 2026-12-09: each object names its job by the job's Key first (_job_keys).
+_USER_TEMPLATE_KEYS = """Score these {n} jobs. Return a JSON array with one object per job in the same order. Each object starts with "key", the Key of the job it judges, copied exactly:
+[{{"key": "<Key of job 0>", "index": 0, "score": 75, "reason": "one-line reason"}}, ...]
+
+JOBS:
+{jobs_block}"""
+USER_TEMPLATE = _USER_TEMPLATE_KEYS if SCORE_KEYS else _USER_TEMPLATE_INDEX
 
 
 # How much of an ad's text the model is shown. main._archive_scored records it
@@ -1391,12 +2001,62 @@ JOBS:
 SNIPPET_CHARS = _env_int("JOBHUNTER_SNIPPET_CHARS", 5000, 500, 20000)
 
 
+# -- A key for every job of a request (2026-12-09) -----------------------------
+# In the run that ended on 7 December 2026 at 16:44 the model scored ten ads in
+# one request, and seven of its verdicts were written to the job before the
+# one they described: a graphic-design side job got 78 and was emailed, a
+# wanted AI working-student job got 20. The answer named each job by its place
+# in the list, and _apply_scores checked only that the number was in range.
+# Now every job of a request carries a short key, every verdict must repeat it
+# first (the answer schema requires it), and a verdict whose key is not the key
+# of the job at its index is not applied: that job counts as left out and is
+# asked again like any other job an answer left out (_score_group, the batch
+# route), and a job still without a verdict at the end keeps its row for the
+# next run. The key is no number, so the model cannot count its way to it: it
+# must copy it from the job it is judging, and a verdict that drifts to the
+# neighbouring job shows it. It is made from the job itself, so a job keeps its
+# key in a half or a second question and on the fallback model. Counted as
+# key_mismatch in the run statistics.
+_KEY_LETTERS = "abcdefghjkmnpqrstuvwyz"     # no i, l or o (they read like digits), no x (a filler sign)
+_KEY_SIGNS = _KEY_LETTERS + "23456789"
+
+
+def _job_keys(batch: list[dict]) -> list[str]:
+    """The key of every job of a request, in order: four signs, a letter first,
+    different within the request (the prompt and the reading of the answer
+    both call this on the same group)."""
+    keys: list[str] = []
+    for j in batch:
+        seed = "\x1f".join(str(j.get(field) or "") for field in ("id", "title", "company", "url"))
+        salt = 0
+        while True:
+            digest = hashlib.sha256(f"{seed}\x1f{salt}".encode("utf-8")).digest()
+            key = _KEY_LETTERS[digest[0] % len(_KEY_LETTERS)] + "".join(
+                _KEY_SIGNS[b % len(_KEY_SIGNS)] for b in digest[1:4])
+            if key not in keys:
+                break
+            salt += 1                       # the same job twice, or two keys alike: the next one
+        keys.append(key)
+    return keys
+
+
+def _key_given(value) -> str:
+    """A key as an answer wrote it, without case, blanks, quotes, brackets or a
+    "Key:" in front; "" when it is no text."""
+    if not isinstance(value, str):
+        return ""
+    key = value.strip().strip("\"'`[](){}<> ").lower()
+    return re.sub(r"^key\s*[:=]\s*", "", key).strip("\"'`[](){}<> ")
+
+
 def _format_job_block(jobs: list[dict]) -> str:
+    keys = _job_keys(jobs) if SCORE_KEYS else None
     lines = []
     for i, j in enumerate(jobs):
         block = (
             f"[{i}] Title: {j['title']}\n"
-            f"    Company: {j['company']}\n"
+            + (f"    Key: {keys[i]}\n" if keys else "")
+            + f"    Company: {j['company']}\n"
             f"    Location: {j['location']}\n"
             f"    Description snippet: {j['description'][:SNIPPET_CHARS] or 'N/A'}"
         )
@@ -1505,18 +2165,144 @@ def _cap_taken_back(before: str, after: str) -> bool:
     return bool(_RE_CAP_DENIED_AFTER.search(after))
 
 
+# The whole sentence of a named cap is read as well (2026-12-04). The check of
+# 4 December 2026 wrote 146 reasons that name a cap and set it aside, and the
+# reading above took 113 of them as applied: a denial after "for <why>", after
+# a comma, a dash or a stop was not seen ("cap at 50 for experience, not
+# applied", "the 35 cap was set aside", "cap at 20 requires C1 German which is
+# absent"). With the same number in the cap field a 72 became 35, under the
+# email threshold. In doubt the cap does not count and the score stays.
+#
+# Anywhere in the cap's sentence, words that can only mean that a cap was set
+# aside ("not applied", "does not apply", "no longer applies", "waived",
+# "lifted", "ignored", "overridden", "rather than capping", a bare "no")...
+_RE_CAP_SET_ASIDE = re.compile(
+    r"(?:\bnot|n['’]t)\s+(?:be(?:ing)?\s+|been\s+|yet\s+|really\s+|actually\s+|strictly\s+|even\s+)?"
+    r"(?:appl(?:y|ied|ies|ying|icable)|trigger(?:ed|s)?|enforced|imposed|warranted|justified|invoked|appropriate"
+    r"|binding|in\s+play|a\s+concern|an\s+issue|called\s+for|in\s+effect|in\s+force)\b"
+    r"|\b(?:does|do|did|would|will|should|could|can|may|might)(?:\s+not|n['’]t)\s+(?:\w+\s+)?"
+    r"(?:apply|kick\s+in|come\s+into\s+play|trigger)\b"
+    r"|\bcannot\s+(?:\w+\s+)?(?:apply|kick\s+in|come\s+into\s+play|trigger)\b"
+    r"|\bno\s+longer\s+appl\w*|\bfails?\s+to\s+apply\b|\bnot\s+to\s+apply\b|\bhardly\s+appl\w*"
+    r"|\bn/a\b|\bignor(?:e|ed|es|ing)\b|\bset\s+aside\b|\bwaiv(?:e|ed|es|ing)\b"
+    r"|\blifted\b(?!\s+(?:it\s+|the\s+score\s+)?(?:to|from|by|past|above)\b)|\bremoved\b(?!\s+(?:from\s+)?\d)"
+    r"|\boverrid(?:e|es|den|ing)\b|\boverrul(?:e|ed|es|ing)\b|\b(?:rather|instead)\s+(?:than|of)\b"
+    r"|\bdisregard\w*|\bdropped\b(?!\s+(?:it\s+|the\s+score\s+)?(?:to|from|by)\b)|\bskipped\b|\bmoot\b|\bvoid\b"
+    r"|\bwithdrawn\b|\bcancel(?:l)?ed\b|\bnegated\b|\boffset\s+by\b|\bunnecessary\b|\bunneeded\b|\bunwarranted\b"
+    r"|\bunjustified\b|\bruled\s+out\b|\brejected\b|\bbeside\s+the\s+point\b|\bout\s+of\s+the\s+question\b"
+    r"|\bno\s+bearing\b|\bdecided\s+against\b|\bno\s+need\b|\birrelevant\b|\binapplicable\b|\btoo\s+harsh\b"
+    r"|\b(?:is|are|seems?|would\s+be|looks?)\s+wrong\b|\bwrong\s+here\b"
+    r"|\bscore\s+(?:stays|kept|remains|unchanged)\b|\b(?:stays|kept|remains)\s+at\s+\d|\bkept\s+(?:the\s+)?(?:tier\s+)?score\b"
+    r"|\bnone\b|\bnot\s+here\b|\bno\s*(?=[.,;:!?)\]]|$)|\b(?:both|all|each|either)\s+not\s+met\b"
+    r"|\bnicht\s+(?:anwendbar|angewendet|relevant|n(?:ö|oe)tig|erforderlich)\b|\bgreift\s+nicht\b"
+    r"|\bentf(?:ä|ae)llt\b|\bkein(?:e[nrs]?)?\s+(?:\w+\s+)?cap\b",
+    re.IGNORECASE)
+# ...words that make it a condition or a guess ("would apply if", "were 2
+# years required", "technically", "at worst"), or that call what it would rest
+# on optional...
+_RE_CAP_HEDGE = re.compile(
+    r"\b(?:if|unless|whether|would|could|might|may|should|likely|unlikely|possibly|potentially|perhaps|maybe"
+    r"|probably|arguably|nominally|technically|theoretically|hypothetically|conceivabl[ey])\b"
+    r"|\bin\s+(?:theory|principle)\b|\bat\s+worst\b|\bworst[\s-]+case\b"
+    r"|\bstrict(?:ly)?\s+(?:reading|read|speaking)\b|\bother\s+circumstances\b"
+    r"|\bwere\s+(?:this|it|that|there|the|a|an|\d+|two|three|four|five)\b"
+    r"|\bwere\s+(?:\w+\s+){0,3}?(?:required|mandatory|needed|demanded|asked|necessary)\b|\bhad\s+(?:\w+\s+){0,3}?been\b"
+    r"|\b(?:is|are)\s+(?:only\s+)?(?:optional|desirable|a\s+plus|a\s+wish|nice[\s-]to[\s-]have|preferred)\b"
+    r"|\b(?:desirable|optional|preferred)\s+only\b"
+    r"|\bonly\s+(?:desirable|optional|preferred|a\s+plus|nice[\s-]to[\s-]have|a\s+wish)\b",
+    re.IGNORECASE)
+# Words that also describe the job ("requirements are not met", "the form is
+# excluded", "considered mandatory", "suggests mid-level", "close to Bonn")
+# set a cap aside only right at it. Behind the noun, after a bracket and "for
+# <why>": "cap of 35 for seniority not relevant", "the 35 cap for 3+ years is
+# not relevant here", "cap at 35 excluded", "cap at 20 absent C1 German
+# demand", "cap at 50 for experience does not hold", "a cap of 50 for two
+# years was weighed", "the 50 cap was checked".
+_RE_CAP_ASIDE_BEHIND = re.compile(      # used with .match(text, pos): anchored there
+    r"\s*(?:\([^()]*\)\s*)?,?\s*(?:(?:for|of|on)\s+(?:[\w+/'’-]+\s+){0,5}?)?"
+    r"(?:(?:is|are|was|were|be|been|being)\s+)?"
+    r"(?:(?:not|n['’]t)\s+(?:(?:really|strictly|actually|even|yet)\s+)?"
+    r"(?:relevant|needed|necessary|required|met|reached|used|hit|held|active|valid)"
+    r"|(?:does|do|did)(?:\s+not|n['’]t)\s+(?:hold|bite|bind|fit|matter|count)|cannot\s+(?:hold|bite|bind)"
+    r"|excluded|absent|weighed|considered|checked|examined|evaluated|assessed|reviewed|contemplated|discussed)\b",
+    re.IGNORECASE)
+# In front of it: "above the 35 cap threshold", "clear of the 35 cap",
+# "escaping the 35 cap", "exempt from the 20 cap", "the 2 years suggest a cap
+# at 50", "close to the cap at 50", "nearly capped at 50". The prompt's own
+# words hold the cap: "cannot lift an off-target role above 25-cap".
+_RE_CAP_ASIDE_IN_FRONT = re.compile(
+    r"(?:\babove|\bbeyond|\bshort\s+of(?:\s+triggering)?|\b(?:below|under)\s+the\s+bar\s+(?:for|of)|\bclear\s+of"
+    r"|\boutside\s+(?:the\s+)?scope\s+of|\bescap\w*|\bexempt\s+from|\bfree\s+of|\bavoid\w*"
+    r"|\bsuggest(?:s|ing|ed)?|\bpoints?\s+to(?:wards)?|\bclose\s+to|\bborderline(?:\s+for)?|\bwould\s+mean"
+    r"|\b(?:nearly|almost|hardly|barely))\s+(?:(?:a|an|the|at|to)\s+)?$",
+    re.IGNORECASE)
+_RE_RAISED_TO = re.compile(
+    r"\b(?:lift|lifts|lifting|raise|raises|raising|push|pushes|bring|brings|move|moves|take|takes|get|gets|go"
+    r"|goes|rise|rises|climb|climbs)\b(?:\s+[\w'’-]+){0,4}\s*$",
+    re.IGNORECASE)
+# ...or that state the rule of a cap, not its use, right behind the noun ("cap
+# at 15 is for PhD posts", "cap at 50 requires mandatory years", "cap at 20
+# reserved for C1 German") or in front of it ("a PhD post gets cap at 15").
+# "Capped at 35 for the stack" and "cap 35 for the stack" use the cap.
+_RE_CAP_RULE_AFTER = re.compile(        # used with .match(text, pos): anchored there
+    r"\s+(?:(?:is|are)\s+(?:only\s+)?(?:for|meant\s+for|intended\s+for|reserved\s+for)"
+    r"|only\s+(?:for|applies)|reserved\s+for|meant\s+for|intended\s+for|for\s+(?:required|mandatory|compulsory)"
+    r"|applies\s+(?:only\s+)?to|applies\s+only|requires?|needs?|would\s+need|presupposes|demands)\b",
+    re.IGNORECASE)
+_RE_CAP_RULE_BEFORE = re.compile(r"\b(?:gets?|getting|receives?|earns?)\s+(?:an?\s+|the\s+)?$", re.IGNORECASE)
+# Where a sentence ends: a line break, ";", "!", "?", or a stop before a blank
+# or the end ("2.5 years" and "e.g." go on).
+_RE_SENTENCE_END = re.compile(
+    r"[\n;!?]|(?<!\be\.g)(?<!\bi\.e)(?<!\bz\.b)(?<!\bca)(?<!\bvs)(?<!\bincl)(?<!\bapprox)(?<!\betc)\.(?=\s|$)",
+    re.IGNORECASE)
+# A set-aside that is the whole next sentence belongs to the cap before it:
+# "cap at 50 for experience. Not applied."
+_RE_CAP_SET_ASIDE_NEXT = re.compile(    # used with .match(text, pos): anchored there
+    r"\s*(?:not\s+(?:be(?:ing)?\s+)?(?:appl(?:ied|icable)|trigger(?:ed)?|met|relevant|needed|enforced)|n/a"
+    r"|waived|withdrawn|ignored|set\s+aside|overridden|lifted|removed|dropped|skipped|moot|void|none|no"
+    r"|does\s+not\s+apply|doesn['’]t\s+apply)\s*(?=[.,;:!?]|$)",
+    re.IGNORECASE)
+
+
+def _cap_unclear(text: str, m) -> bool:
+    """Whether the sentence of the cap named at match m does not plainly say
+    that it applied (2026-12-04, see the patterns above)."""
+    ends = list(_RE_SENTENCE_END.finditer(text))
+    start = max([0] + [e.end() for e in ends if e.end() <= m.start()])
+    stop = min([len(text)] + [e.start() for e in ends if e.start() >= m.end()])
+    sentence = text[start:stop]
+    if _RE_CAP_SET_ASIDE.search(sentence) or _RE_CAP_HEDGE.search(sentence):
+        return True
+    front = _RE_CAP_ASIDE_IN_FRONT.search(text, start, m.start())
+    if front and not (front.group(0).lower().startswith(("above", "beyond"))
+                      and _RE_RAISED_TO.search(text, start, front.start())):
+        return True
+    # The noun ("cap at 50", "the 50 cap") can be set aside or stated as a rule
+    # behind it; after the verb ("Capped at 50 for 2 years, not met by the
+    # candidate") such words describe the job.
+    if not m.group(0).lower().startswith("capped"):
+        if (_RE_CAP_ASIDE_BEHIND.match(text, m.end()) or _RE_CAP_RULE_AFTER.match(text, m.end())
+                or _RE_CAP_RULE_BEFORE.search(text, start, m.start())):
+            return True
+    following = next((e for e in ends if e.start() >= m.end()), None)
+    return bool(following and _RE_CAP_SET_ASIDE_NEXT.match(text, following.end()))
+
+
 def _caps_named_in_words(reason) -> frozenset:
     """The prompt's caps a reason says in words applied (2026-12-02):
     "Capped at 20: requires C1 German", "domain cap 20 applies", "CAP AT 50".
     A cap the words take back is not among them ("would be capped at 20 if
-    ...", "no 35 cap", "the 50 cap does not apply"), nor a number that the
-    reason names once as applied and once taken back."""
+    ...", "no 35 cap", "the 50 cap does not apply"), nor one whose sentence
+    sets it aside, makes it a condition or states its rule (2026-12-04,
+    _cap_unclear), nor a number that the reason names once as applied and
+    once taken back."""
     text = reason if isinstance(reason, str) else ""
     said, taken_back = set(), set()
     for m in _RE_CAP_IN_WORDS.finditer(text):
         n = int(m.group(1) or m.group(2))
         if n in _HARD_CAPS:
-            (taken_back if _cap_taken_back(text[:m.start()], text[m.end():]) else said).add(n)
+            gone = _cap_taken_back(text[:m.start()], text[m.end():]) or _cap_unclear(text, m)
+            (taken_back if gone else said).add(n)
     return frozenset(said - taken_back)
 
 
@@ -1535,14 +2321,126 @@ _REFUSED_WHY = {
 }
 
 
-def _cap_refused_why(j: dict, kind) -> str:
+def _cap_raise_checked() -> bool:
+    """JOBHUNTER_SCORE_CAP_RAISE=old: a refused German cap gives the score
+    without it whatever the reason quotes, and a score without the cap above
+    100 counts as 100, as before 2026-12-09."""
+    return os.environ.get("JOBHUNTER_SCORE_CAP_RAISE", "checked").strip().lower() != "old"
+
+
+# -- A German level the model's own reason quotes (2026-12-09) -----------------
+# A refused cap gives the model's score without that cap when it is higher.
+# A junior process-automation job went from 20 to 78 that way on 6 December
+# 2026 and was emailed, although the reason quoted the ad's own
+# "Very good English and German skills (both min. C1)", which the German check
+# had read as a plus (a heading glued after the line, 1. above). Now a German
+# cap is kept as the model named it when its reason ties a German level above
+# the candidate's to German (C1, C2, B2, fluent, fließend, verhandlungssicher,
+# native, Muttersprache, professional proficiency) and the ad states that level
+# next to German too, in a sentence that does not call it a plus. A level the
+# ad does not state stays refused: the reason "requires very good German (C1)"
+# for an ad that asks for "Sehr gute Englischkenntnisse" is the model's mistake
+# the refusal exists for, and the job keeps its score without the cap.
+_QUOTE_LEVELS = (
+    ("C2", r"c2", 6), ("C1", r"c1", 5), ("B2", r"b2", 4),
+    ("native", r"native(?:[\s-]+level)?|mother\s+tongue|muttersprach\w*|bilingual", 6),
+    ("fluent", r"fluent(?:ly)?|fluency|flie(?:ß|ss)end\w*", 5),
+    ("verhandlungssicher", r"verhandlungssicher\w*|business[\s-]+fluent", 5),
+    ("professional proficiency", r"(?:full\s+)?professional(?:\s+working)?\s+proficiency", 5),
+)
+_RE_QUOTE_LEVELS = [(name, re.compile(r"(?<![a-z0-9])(?:" + pat + r")(?![a-z0-9])"), rank)
+                    for name, pat, rank in _QUOTE_LEVELS]
+# German as a language only (2026-12-10). The quote rule kept a German cap for
+# "based in our German office with fluent English as the working language",
+# "Experience with the German market and fluent English are required", "Standort
+# Deutschland, fließendes Englisch erforderlich" and "Kunden im deutschen Markt,
+# fließendes Englisch ist Pflicht": "German" there is the office's or the market's,
+# "Deutschland" and "deutschen Markt" are no language, and "fluent" is English's
+# level. "German" now counts only when no such noun follows it, "Deutsch..." as
+# Deutsch, Deutschkenntnisse (also misspelt), Deutschniveau or deutschsprachig,
+# and its adjective only in "deutsche Sprache", never Deutschland, and a level word
+# with another language within 25 characters behind it (before a stop, a bracket or
+# German) is that language's.
+_GERMAN_NOT_LANGUAGE = (
+    r"offices?|markets?|compan(?:y|ies)|firms?|customers?|clients?|teams?|laws?|legal|branch(?:es)?"
+    r"|subsidiar(?:y|ies)|entit(?:y|ies)|headquarters|hq|sites?|locations?|universit(?:y|ies)|citizens?"
+    r"|citizenship|residen(?:t|ts|ce|cy)|work\s+permits?|government|authorit(?:y|ies)|partners?|industr(?:y|ies)"
+    r"|mittelstand|start-?ups?|corporations?|organi[sz]ations?|operations|tax|gaap|labou?r|employment"
+    r"|standards|regulations?|regulatory|economy|automotive|engineering|manufacturing|banks?|banking"
+    r"|insurance|public|federal|cars?|retail|clinics?|hospitals?|plants?|factor(?:y|ies)|sales|accounting")
+_RE_GERMAN_WORD = re.compile(
+    r"(?<![a-z])(?:german(?![a-z])(?![\s-]+(?:" + _GERMAN_NOT_LANGUAGE + r")(?![a-z]))"
+    r"|deutsch(?!land)(?!(?:e|em|en|er|es)(?![a-zäöüß]))[a-zäöüß]*"
+    r"|deutsch(?:e|en|er|es)(?=\s+(?:(?:und|sowie|oder|&)\s+[a-zäöüß]+\s+)?sprach))")
+_RE_LEVEL_TAIL_STOP = re.compile(r"[,.;:!?\n()\[\]|/]")
+_RE_OTHER_LANGUAGE = re.compile(
+    r"\b(?:english|englisch\w*|french|franz(?:ö|oe)sisch\w*|spanish|spanisch\w*|italian|italienisch\w*|dutch"
+    r"|niederl(?:ä|ae)ndisch\w*|polish|polnisch\w*|chinese|chinesisch\w*|mandarin|cantonese|japanese|japanisch\w*"
+    r"|korean|arabic|arabisch\w*|turkish|t(?:ü|ue)rkisch\w*|russian|russisch\w*|portuguese|portugiesisch\w*"
+    r"|swedish|danish|norwegian|finnish|czech|hungarian|hindi)\b")
+
+
+def _levels_said_for_german(text: str, reach: int) -> dict:
+    """{level name: rank} of the levels `text` ties to German: a level word and
+    "German" or "Deutsch..." as a language in one sentence (_RE_SENTENCE_STOP),
+    at most `reach` characters apart, with no other language between them and,
+    since 2026-12-10, none within 25 characters behind the level word."""
+    t = text.lower()
+    germans = list(_RE_GERMAN_WORD.finditer(t))
+    said = {}
+    for name, rx, rank in _RE_QUOTE_LEVELS:
+        for lv in rx.finditer(t):
+            # Another language within 25 characters behind the level owns it
+            # ("fluent English as the working language"), see above (2026-12-10).
+            tail = t[lv.end():lv.end() + 25]
+            cut = _RE_LEVEL_TAIL_STOP.search(tail)
+            tail = tail[:cut.start()] if cut else tail
+            first = _RE_GERMAN_WORD.search(tail)
+            if _RE_OTHER_LANGUAGE.search(tail[:first.start()] if first else tail):
+                continue
+            for g in germans:
+                lo, hi = min(lv.start(), g.start()), max(lv.end(), g.end())
+                between = t[min(lv.end(), g.end()):max(lv.start(), g.start())]
+                if hi - lo <= reach and not _RE_SENTENCE_STOP.search(between) \
+                        and not _RE_OTHER_LANGUAGE.search(between):
+                    said[name] = rank
+                    break
+    return said
+
+
+def _quoted_german_level(reason, ad: str) -> str:
+    """The German level above the candidate's that the model's reason states
+    and the ad states as well, next to German, in a sentence without a plus
+    word; "" when there is none (see above)."""
+    candidate = _candidate_german_rank()
+    said = {name for name, rank in _levels_said_for_german(reason if isinstance(reason, str) else "", 60).items()
+            if rank > candidate}
+    if not said:
+        return ""
+    view = _unglue_soft_headings(ad)                      # glued headings on lines of their own
+    for sentence in _RE_SENTENCE_STOP.split(view):
+        stated = set(_levels_said_for_german(sentence, 120)) & said
+        if not stated:
+            continue
+        if _RE_SENTENCE_PLUS.search(sentence.lower()):
+            continue                        # a plus word in the sentence: the ad may call it a plus
+        demands = [d for d in evidence.language_demands(sentence) if d["lang"] == "german"]
+        if demands and all(d["soft"] for d in demands):
+            continue
+        return sorted(stated)[0]
+    return ""
+
+
+def _cap_refused_why(j: dict, kind, reason: str = "") -> str:
     """Why a cap of this kind is not applied to job j, or "" when it is
     (2026-12-02). A place cap never is: on-site roles outside the candidate's area are
     removed before the model sees an ad, and a role outside Germany is the
     work_authorization kind. A German cap needs the German check
     (_requires_fluent_german, right in 25 of 25 wanted-looking pre-screens in
     the week to 1 December) to find a demand above the candidate's level in the title or
-    text: Porsche Financial Services got 20 for "Sehr gute Englischkenntnisse"."""
+    text: Porsche Financial Services got 20 for "Sehr gute Englischkenntnisse".
+    Since 2026-12-09 it is kept as well when the model's reason quotes a German
+    level above the candidate's that the ad states (_quoted_german_level)."""
     if not _cap_refusal_on():
         return ""
     if kind == "place":
@@ -1550,6 +2448,12 @@ def _cap_refused_why(j: dict, kind) -> str:
     if kind == "german":
         ad = f"{j.get('title') or ''}\n{j.get('description') or ''}"
         if not _requires_fluent_german(ad.lower(), ad):
+            quoted = _quoted_german_level(reason, ad) if _cap_raise_checked() else ""
+            if quoted:
+                SCORE_CHECKS["cap_quote_kept"] += 1
+                print(f"  [Scorer] German cap kept: the German check finds no demand, but the reason quotes "
+                      f"German at {quoted}, which the ad states too: {(j.get('title') or '')[:70]}")
+                return ""
             return _REFUSED_WHY["german"]
     return ""
 
@@ -1557,15 +2461,25 @@ def _cap_refused_why(j: dict, kind) -> str:
 def _refuse_cap(j: dict, score, reason: str, cap, kind: str, uncapped, why: str, title: str):
     """Leave a cap of a refused kind unapplied and return the score to keep:
     the model's own, or the score it gave without the cap when that is higher
-    (at most 100). Whatever the answer leaves out (no cap, no score without
-    it) or gets wrong (a score without the cap below the score), the job is
-    never lowered. The model's numbers stay on the job for the archive."""
+    (since 2026-12-09 only a score from 0 to 100; one above 100 is never used).
+    Whatever the answer leaves out (no cap, no score without it) or gets wrong
+    (a score without the cap below the score or above 100), the job is never
+    lowered. The model's numbers stay on the job for the archive."""
     if _is_int(cap) and cap in _HARD_CAPS:
         j["cap"] = cap
     j["cap_refused"] = True
     SCORE_CHECKS["cap_refused"] += 1
     named = f"{kind} cap" + (f" {cap}" if _is_int(cap) else "")
-    without = min(uncapped, 100) if _is_int(uncapped) and uncapped >= 0 else None
+    if not _cap_raise_checked():
+        without = min(uncapped, 100) if _is_int(uncapped) and uncapped >= 0 else None
+    elif _is_int(uncapped) and 0 <= uncapped <= 100:
+        without = uncapped
+    else:
+        # A score without the cap above 100 is no score of the scale (one answer
+        # gave 103): it is never used, and the model's own score stays (2026-12-09).
+        without = None
+        if _is_int(uncapped) and uncapped > 100:
+            print(f"  [Scorer] the answer's score without the {named} is {uncapped}, above 100: not used: {title}")
     if without is not None and (not _is_int(score) or without > score):
         print(f"  [Scorer] {named} not applied ({why}): score {score} -> {without}: "
               f"{title} | {reason[:120]}")
@@ -1605,7 +2519,7 @@ def _check_cap(j: dict, score, reason: str, cap, kind=None, uncapped=None):
         j["cap_kind"] = kind
     if _is_int(uncapped):
         j["uncapped_score"] = uncapped
-    why = _cap_refused_why(j, kind)
+    why = _cap_refused_why(j, kind, reason)
     if why:
         return _refuse_cap(j, score, reason, cap, kind, uncapped, why, title)
     if _is_int(cap) and cap in _HARD_CAPS:
@@ -1638,12 +2552,33 @@ def _check_cap(j: dict, score, reason: str, cap, kind=None, uncapped=None):
     return score
 
 
+def _whole_score(value):
+    """The score of an answer entry as a whole number from 0 to 100, or None
+    when it is none: missing, null, true or false, a fraction, a list, text
+    that is no number."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, float) and value.is_integer():
+        value = int(value)
+    elif isinstance(value, str) and re.fullmatch(r"\s*\d{1,3}\s*", value):
+        value = int(value)
+    if not isinstance(value, int):
+        return None
+    return max(0, min(100, value))
+
+
 def _apply_scores(batch: list[dict], raw: str) -> set:
     """Parse a scoring response (structured output or legacy fenced JSON) and
     write score/reason/tailoring fields onto the batch in place. Returns the
     indexes the answer gave a verdict for; a job that is not among them got no
     answer (2026-12-01). An entry that cannot be read counts as missing, and
-    no longer costs the readable entries next to it."""
+    no longer costs the readable entries next to it.
+
+    2026-12-09: a verdict counts only when it repeats the key of the job at
+    its index (_job_keys). One with another job's key, a key of no job or no
+    key is not applied and is counted (key_mismatch); its job is then among
+    those the answer left out. Every route reads answers here: the direct
+    route, the batch route, halves, second questions and the fallback model."""
     raw = raw.strip()
     # Legacy fence-stripping kept as a harmless fallback
     if raw.startswith("```"):
@@ -1652,10 +2587,29 @@ def _apply_scores(batch: list[dict], raw: str) -> set:
             raw = raw[4:]
     data = json.loads(raw.strip())
     scores = data["scores"] if isinstance(data, dict) else data
+    keys = _job_keys(batch) if SCORE_KEYS else None
     answered: set = set()
     for item in scores:
         idx = item.get("index") if isinstance(item, dict) else None
         if not _is_int(idx) or not 0 <= idx < len(batch):
+            continue
+        if keys is not None:
+            given = _key_given(item.get("key"))
+            if given != keys[idx]:
+                SCORE_CHECKS["key_mismatch"] += 1
+                other = keys.index(given) if given in keys else None
+                whose = (f"the key of job {other} ({(batch[other].get('title') or '')[:50]})" if other is not None
+                         else "a key of no job in this request" if given else "no key")
+                print(f"  [Scorer] the verdict for job {idx} ({(batch[idx].get('title') or '')[:50]}) "
+                      f"carries {whose}: not applied, the job counts as left out")
+                continue
+        # A score that is no whole number stopped the run further on (a sum, a
+        # sort, a "%3d" in the log); a missing one counted as 0 and true as 1.
+        # Such an entry now counts as left out, so the job is asked again and
+        # then retried; 72.0 and "72" read as 72, and a score is held to 0..100
+        # (2026-12-04).
+        score = _whole_score(item.get("score"))
+        if score is None:
             continue
         j = batch[idx]
         reason = item.get("reason")
@@ -1665,7 +2619,7 @@ def _apply_scores(batch: list[dict], raw: str) -> set:
             reason = "(no reason given)"
         for key in ("cap", "_score_before_cap", "cap_kind", "uncapped_score", "cap_refused"):
             j.pop(key, None)                # a new verdict replaces an earlier one whole
-        j["score"] = _check_cap(j, item.get("score", 0), reason, item.get("cap"),
+        j["score"] = _check_cap(j, score, reason, item.get("cap"),
                                 item.get("cap_kind"), item.get("uncapped_score"))
         if j.get("cap_refused") and "_score_before_cap" in j:
             kind = "German" if j["cap_kind"] == "german" else j["cap_kind"]
@@ -1733,11 +2687,51 @@ def _cut_off(message) -> bool:
     return getattr(message, "stop_reason", None) == "max_tokens"
 
 
+def _refused(message) -> bool:
+    """The model declined to answer (2026-12-04): stop_reason "refusal", an
+    HTTP 200 whose content is empty or part of an answer that must not be
+    used. Both routes read it before anything else."""
+    return getattr(message, "stop_reason", None) == "refusal"
+
+
+def _refusal_why(model: str, message) -> str:
+    """What the log says about a refusal: the model and the category the API
+    names (cyber, bio, frontier_llm, general_harms), never the ad text."""
+    details = getattr(message, "stop_details", None)
+    category = details.get("category") if isinstance(details, dict) else getattr(details, "category", None)
+    return f"{model} declined to answer" + (f" ({category})" if category else "")
+
+
+def _fallback_model(model: str):
+    """The model a group is asked on once more after `model` declined it
+    (2026-12-04), or None when the fallback is switched off or is that model."""
+    return None if SCORER_FALLBACK_MODEL in ("off", model) else SCORER_FALLBACK_MODEL
+
+
+def _answer_text(message) -> str:
+    """The answer of a response: its text blocks, wherever they stand
+    (2026-12-04). On Claude Haiku 5.5 a response can begin with thinking blocks
+    (their text is left out unless asked for); a thinking block, redacted or
+    not, is never the answer. Raises ValueError when no text block came."""
+    parts = [b.text for b in (getattr(message, "content", None) or [])
+             if getattr(b, "type", "text") == "text" and isinstance(getattr(b, "text", None), str)]
+    if not parts:
+        raise ValueError("the answer has no text block")
+    return "".join(parts)
+
+
+# Counters for refusals in run_stats.jsonl (2026-12-04), kept with SCORE_CHECKS:
+#   refused   answers a model declined (stop_reason "refusal"), on either route
+#   fallback  groups asked again on SCORER_FALLBACK_MODEL after a refusal
+SCORE_CHECKS.update(refused=0, fallback=0)
+
+
 def _ask_once(batch: list[dict], model: str, cv_profile: str):
     """One request on the direct route. Returns (indexes answered, None), or
     (None, (kind, why)): kind "request" when the request itself failed (the
     service is down or refuses), "answer" when an answer came back but was cut
-    off, could not be read or named none of the jobs."""
+    off, could not be read or named none of the jobs, "refused" when the model
+    declined to answer (2026-12-04)."""
     try:
         prompt = _build_prompt(batch)
     except Exception as e:
@@ -1748,46 +2742,61 @@ def _ask_once(batch: list[dict], model: str, cv_profile: str):
             max_tokens=SCORE_MAX_TOKENS,
             system=_system_blocks(cv_profile),
             messages=[{"role": "user", "content": prompt}],
-            output_config=_OUTPUT_CONFIG,
+            output_config=_output_config(model),
             **_thinking_kwargs(model),
         )
     except Exception as e:
         return None, ("request", str(e))
     _record_usage(model, getattr(response, "usage", None))
+    if _refused(response):
+        SCORE_CHECKS["refused"] += 1
+        return None, ("refused", _refusal_why(model, response))
     if _cut_off(response):
         SCORE_CHECKS["cut_off"] += 1
         return None, ("answer", f"answer cut off at the limit of {SCORE_MAX_TOKENS} tokens")
     try:
-        text = next(b.text for b in response.content if getattr(b, "type", "text") == "text")
-        answered = _apply_scores(batch, text)
+        answered = _apply_scores(batch, _answer_text(response))
     except Exception as e:
         return None, ("answer", str(e) or type(e).__name__)
     if not answered:
         return None, ("answer", "the answer named none of the jobs")
+    for i in answered:
+        batch[i]["_scored_by"] = model      # the scored archive names the model of each verdict
     return answered, None
 
 
 def _score_group(batch: list[dict], model: str, cv_profile: str, depth: int = 0) -> None:
-    """Score one group on the direct route, in place. Two attempts, as before.
-    Then, when an answer came back but could not be used, each half is asked
-    for separately, so one long or broken answer cannot cost the whole group;
-    and the jobs a usable answer left out are asked for again. Both stop at
-    _SCORE_SPLIT_DEPTH and at the run's _EXTRA_ASKS_MAX. Whatever is still
-    without a verdict is marked by _finalize_scores."""
+    """Score one group on the direct route, in place. Two attempts, as before;
+    when the first was declined (a refusal), the second goes to the fallback
+    model (2026-12-04). Then, when an answer came back but could not be used,
+    each half is asked for separately, so one long or broken answer cannot
+    cost the whole group; and the jobs a usable answer left out are asked for
+    again. Both stop at _SCORE_SPLIT_DEPTH and at the run's _EXTRA_ASKS_MAX.
+    Whatever is still without a verdict is marked by _finalize_scores."""
     if not batch:
         return
     answered, answer_broke = None, False
+    asked = model
     for attempt in (1, 2):
         if depth:
             if SCORE_CHECKS["asked_again"] >= _EXTRA_ASKS_MAX:
                 return                      # score_jobs says so once, at the end
             SCORE_CHECKS["asked_again"] += 1
-        answered, failure = _ask_once(batch, model, cv_profile)
+        answered, failure = _ask_once(batch, asked, cv_profile)
         if answered is not None:
             break
         kind, why = failure
-        answer_broke = answer_broke or kind == "answer"
+        # A declined answer came back but cannot be used, like a broken one:
+        # it may lead to halves too, so one ad that both models decline costs
+        # at most one neighbour (2026-12-04). The fallback takes the place of
+        # the second attempt, so a group still makes two requests at most.
+        answer_broke = answer_broke or kind in ("answer", "refused")
         print(f"  [Scorer] batch failed (attempt {attempt}/2): {why}")
+        fallback = _fallback_model(asked) if kind == "refused" and attempt == 1 else None
+        if fallback:
+            SCORE_CHECKS["fallback"] += 1
+            print(f"  [Scorer] asking {fallback} once for these {len(batch)} jobs")
+            asked = fallback
         if attempt == 1:
             time.sleep(3)
     go_on = _reask_on() and depth < _SCORE_SPLIT_DEPTH
@@ -1837,7 +2846,7 @@ def _score_groups_via_batch_api(groups: list[tuple[list[dict], str, str]]) -> bo
                     "max_tokens": SCORE_MAX_TOKENS,
                     "system": _system_blocks(profile, long_ttl=True),
                     "messages": [{"role": "user", "content": prompt}],
-                    "output_config": _OUTPUT_CONFIG,
+                    "output_config": _output_config(model),
                     **_thinking_kwargs(model),
                 },
             })
@@ -1886,13 +2895,20 @@ def _score_groups_via_batch_api(groups: list[tuple[list[dict], str, str]]) -> bo
             try:
                 msg = result.result.message
                 _record_usage(model, getattr(msg, "usage", None), batched=True)
+                # A declined entry is scored directly like an errored one; if
+                # the model declines there too, the fallback model is asked
+                # (_score_group, 2026-12-04).
+                if _refused(msg):
+                    SCORE_CHECKS["refused"] += 1
+                    raise ValueError(_refusal_why(model, msg))
                 if _cut_off(msg):
                     SCORE_CHECKS["cut_off"] += 1
                     raise ValueError(f"answer cut off at the limit of {SCORE_MAX_TOKENS} tokens")
-                text = next(b.text for b in msg.content if b.type == "text")
-                answered = _apply_scores(grp, text)
+                answered = _apply_scores(grp, _answer_text(msg))
                 if not answered:
                     raise ValueError("the answer named none of the jobs")
+                for i in answered:
+                    grp[i]["_scored_by"] = model
             except Exception as e:
                 print(f"  [BatchAPI] parse failed for {result.custom_id}: {e}")
                 redo.append(gi)
@@ -1931,6 +2947,7 @@ def _score_groups_via_batch_api(groups: list[tuple[list[dict], str, str]]) -> bo
 
 def score_jobs(jobs: list[dict]) -> list[dict]:
     print(f"Scoring {len(jobs)} jobs...")
+    print(f"  Scoring model: {scoring_settings()}")
     for key in SCORE_CHECKS:
         SCORE_CHECKS[key] = 0
 

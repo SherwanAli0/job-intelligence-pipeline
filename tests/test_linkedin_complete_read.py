@@ -95,20 +95,34 @@ class TestThePauseComesBackDown:
 
 
 class TestTheJobTextsComeOneAtATime:
-    def test_the_lane_asks_for_one_at_a_time_with_its_own_pause(self, lane):
+    # Since 4 December 2026 the lane asks each job page once and waits out a
+    # refusal itself (`once`), and a job page waits at least as long as the
+    # read's search requests took on average (test_fixes_1204_linkedin.py).
+    # The switch off keeps what is asserted here first.
+    @pytest.mark.parametrize("share", ["off", ""])
+    def test_the_lane_asks_for_one_at_a_time_with_its_own_pause(self, lane, monkeypatch, share):
+        monkeypatch.setenv("JOBHUNTER_LINKEDIN_SHARE", share)
         l = lane(fake=FakeLinkedIn(Werkstudent__nrw=45))
         l.run()
-        assert l.describe_settings and all(kw == {"linkedin_workers": 1, "linkedin_pause": 4.0}
-                                           for kw in l.describe_settings)
+        assert l.describe_settings and all(
+            {k: v for k, v in kw.items() if k != "once"} == {"linkedin_workers": 1, "linkedin_pause": 4.0}
+            for kw in l.describe_settings)
+        assert all(("once" in kw) is (share != "off") for kw in l.describe_settings)
 
-    def test_after_a_refusal_the_texts_wait_as_long_as_the_pages(self, lane, monkeypatch):
+    @pytest.mark.parametrize("share", ["off", ""])
+    def test_after_a_refusal_the_texts_wait_as_long_as_the_pages(self, lane, monkeypatch, share):
+        monkeypatch.setenv("JOBHUNTER_LINKEDIN_SHARE", share)
         monkeypatch.setattr(scrapers, "_LI_PUBLISH_EVERY", 15)
         fake = FakeLinkedIn(Werkstudent__nrw=45)
         fake.answers[2] = (429, "")
         l = lane(fake=fake)
         l.run()
         pauses = [kw["linkedin_pause"] for kw in l.describe_settings]
-        assert pauses[0] == 6.0                                 # the first batch came after the refusal
+        if share == "off":
+            assert pauses[0] == 6.0                             # the first batch came after the refusal
+        else:       # no less: three search requests at the slowest pace with their wait, 12 + 60 / 3 s each
+            assert pauses[0] >= 6.0 and pauses[0] == pytest.approx(4 * (scrapers._LI_PACE_MAX + 60 / 3)
+                                                                   - (4.0 + 60 + 6.0))
 
     def test_the_texts_stop_when_the_lanes_time_is_up(self, lane, monkeypatch):
         l = lane(fake=FakeLinkedIn(Werkstudent__nrw=45))

@@ -87,7 +87,7 @@ class TestFullTimeThroughTheFilterChain:
         monkeypatch.setattr(main, "_ever_shown_keys", lambda: set())
         monkeypatch.setattr(main, "_fill_missing_bodies", lambda js: [])
         monkeypatch.setattr(main, "_skill_radar", lambda js: None)
-        monkeypatch.setattr(main, "_body_retry_ids", lambda: set())
+        monkeypatch.setattr(main, "_body_retry_ids", lambda reads=None: set())
         monkeypatch.setattr(config, "is_catchup", lambda today=None: False)
         return {j["id"] for j in main.node_filter({"seen": {}, "all_jobs": jobs})["new_jobs"]}
 
@@ -124,7 +124,7 @@ class TestFullTimeThroughTheFilterChain:
         monkeypatch.setattr(main, "_ever_shown_keys", lambda: set())
         monkeypatch.setattr(main, "_fill_missing_bodies", lambda js: [])
         monkeypatch.setattr(main, "_skill_radar", lambda js: None)
-        monkeypatch.setattr(main, "_body_retry_ids", lambda: set())
+        monkeypatch.setattr(main, "_body_retry_ids", lambda reads=None: set())
         monkeypatch.setattr(config, "is_catchup", lambda today=None: False)
         out = main.node_filter({"seen": {}, "all_jobs": [_j(id="a"), _j("Working Student Data", id="b")]})
         forms = {j["id"]: j["_form"] for j in out["new_jobs"]}

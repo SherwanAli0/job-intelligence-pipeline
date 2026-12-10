@@ -77,7 +77,9 @@ SCRAPER_TIMEOUT_SECONDS = int(os.environ.get("JOBHUNTER_SCRAPER_TIMEOUT", "600")
 _BACKGROUND_SCRAPERS = {"scrape_jobspy", "scrape_web_search",
                         # 2026-11-17: LinkedIn has its own paced lane, and python-jobspy
                         # then runs for Indeed alone (see scrape_linkedin).
-                        "scrape_indeed", "scrape_linkedin"}
+                        "scrape_indeed", "scrape_linkedin",
+                        # 2026-12-04: each web-search request takes a minute or more.
+                        "scrape_claude_web_search"}
 
 # How long to wait for a background source once everything else is done. They
 # have already had the full sequential scrape to work in, so this is a final
@@ -123,9 +125,12 @@ _JOBSPY_PARTIAL: list = []
 _LI_GUEST_PARTIAL: list = []
 # The same for the paced LinkedIn lane (scrape_linkedin).
 _LI_SWEEP_PARTIAL: list = []
+# ...and for the web search (web_search.py, 2026-12-04): its rows are paid for.
+_WEB_SEARCH_PARTIAL: list = []
 _PARTIAL_BUFFERS = {"scrape_jobspy": _JOBSPY_PARTIAL, "scrape_indeed": _JOBSPY_PARTIAL,
                     "scrape_linkedin_guest": _LI_GUEST_PARTIAL,
-                    "scrape_linkedin": _LI_SWEEP_PARTIAL}
+                    "scrape_linkedin": _LI_SWEEP_PARTIAL,
+                    "scrape_claude_web_search": _WEB_SEARCH_PARTIAL}
 # Scrapers whose unfinished result was taken as it stood. A scraper that
 # keeps a record of what it read to the end (scrape_linkedin, sweep.py) must
 # not write that record once it is in here: what it reads after the snapshot
@@ -372,6 +377,154 @@ def body_fetch_report(top: int = 8) -> str:
     return "; ".join(r for _, r in rows[:top])
 
 
+# -- Refusals in this run (2026-12-09) ----------------------------------------------
+# The owner's rule: a site that refuses is waited out or left alone, never asked
+# again at once. From 4 to 9 December the Workday reader asked an employer's next
+# single ad 0.15 s after a refusal (10,459 refused single-ad requests in 62 runs),
+# and the later text fetch (main._fill_missing_bodies) asked a refused page again
+# 2 s later, also on hosts that had refused earlier in the run. A host that
+# answers 429, 451 or 503 (LinkedIn also 403 and 999, as in its lane) is now noted
+# for the run: the Workday reader asks none of that employer's single ads again
+# (_wd_refuse) and the later text fetch asks that host nothing more, nor a host
+# the Workday reader found refusing. Their rows go on without text to the retry
+# path, which keeps their count (main._body_retry_update). Nothing waits in a
+# loop and nothing is asked faster to make up for it.
+# JOBHUNTER_REFUSALS_LEFT_ALONE=off restores the old behaviour.
+_REFUSALS = (429, 451, 503)
+_TEXT_REFUSED: set = set()          # hosts that refused the later text fetch in this run
+_TEXT_ASKING = threading.local()    # .on while a worker of the later text fetch asks one page
+
+
+def refusals_left_alone() -> bool:
+    return os.environ.get("JOBHUNTER_REFUSALS_LEFT_ALONE", "on").strip().lower() != "off"
+
+
+def _url_host(url: str) -> str:
+    return urllib.parse.urlsplit(url or "").netloc.lower()
+
+
+def _is_refusal(url: str, status) -> bool:
+    return status in _REFUSALS or (status in _LI_REFUSED and "linkedin.com" in _url_host(url))
+
+
+def _text_refuse(url: str) -> None:
+    with _BODY_LOCK:
+        _TEXT_REFUSED.add(_url_host(url))
+
+
+def _text_refused(url: str) -> bool:
+    """Has the host of `url` refused in this run: the later text fetch, or the Workday reader?"""
+    host = _url_host(url)
+    with _BODY_LOCK:
+        if host in _TEXT_REFUSED:
+            return True
+    return _wd_refused_run(host)
+
+
+def refused_hosts() -> set:
+    """The hosts that refused in this run (main._body_retry_update: their ads were not asked)."""
+    with _BODY_LOCK:
+        hosts = set(_TEXT_REFUSED)
+    with _WD_STATS_LOCK:
+        return hosts | _WD_REFUSED_RUN
+
+
+# -- What a page fetch was answered, and a second ask after a refusal (2026-12-09, follow-up) --
+# Every caller of _fetch_full_description outside the later text fetch (JobSpy's
+# Indeed pages, the Brave and DuckDuckGo page reads, the web search's page reads,
+# the LinkedIn guest search) still asked a refused page again two seconds later.
+# A refused page (429, 451, 503; LinkedIn also 403 and 999) is now not asked again
+# at once by any caller: its row goes on without the text, the later text fetch
+# asks it again under its own rules, and a row still without text is kept for the
+# next runs (main._body_retry_rows). A 500, 502 or 504 keeps its one paced second
+# ask: it is no refusal. What the last request of a fetch was answered is kept for
+# the caller on its own thread, and the later text fetch sets how many requests a
+# page may still take (_ask_take). JOBHUNTER_REFUSED_PAGE_LATER=off asks a refused
+# page again after two seconds, as before; JOBHUNTER_REFUSALS_LEFT_ALONE=off turns
+# this off with the rest.
+_PAGE_ANSWER = threading.local()    # .refused, .retry_after, .requests of this thread's last page fetch
+
+
+def refused_page_later() -> bool:
+    return (refusals_left_alone()
+            and os.environ.get("JOBHUNTER_REFUSED_PAGE_LATER", "on").strip().lower() != "off")
+
+
+def _answer_reset() -> None:
+    _PAGE_ANSWER.refused, _PAGE_ANSWER.retry_after, _PAGE_ANSWER.requests = False, None, 0
+    _PAGE_ANSWER.status, _PAGE_ANSWER.statuses = None, []
+
+
+def _ask_take() -> bool:
+    """May this page fetch send one more request? Counts it. Only the later text
+    fetch sets a limit (_TEXT_ASKING.left): a page is never asked more often than
+    the fetch of before asked it."""
+    left = getattr(_TEXT_ASKING, "left", None)
+    if left is not None:
+        if left <= 0:
+            return False
+        _TEXT_ASKING.left = left - 1
+    _PAGE_ANSWER.requests = (getattr(_PAGE_ANSWER, "requests", 0) or 0) + 1
+    return True
+
+
+def _ask_left() -> bool:
+    """Has this page fetch a request left (without taking it)?"""
+    left = getattr(_TEXT_ASKING, "left", None)
+    return left is None or left > 0
+
+
+def _host_quiet() -> bool:
+    """Has the later text fetch's host stayed without a refusal since this ask
+    began? Always yes outside the later text fetch."""
+    quiet = getattr(_TEXT_ASKING, "quiet", None)
+    try:
+        return True if quiet is None else bool(quiet())
+    except Exception:
+        return False
+
+
+def _retry_after(r):
+    """The seconds a Retry-After header asks for (a number or an HTTP date), or None."""
+    try:
+        raw = (getattr(r, "headers", None) or {}).get("Retry-After")
+    except Exception:
+        return None
+    if raw is None or str(raw).strip() == "":
+        return None
+    try:
+        return max(0.0, float(str(raw).strip()))
+    except ValueError:
+        pass
+    try:
+        from datetime import datetime, timezone
+        from email.utils import parsedate_to_datetime
+        when = parsedate_to_datetime(str(raw).strip())
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=timezone.utc)
+        return max(0.0, (when - datetime.now(timezone.utc)).total_seconds())
+    except Exception:
+        return None
+
+
+def _answer_note(url: str, r) -> None:
+    """Keep what this request was answered, for the caller of the page fetch."""
+    status = getattr(r, "status_code", None)
+    refused = _is_refusal(url, status)
+    _PAGE_ANSWER.status = status
+    _PAGE_ANSWER.refused = refused
+    _PAGE_ANSWER.retry_after = _retry_after(r) if refused else None
+    _answer_step(status)
+
+
+def _answer_step(outcome) -> None:
+    """One more outcome of this page fetch, in turn: a status, "error" or "robots"."""
+    steps = getattr(_PAGE_ANSWER, "statuses", None)
+    if steps is None:
+        steps = _PAGE_ANSWER.statuses = []
+    steps.append(outcome)
+
+
 # -- Boards that were read as a whole (2026-11-17) -------------------------------
 # Greenhouse, Lever, Ashby, Personio, Recruitee, Workable, Teamtailor and
 # Breezy hand over a company's whole list of open jobs in one answer. A job this run sees for the first time on
@@ -517,21 +670,39 @@ _LINKEDIN_SLOW_LANE_WORKERS = 2   # LinkedIn drops concurrent description fetche
 def _enrich_jobspy_descriptions(jobs: list[dict], quiet: bool = False,
                                 screen_titles: bool = True, stats: list | None = None,
                                 linkedin_workers: int | None = None,
-                                linkedin_pause: float = 0.5) -> None:
+                                linkedin_pause: float = 0.5, once: list | None = None,
+                                leave_refused: bool | None = None) -> None:
     """Fill in descriptions for title-plausible jobs. Mutates in place.
 
     A quiet call adds [fetched, needed, skipped on title] to `stats`, or to
     the JobSpy counters when no list is given.
 
     `linkedin_workers` and `linkedin_pause` set LinkedIn's slow lane for one
-    call: the LinkedIn lane fetches one at a time with its own pause.
+    call: the LinkedIn lane fetches one at a time with its own pause. With
+    `once` a LinkedIn page is asked one time and the status of its answer is
+    appended (2026-12-04): the lane waits out a refusal as it does for a
+    search page, instead of asking again one and two seconds later.
 
     `screen_titles=False` is for main._fill_missing_bodies: its candidates have
     already passed the employment-form filter, so a seniority word in the
     title ("Intern - Office of the Chief Data Officer", "Praktikum Expert
     Systems") is no reason to skip the fetch - skipping there meant the ad
-    could only ever fail the language test."""
+    could only ever fail the language test.
+
+    `leave_refused` (2026-12-09), by default on for that call, the later text
+    fetch of a run: a refused page is not asked again at once, and a host that
+    refused in this run (here, or the Workday reader) is asked nothing more; see
+    "Refusals in this run" above. The call starts the run's record afresh.
+    Since the follow-up of 9 December such a host is waited out instead
+    (_text_fetch_waiting, JOBHUNTER_TEXT_FETCH_WAIT); a Workday employer that
+    refused the reader is still asked nothing."""
     from filters import title_is_worth_fetching
+
+    leave = ((not screen_titles) if leave_refused is None else bool(leave_refused)) and refusals_left_alone()
+    wait_out = leave and once is None and text_fetch_waits()
+    if leave:
+        with _BODY_LOCK:
+            _TEXT_REFUSED.clear()
 
     need, skipped_title, already = [], 0, 0
     for j in jobs:
@@ -548,18 +719,38 @@ def _enrich_jobspy_descriptions(jobs: list[dict], quiet: bool = False,
         truncated = len(need) - _JOBSPY_DESC_CAP
         need = need[:_JOBSPY_DESC_CAP]
 
+    def _ask(u: str) -> str:
+        if not leave:
+            return _fetch_full_description(u)
+        if _text_refused(u):
+            _body_note(u, "refused earlier in this run")
+            return ""
+        _TEXT_ASKING.on = True
+        try:
+            return _fetch_full_description(u)
+        finally:
+            _TEXT_ASKING.on = False
+
     def _fetch(j):
         url = j.get("url", "")
-        text = _fetch_full_description(url)
-        if not text and "linkedin.com" in url:
+        if once is not None and "linkedin.com" in url:
+            text = _fetch_full_description(url, once=once)
+            if len(text) > len(j.get("description") or ""):
+                j["description"] = text[:5000]
+            return [j] if text else []
+        _answer_reset()
+        text = _ask(url)
+        refused = bool(getattr(_PAGE_ANSWER, "refused", False)) and refused_page_later()
+        if not text and "linkedin.com" in url and not (leave and _text_refused(url)) and not refused:
             # LinkedIn softly throttles bursts by serving empty pages rather
-            # than a status code. One paced retry recovers most of them.
+            # than a status code. One paced retry recovers most of them. Never
+            # after a refusal (2026-12-09; for every caller since its follow-up).
             time.sleep(1.0)
-            text = _fetch_full_description(url)
+            text = _ask(url)
         # The employer's own page, when the aggregator page gave nothing.
         direct = j.get("apply_url") or ""
         if not text and direct.startswith("http") and direct != url:
-            text = _fetch_full_description(direct)
+            text = _ask(direct)
         if len(text) > len(j.get("description") or ""):
             j["description"] = text[:5000]
         return [j] if text else []
@@ -570,11 +761,14 @@ def _enrich_jobspy_descriptions(jobs: list[dict], quiet: bool = False,
     li = [j for j in need if "linkedin.com" in (j.get("url") or "")]
     other = [j for j in need if j not in li]
     fetched = []
-    if other:
+    if wait_out:
+        fetched = _text_fetch_waiting(need)
+    if other and not wait_out:
         fetched += _parallel_collect(other, _fetch, "desc")
-    if li:
+    if li and not wait_out:
         def _fetch_paced(j):
-            time.sleep(linkedin_pause)
+            if not (leave and _text_refused(j.get("url") or "")):    # no pause for a page not asked
+                time.sleep(linkedin_pause)
             return _fetch(j)
         fetched += _parallel_collect(li, _fetch_paced, "desc-linkedin",
                                      workers=linkedin_workers or _LINKEDIN_SLOW_LANE_WORKERS)
@@ -587,6 +781,424 @@ def _enrich_jobspy_descriptions(jobs: list[dict], quiet: bool = False,
     print(f"  [JobSpy] descriptions: {len(fetched)}/{len(need)} fetched "
           f"({skipped_title} skipped on title, {already} already had one"
           + (f", {truncated} over the {_JOBSPY_DESC_CAP} cap" if truncated else "") + ")")
+
+
+# -- The later text fetch waits a refusing host out (2026-12-09, follow-up) ----------------------
+# Left alone for the run after its first refusal (above), a host had none of its
+# other pages asked in the later text fetch: on the task logs of 4 to 9 December
+# about 197 of the 258 LinkedIn pages LinkedIn answered there came after the first
+# refusal of their run. Those ads waited as ids for a source to list them again,
+# which LinkedIn ads rarely do. The owner's rule lets a refusing site be waited out,
+# so the text fetch now does that: after a host's first, second and third refusal it
+# asks that host nothing for 60, 120 and 240 seconds (the LinkedIn lane's waits,
+# _LI_WAITS; a longer Retry-After counts, up to 240), the refused page goes to the
+# end of that host's queue, and the pages of other hosts go on meanwhile. The
+# host's fourth refusal, the waiting budget used up, or a Retry-After longer than
+# 240 seconds or than the time left (2026-12-10) leaves it alone for the run,
+# as does a Workday employer that refused the reader in this run (its ads come back
+# with the next list). LinkedIn pages are asked one at a time at the lane's pace: its
+# pace at the end of the lane in this run, slower after a refusal and back down
+# after _LI_EASE_AFTER answers, as in the lane, never under _LI_PACE. A Workday
+# host, and any host once it has refused in the run, is asked one page at a time
+# (2026-12-10: rows without text are kept and asked between the Workday reader's
+# runs). No page is
+# asked more often than the fetch of before asked it (a refused page again two
+# seconds later, a LinkedIn page again a second after an empty answer): twice at
+# most, a second ask is one request and so is every LinkedIn ask, a page that
+# fetch never asked again (a 451 outside LinkedIn) is not asked again, a 500's
+# second ask two seconds later is not made once its host has refused meanwhile,
+# and the employer's own page is asked only where that fetch would have gone on
+# to it (_text_old_done). The rows still without a text are kept for the next
+# runs (main._body_retry_rows).
+# The budget: _TEXT_WAIT_SECONDS of waiting with nothing else to ask lets one host
+# wait out all three pauses (60 + 120 + 240 s) and one more host its first, and
+# _TEXT_FETCH_SECONDS holds the whole text fetch, LinkedIn's pace included; pages
+# not asked by then wait for the next run. The runs of 4 to 9 December took 43
+# minutes at most, 40 of them the LinkedIn lane and about two the filters with the
+# text fetch, so a run still ends within about an hour, an hour before the next
+# two-hourly slot. JOBHUNTER_TEXT_FETCH_WAIT=off leaves a host alone after its first
+# refusal, as on 9 December; JOBHUNTER_TEXT_WAIT_SECONDS and
+# JOBHUNTER_TEXT_FETCH_SECONDS set the two limits.
+_TEXT_LEFT_AFTER = 4          # the refusal in a run that leaves a host alone for the rest of it
+_TEXT_WAIT_MAX = 240          # a longer Retry-After counts, up to this; above it the host is left alone
+_TEXT_WD_GAP = 0.3            # between two pages of a Workday host, as the Workday reader pauses between list pages
+_TEXT_WAIT_SECONDS = 480      # waiting with nothing else to ask, in one text fetch
+_TEXT_FETCH_SECONDS = 900     # the whole text fetch, LinkedIn's pace and the waits included
+_TEXT_CALLS = 2               # asks of one page in a run: the first, and one more
+TEXT_FETCH_REPORT: dict = {}  # what the last text fetch waited for and left (run statistics)
+
+
+def text_fetch_waits() -> bool:
+    return (refusals_left_alone()
+            and os.environ.get("JOBHUNTER_TEXT_FETCH_WAIT", "on").strip().lower() != "off")
+
+
+def _seconds_setting(name: str, default: float) -> float:
+    raw = os.environ.get(name, "").strip()
+    try:
+        return max(0.0, float(raw)) if raw else float(default)
+    except ValueError:
+        return float(default)
+
+
+class _TextClock:
+    """The text fetch's clock: monotonic time, plus the part of a wait that a
+    sleep did not take (a test's sleep returns at once), so that a wait counts
+    as passed once it has been slept."""
+
+    def __init__(self):
+        self.extra = 0.0
+
+    def now(self) -> float:
+        return time.monotonic() + self.extra
+
+    def sleep(self, seconds: float) -> None:
+        if seconds <= 0:
+            return
+        t0 = time.monotonic()
+        time.sleep(seconds)
+        short = seconds - (time.monotonic() - t0)
+        if short > 0:
+            self.extra += short
+
+
+def _text_linkedin_pace() -> float:
+    """The LinkedIn lane's pace at its end in this run, never under _LI_PACE; the
+    slowest pace when the lane has not said (it did not run, or still runs)."""
+    slowest = max(_LI_PACE, _LI_PACE_MAX)
+    try:
+        pace = float(LINKEDIN_REPORT.get("pace_end"))
+    except (TypeError, ValueError):
+        return slowest
+    return min(max(pace, _LI_PACE), slowest)
+
+
+def _text_wait(refusals: int, retry_after=None) -> float:
+    """The pause after a host's n-th refusal: the LinkedIn lane's wait, or a
+    longer Retry-After, never over _TEXT_WAIT_MAX (a host that asks for more
+    is left alone for the run, 2026-12-10)."""
+    base = float(_LI_WAITS[max(1, min(refusals, len(_LI_WAITS))) - 1])
+    try:
+        asked = float(retry_after) if retry_after is not None else 0.0
+    except (TypeError, ValueError):
+        asked = 0.0
+    return min(float(_TEXT_WAIT_MAX), max(base, asked))
+
+
+def _text_most(url: str) -> int:
+    """The requests the text fetch of before could send for one page in a run."""
+    if "linkedin.com" in _url_host(url):
+        return 4          # the page and its 2 s second ask, twice (the ask a second after an empty page)
+    if _SR_URL_RE.search(url or "") or re.search(r"xing\.com/jobs/", url or ""):
+        return 3          # the API or XING request, then the page and its 2 s second ask
+    return 2              # the page and its 2 s second ask
+
+
+_OLD_SECOND_ASK = (429, 500, 502, 503, 504)     # the fetch of before asked these again 2 s later
+
+
+def _text_old_done(url: str, steps: list) -> bool:
+    """Had the fetch of before sent this page every request it would have sent,
+    given these answers in turn (none with a text)? Only then did it go on to
+    the employer's own page; the later text fetch does no sooner, so that page
+    is never asked where the fetch of before would not have asked it."""
+    a = list(steps or ())
+    if "linkedin.com" in _url_host(url):
+        k = 2 if a and a[0] in _OLD_SECOND_ASK else 1       # the page, its 2 s second ask
+        if len(a) < k + 1:
+            return False
+        return len(a) >= k + 1 + (1 if a[k] in _OLD_SECOND_ASK else 0)   # the ask a second later, its 2 s ask
+    if re.search(r"xing\.com/jobs/", url or ""):
+        if len(a) < 2:
+            return False
+        return len(a) >= 2 + (1 if a[1] in _OLD_SECOND_ASK else 0)      # XING's request, the page, its 2 s ask
+    if not a:
+        return False
+    return len(a) >= 1 + (1 if a[0] in _OLD_SECOND_ASK else 0)          # the page, its 2 s ask
+
+
+def _text_ask(url: str, left: int, again: bool = False, quiet=None) -> tuple[str, dict]:
+    """One ask of the later text fetch, on the worker's own thread: the text, and
+    what the site answered (a refusal, its Retry-After, the requests sent). On a
+    page's second ask a SmartRecruiters API that gave nothing is not asked again.
+    `quiet()` says whether the page's host has refused since this ask began: a
+    500's second ask two seconds later is not made once it has."""
+    _answer_reset()
+    _TEXT_ASKING.on, _TEXT_ASKING.left, _TEXT_ASKING.again = "wait", left, again
+    _TEXT_ASKING.quiet = quiet
+    try:
+        text = _fetch_full_description(url) or ""
+    except Exception:
+        text = ""
+    finally:
+        _TEXT_ASKING.on, _TEXT_ASKING.left, _TEXT_ASKING.again = False, None, False
+        _TEXT_ASKING.quiet = None
+    return text, {"refused": bool(getattr(_PAGE_ANSWER, "refused", False)),
+                  "status": getattr(_PAGE_ANSWER, "status", None),
+                  "statuses": list(getattr(_PAGE_ANSWER, "statuses", None) or []),
+                  "retry_after": getattr(_PAGE_ANSWER, "retry_after", None),
+                  "requests": int(getattr(_PAGE_ANSWER, "requests", 0) or 0)}
+
+
+def _text_fetch_waiting(need: list[dict]) -> list[dict]:
+    """The later text fetch with refusing hosts waited out (see above). Fills in
+    the description of each row that gets a text and marks each row
+    `_text_unasked` when no request for it was answered other than with a
+    refusal (main._body_retry_update then keeps its count). Returns the rows
+    that got a text."""
+    from collections import deque
+    from concurrent.futures import FIRST_COMPLETED
+    from concurrent.futures import wait as _wait_for
+
+    clock = _TextClock()
+    begun = clock.now()
+    limit = _seconds_setting("JOBHUNTER_TEXT_FETCH_SECONDS", _TEXT_FETCH_SECONDS)
+    deadline = begun + limit
+    budget = _seconds_setting("JOBHUNTER_TEXT_WAIT_SECONDS", _TEXT_WAIT_SECONDS)
+    workers = max(1, int(SCRAPE_WORKERS))
+    pace, clean = [_text_linkedin_pace()], [0]
+    hosts: dict = {}
+    report = {"pages": len(need), "waits": 0, "waited_s": 0, "left_alone": {}, "time_left": 0,
+              "linkedin_pace": round(pace[0], 1)}
+    TEXT_FETCH_REPORT.clear()
+
+    def host_of(url: str) -> dict:
+        name = _url_host(url)
+        # Every LinkedIn host name shares one entry (2026-12-10): one LinkedIn page
+        # at a time at one pace, whichever name its link carries.
+        key = "linkedin.com" if "linkedin.com" in name else name
+        h = hosts.get(key)
+        if h is None:
+            li = key == "linkedin.com"
+            h = hosts[key] = {"name": name, "names": {name}, "queue": deque(), "busy": 0, "refusals": 0,
+                              "epoch": 0, "until": begun, "next": begun + (pace[0] if li else 0.0),
+                              "left": "", "li": li, "wd": name.endswith("myworkdayjobs.com"),
+                              "started": float("-inf")}
+            if _wd_refused_run(name):
+                h["left"] = report["left_alone"][name] = "it refused the Workday reader in this run"
+        else:
+            h["names"].add(name)
+        return h
+
+    def onward(item: dict) -> None:
+        """On from the page just ended to the employer's own page, but only where
+        the fetch of before would have gone on (_text_old_done); else the row
+        waits for the next run."""
+        url = item["urls"][item["at"]]
+        item["at"] += 1
+        if item["at"] < len(item["urls"]) and not _text_old_done(url, item["steps"].get(url)):
+            item["at"] = len(item["urls"])
+
+    def place(item: dict) -> None:
+        """Queue the row at the host of its next page; a row with no page left is done."""
+        while item["at"] < len(item["urls"]):
+            url = item["urls"][item["at"]]
+            h = host_of(url)
+            if not h["left"]:
+                h["queue"].append(item)
+                return
+            _body_note(url, "refused earlier in this run")
+            onward(item)
+
+    def leave(h: dict, why: str) -> None:
+        """Ask the host nothing more in this run; its queued rows go on to their next page."""
+        h["left"] = report["left_alone"][h["name"]] = why
+        with _BODY_LOCK:
+            _TEXT_REFUSED.update(h["names"])
+        queued = list(h["queue"])
+        h["queue"].clear()
+        for item in queued:
+            _body_note(item["urls"][item["at"]], "refused earlier in this run")
+            onward(item)
+            place(item)
+        print(f"  [Body fetch] {h['name']}: nothing more asked of it in this run ({why})")
+
+    def eased() -> None:
+        clean[0] += 1
+        if pace[0] > _LI_PACE and clean[0] >= _LI_EASE_AFTER:
+            pace[0], clean[0] = max(_LI_PACE, pace[0] / _LI_SLOWER), 0
+
+    def refused(h: dict, now: float, retry_after) -> None:
+        h["refusals"] += 1
+        h["epoch"] += 1
+        if h["li"]:
+            pace[0], clean[0] = min(pace[0] * _LI_SLOWER, max(_LI_PACE, _LI_PACE_MAX)), 0
+        if h["refusals"] >= _TEXT_LEFT_AFTER:
+            leave(h, f"it refused {h['refusals']} times")
+            return
+        # A host that asks for a longer wait than this run gives (2026-12-10):
+        # asked again after 240 s it would be asked before it said it may be.
+        asked = retry_after if isinstance(retry_after, (int, float)) else None
+        if asked is not None and (asked > _TEXT_WAIT_MAX or now + asked > deadline):
+            leave(h, f"it asked to be left alone for {asked:.0f}s, longer than this run waits")
+            return
+        wait = _text_wait(h["refusals"], retry_after)
+        h["until"] = max(h["until"], now + wait)
+        report["waits"] += 1
+        print(f"  [Body fetch] {h['name']} refused: nothing asked of it for {wait:.0f}s, "
+              f"the refused page waits at the end of its queue")
+
+    def can_ask(item: dict, url: str) -> bool:
+        return item["calls"][url] < _TEXT_CALLS and item["made"][url] < _text_most(url)
+
+    def slots(h: dict) -> int:
+        """Pages of one host at a time: one for LinkedIn, and since 2026-12-10 one for
+        a Workday host (its kept rows are asked between the reader's runs) and for a
+        host that has refused in this run; the full pool for the others, as before."""
+        return 1 if h["li"] or h["wd"] or h["refusals"] else workers
+
+    def pick(now: float):
+        ready = [h for h in hosts.values()
+                 if h["queue"] and not h["left"] and now >= h["until"] and now >= h["next"]
+                 and h["busy"] < slots(h)]
+        return min(ready, key=lambda h: (h["busy"], h["started"])) if ready else None
+
+    def start(h: dict, now: float) -> tuple:
+        item = h["queue"].popleft()
+        url = item["urls"][item["at"]]
+        item["calls"][url] += 1
+        h["busy"] += 1
+        h["started"] = now
+        left = _text_most(url) - item["made"][url]
+        if h["li"]:
+            h["next"] = float("inf")                  # one LinkedIn page at a time
+        if h["li"] or item["calls"][url] > 1:
+            left = min(left, 1)                       # every LinkedIn request at the pace; a second ask one request
+        return item, url, (left, item["calls"][url] > 1), h["epoch"]
+
+    def finish(h: dict, item: dict, url: str, epoch: int, text: str, info: dict) -> None:
+        now = clock.now()
+        h["busy"] -= 1
+        item["made"][url] += max(1, int(info.get("requests") or 0))
+        # What the page was answered, in turn (a page fetch that keeps no record
+        # counts as one answer that is no refusal).
+        item["steps"].setdefault(url, []).extend(
+            info.get("statuses") or ([] if info.get("requests") else ["error"]))
+        if h["li"]:
+            h["next"] = now + pace[0]
+        elif h["wd"]:
+            h["next"] = now + _TEXT_WD_GAP           # 2026-12-10: not back to back
+        j = item["job"]
+        if text:
+            item["answered"] = item["got"] = True
+            if len(text) > len(j.get("description") or ""):
+                j["description"] = text[:5000]
+            if h["li"]:
+                eased()
+            return
+        if info.get("refused"):
+            if epoch == h["epoch"]:                   # not one already on its way when the host last refused
+                refused(h, now, info.get("retry_after"))
+            # Asked again only where the fetch of before asked again (a 429 or
+            # 503 two seconds later, a LinkedIn page a second later): a 451
+            # elsewhere waits for the next run.
+            again = h["li"] or info.get("status") in (429, 503)
+            if again and not h["left"] and can_ask(item, url):
+                h["queue"].append(item)               # the end of that host's queue, after the pause
+                return
+        else:
+            item["answered"] = True
+            if h["li"]:
+                eased()
+                if can_ask(item, url):
+                    h["queue"].append(item)           # an empty LinkedIn page: once more, at the pace
+                    return
+        onward(item)                                  # the employer's own page, when there is one
+        place(item)
+
+    items = []
+    for j in need:
+        url = j.get("url") or ""
+        urls = [url]
+        direct = j.get("apply_url") or ""
+        if direct.startswith("http") and direct != url:
+            urls.append(direct)
+        item = {"job": j, "urls": urls, "at": 0, "calls": Counter(), "made": Counter(), "steps": {},
+                "answered": False, "got": False}
+        items.append(item)
+        place(item)
+
+    pool = ThreadPoolExecutor(max_workers=workers) if workers > 1 else None
+    on_way: dict = {}
+    waited = 0.0
+    try:
+        while True:
+            now = clock.now()
+            started = False
+            while now < deadline and len(on_way) < workers:
+                h = pick(now)
+                if h is None:
+                    break
+                item, url, (left, again), epoch = start(h, now)
+                started = True
+                quiet = (lambda h=h, epoch=epoch: h["epoch"] == epoch)
+                if pool is None:
+                    finish(h, item, url, epoch, *_text_ask(url, left, again, quiet))
+                    now = clock.now()
+                else:
+                    on_way[pool.submit(_text_ask, url, left, again, quiet)] = (h, item, url, epoch)
+            if on_way:
+                # Until one comes back, or until a waiting host may be asked again
+                # while a worker is free.
+                timeout = None
+                if len(on_way) < workers and now < deadline:
+                    pending = [h for h in hosts.values() if h["queue"] and not h["left"]]
+                    soon = min((max(h["until"], h["next"]) for h in pending), default=None)
+                    timeout = None if soon is None else min(max(0.05, soon - now), 60.0)
+                done, _ = _wait_for(list(on_way), timeout=timeout, return_when=FIRST_COMPLETED)
+                for fut in done:
+                    h, item, url, epoch = on_way.pop(fut)
+                    try:
+                        text, info = fut.result()
+                    except Exception:
+                        text, info = "", {"refused": False, "retry_after": None, "requests": 1}
+                    finish(h, item, url, epoch, text, info)
+                continue
+            if started:
+                continue
+            pending = [h for h in hosts.values() if h["queue"] and not h["left"]]
+            if not pending or now >= deadline:
+                break
+            first = min(pending, key=lambda h: max(h["until"], h["next"]))
+            delay = max(0.01, max(first["until"], first["next"]) - now)
+            if now + delay > deadline:
+                break
+            paused = max(0.0, min(delay, first["until"] - now))
+            if paused > 0 and waited + paused > budget:
+                for h in pending:
+                    if h["until"] > now:
+                        leave(h, "the waiting budget of the text fetch was used up")
+                continue
+            clock.sleep(delay)
+            waited += paused
+    except Exception as e:
+        # Never a run lost to this step: what has no text yet waits for the next run.
+        print(f"  [Body fetch] the text fetch stopped early ({type(e).__name__}); "
+              "the pages not read wait for the next run")
+    finally:
+        if pool is not None:
+            pool.shutdown(wait=True, cancel_futures=True)
+
+    for h in hosts.values():
+        for item in h["queue"]:
+            _body_note(item["urls"][item["at"]], "time limit of the text fetch")
+            report["time_left"] += 1
+        h["queue"].clear()
+    got = []
+    for item in items:
+        item["job"]["_text_unasked"] = not item["answered"]
+        if item["got"]:
+            got.append(item["job"])
+    report["waited_s"] = round(waited)
+    report["seconds"] = round(clock.now() - begun)
+    TEXT_FETCH_REPORT.update(report)
+    if report["waits"] or report["left_alone"] or report["time_left"]:
+        print(f"  [Body fetch] refusals waited out: {report['waits']} pauses ({report['waited_s']}s with "
+              f"nothing else to ask); left alone for the run: "
+              + (", ".join(f"{name} ({why})" for name, why in report["left_alone"].items()) or "none")
+              + (f"; {report['time_left']} pages not asked in the text fetch's {limit:.0f}s"
+                 if report["time_left"] else ""))
+    return got
 
 
 def _cell(value) -> str:
@@ -1671,7 +2283,11 @@ def _scrape_workday_tenant(tenant: str, site: str, company_name: str) -> list[di
                     title = item.get("title", "")
                     location = item.get("locationsText", "Germany")
                     path = item.get("externalPath", "")
-                    job_url = f"https://{tenant}.{dc}.myworkdayjobs.com/{site}/job/{path}" if path else ""
+                    # externalPath starts with /job/: the link had it twice
+                    # ("/{site}/job//job/...") until 2026-12-09 (_wd_job_link).
+                    host = f"{tenant}.{dc}.myworkdayjobs.com"
+                    job_url = ("" if not path else _wd_job_link(host, site, path) if _wd_site_links()
+                               else f"https://{host}/{site}/job/{path}")
                     if title:
                         results.append(job(title, company_name, location, job_url, "Workday"))
                 break  # found working datacenter
@@ -1767,6 +2383,8 @@ def _brave_query_slice() -> list[str]:
     Rotates by day-of-year, which is stable within a run and across the two
     daily runs, so both of a day's runs search the same themes."""
     from datetime import date
+    if _BRAVE_MAX_QUERIES < 0:
+        return []               # 2026-12-04: a negative budget asks nothing (the 2-hour schedule passes -1)
     cap = _BRAVE_MAX_QUERIES or len(_WEB_QUERIES)
     if len(_WEB_QUERIES) <= cap:
         return list(_WEB_QUERIES)
@@ -1949,6 +2567,15 @@ def scrape_brave_search() -> list[dict]:
     return results
 
 
+# -- 10b. Web search through the Claude API (until 13 December 2026) ------------
+
+def scrape_claude_web_search() -> list[dict]:
+    """Web search through the Claude API in place of Brave, within a daily cap
+    in US dollars; see web_search.py. Started in the background."""
+    import web_search
+    return web_search.run()
+
+
 # -- 11. Web search (DuckDuckGo - finds jobs on ANY company website) -----------
 
 # Domains already covered by other scrapers - skip to avoid duplicates
@@ -2112,32 +2739,67 @@ def _cut_keeping_language_lines(text: str, limit: int) -> str:
 _RE_PAY_NOTE_CLASS = re.compile(r"compensation|salary|pay-range|payrange", re.IGNORECASE)
 
 
-def _fetch_full_description(url: str) -> str:
-    """Visit a URL and extract meaningful text from the page."""
+def _fetch_full_description(url: str, once: list | None = None) -> str:
+    """Visit a URL and extract meaningful text from the page. With `once` (a
+    list) the page is asked one time, without the retry, and the status of the
+    answer is appended: the LinkedIn lane waits out a refusal itself (2026-12-04).
+    What the last request was answered is kept for the caller on this thread
+    (_PAGE_ANSWER), and a refused page is not asked again at once (2026-12-09,
+    follow-up; "What a page fetch was answered" above)."""
+    _answer_reset()
     # SmartRecruiters: the public posting-detail API returns the ad as
     # structured sections, which is both more reliable and lighter than
     # scraping the rendered job page.
     m = _SR_URL_RE.search(url or "")
-    if m:
+    if m and not getattr(_TEXT_ASKING, "again", False) and _ask_take():
         text = _sr_posting_text(m.group(1), m.group(2))
         if text:
             return text
     # XING: the generic extractor below returned the "similar jobs" widget
     # instead of the ad; the page's JSON-LD JobPosting is the real text.
-    if re.search(r"xing\.com/jobs/", url or ""):
+    if re.search(r"xing\.com/jobs/", url or "") and _ask_take():
+        steps = len(getattr(_PAGE_ANSWER, "statuses", None) or [])
         text = _xing_fetch_description(url)
         if text:
             return text[:6000]
+        if len(getattr(_PAGE_ANSWER, "statuses", None) or []) == steps:
+            _answer_step("error")              # the request itself failed
+        # A refusal of that request is a refusal of this very page: the
+        # generic read below would ask it again at once (2026-12-09, follow-up).
+        leave = getattr(_TEXT_ASKING, "on", False)
+        if getattr(_PAGE_ANSWER, "refused", False) and (leave or refused_page_later()):
+            if leave:
+                _text_refuse(url)
+            _body_note(url, f"HTTP {getattr(_PAGE_ANSWER, 'status', '')}")
+            return ""
     if not _robots_exempt(url) and not _robots.allowed(url):
         _body_note(url, "robots.txt")
+        _answer_step("robots")
         return ""
+    if not _ask_take():
+        return ""                          # the later text fetch has sent this page's requests
+    steps = len(getattr(_PAGE_ANSWER, "statuses", None) or [])
     try:
         r = _guarded_get(url, headers=HEADERS, timeout=10)
-        if r.status_code in (429, 500, 502, 503, 504):
+        _answer_note(url, r)
+        leave = getattr(_TEXT_ASKING, "on", False)     # the later text fetch (2026-12-09)
+        if once is not None:
+            once.append(r.status_code)
+        elif leave and _is_refusal(url, r.status_code):
+            _text_refuse(url)              # not asked again at once (its host is waited out or left alone)
+        elif _is_refusal(url, r.status_code) and refused_page_later():
+            pass                           # left for later, not asked again at once (2026-12-09, follow-up)
+        elif r.status_code in (429, 500, 502, 503, 504) and _ask_left():
             # One paced retry: a throttled or briefly failing page is not a
             # verdict on the ad (43 of 101 body fetches failed on 2026-11-11).
+            # Not made when the later text fetch's host has refused meanwhile
+            # (2026-12-09, follow-up).
             time.sleep(2.0)
-            r = _guarded_get(url, headers=HEADERS, timeout=15)
+            if _host_quiet() and _ask_take():
+                r = _guarded_get(url, headers=HEADERS, timeout=15)
+                _answer_note(url, r)
+                if leave and _is_refusal(url, r.status_code):
+                    _text_refuse(url)
         if r.status_code != 200:
             _body_note(url, f"HTTP {r.status_code}")
             return ""
@@ -2190,6 +2852,8 @@ def _fetch_full_description(url: str) -> str:
         return text
     except Exception as e:
         _body_note(url, type(e).__name__)
+        if len(getattr(_PAGE_ANSWER, "statuses", None) or []) == steps:
+            _answer_step("error")              # no answer at all
         return ""
 
 
@@ -2673,7 +3337,7 @@ _WD_SEARCH_LIMIT = 100            # postings walked per search string
 _WD_BUDGET_SECONDS = int(os.environ.get("JOBHUNTER_WD_BUDGET", "480"))
 _WD_FT_BUDGET_SECONDS = int(os.environ.get("JOBHUNTER_WD_FT_BUDGET", "300"))
 _WD_KEEP_FULLTIME = 10            # of the detail slots, at most this many go to the full-time pass
-_WD_STATS = {"searches_skipped": 0, "details_skipped": 0}
+_WD_STATS = {"searches_skipped": 0, "details_skipped": 0, "details_refused": 0}
 # Tenants whose reply showed they ignore the Germany country facet (this run).
 _WD_FACET_IGNORED: set = set()
 _WD_STATS_LOCK = threading.Lock()
@@ -2717,6 +3381,23 @@ _WD_ANSWER_TENANTS: dict = {}
 _WD_RETRY_CAP = 60
 _WD_WARNINGS: list = []
 
+# Employers (hosts) that refused in this run (2026-12-09, "Refusals in this run"
+# above): the list stage left them alone (a 403, or a refusal it could not wait
+# out), or a single ad was refused. None of their single ads is asked again in
+# this run. The pass record goes with the pass's answers; the run record is shared
+# by both passes and the later text fetch, and is cleared when a run, or its
+# Workday read, begins. Which employers' lists answered, and which were cut short
+# (left alone, an error, the time limit), is kept for the retry counts
+# (main._body_retry_update).
+_WD_REFUSED_PASS: set = set()
+_WD_REFUSED_RUN: set = set()
+_WD_LIST_READ: set = set()
+_WD_LIST_CUT: set = set()
+# Employers whose list asked for a longer wait (Retry-After) than the reader gives, and
+# the longest such wait, in this run (2026-12-10): both passes leave them alone.
+_WD_LONG_WAIT_RUN: set = set()
+_WD_LONG_WAIT_MOST: list = [0.0]
+
 
 def _wd_note(stage: str, status, tenant: str) -> None:
     with _WD_STATS_LOCK:
@@ -2724,18 +3405,103 @@ def _wd_note(stage: str, status, tenant: str) -> None:
         _WD_ANSWER_TENANTS.setdefault((stage, status), set()).add(tenant)
 
 
+def _wd_refuse(host: str) -> None:
+    """`host` refused: none of its single ads is asked again in this run."""
+    if refusals_left_alone():
+        with _WD_STATS_LOCK:
+            _WD_REFUSED_PASS.add(host.lower())
+            _WD_REFUSED_RUN.add(host.lower())
+
+
+def _wd_refused(host: str) -> bool:
+    if not refusals_left_alone():
+        return False
+    with _WD_STATS_LOCK:
+        return host.lower() in _WD_REFUSED_PASS
+
+
+def _wd_refused_run(host: str) -> bool:
+    if not refusals_left_alone():
+        return False
+    with _WD_STATS_LOCK:
+        return host.lower() in _WD_REFUSED_RUN
+
+
+def _wd_run_reset() -> None:
+    """A run, or its Workday read, begins: no employer has refused or been read yet."""
+    with _WD_STATS_LOCK:
+        _WD_REFUSED_PASS.clear()
+        _WD_REFUSED_RUN.clear()
+        _WD_LIST_READ.clear()
+        _WD_LIST_CUT.clear()
+        _WD_LONG_WAIT_RUN.clear()
+        _WD_LONG_WAIT_MOST[0] = 0.0
+
+
+def workday_lists() -> tuple[set, set]:
+    """(hosts whose list answered in this run, hosts whose list was cut short in this run)."""
+    with _WD_STATS_LOCK:
+        return set(_WD_LIST_READ), set(_WD_LIST_CUT)
+
+
 def _wd_retry_wait(r) -> float:
-    """Seconds to wait after a 429 or 503: Retry-After when it is a number."""
+    """Seconds to wait after a 429 or 503: Retry-After when it is a number, 30 s
+    otherwise. Since 2026-12-10 a date counts too, but never for less than those
+    30 s: a date in the past or close by is a clock apart, not leave to ask at
+    once (with JOBHUNTER_REFUSALS_LEFT_ALONE=off a date waits 30 s, as before)."""
     try:
         return min(float(_WD_RETRY_CAP), max(1.0, float((getattr(r, "headers", None) or {}).get("Retry-After"))))
     except (TypeError, ValueError):
-        return 30.0
+        pass
+    if refusals_left_alone():
+        asked = _retry_after(r)
+        if asked is not None:
+            return min(float(_WD_RETRY_CAP), max(30.0, asked))
+    return 30.0
+
+
+def _wd_asks_longer(r) -> bool:
+    """Does a refused answer ask for a longer wait (Retry-After, a number of seconds or
+    a date) than the reader gives (_WD_RETRY_CAP)? Then the employer is left alone for
+    the run, by both passes, instead of being asked again before it said it may be
+    (2026-12-10). The answer is no with JOBHUNTER_REFUSALS_LEFT_ALONE=off, as before."""
+    if not refusals_left_alone():
+        return False
+    asked = _retry_after(r)
+    return asked is not None and asked > _WD_RETRY_CAP
+
+
+def _wd_long_wait(host: str, asked) -> None:
+    """`host` asked for a longer wait than the reader gives: noted for the run."""
+    with _WD_STATS_LOCK:
+        _WD_LONG_WAIT_RUN.add(host.lower())
+        if isinstance(asked, (int, float)) and asked > _WD_LONG_WAIT_MOST[0]:
+            _WD_LONG_WAIT_MOST[0] = float(asked)
+
+
+def _wd_asked_to_wait(host: str) -> bool:
+    with _WD_STATS_LOCK:
+        return host.lower() in _WD_LONG_WAIT_RUN
+
+
+def _wd_long_wait_line(label: str) -> str:
+    """One log line for the employers left for a longer wait than the reader gives, or ""."""
+    with _WD_STATS_LOCK:
+        who = sorted(h.split(".")[0] for h in _WD_LONG_WAIT_RUN)
+        most = _WD_LONG_WAIT_MOST[0]
+    if not who:
+        return ""
+    longest = f"{most:.0f}s" if most < float("inf") else "no end given"
+    return (f"  [{label}] {len(who)} employers asked for a longer wait than {_WD_RETRY_CAP}s so far in this run "
+            f"(the longest {longest}): left alone for the run ({', '.join(who[:6])}"
+            f"{', ...' if len(who) > 6 else ''})")
 
 
 def _wd_answers_reset() -> None:
     with _WD_STATS_LOCK:
         _WD_ANSWERS.clear()
         _WD_ANSWER_TENANTS.clear()
+        _WD_REFUSED_PASS.clear()
 
 
 def _wd_answers_line(label: str) -> str:
@@ -2750,6 +3516,18 @@ def _wd_answers_line(label: str) -> str:
         who = names.get((stage, status), [])
         parts.append(f"{stage} {status} x{n} ({', '.join(who[:6])}{', ...' if len(who) > 6 else ''})")
     return f"  [{label}] answers other than 200: " + "; ".join(parts)
+
+
+def _wd_refused_line(label: str) -> str:
+    """One log line for the single ads this pass did not ask after a refusal, or ""."""
+    with _WD_STATS_LOCK:
+        n = _WD_STATS.get("details_refused", 0)
+        who = sorted(h.split(".")[0] for h in _WD_REFUSED_PASS)
+    if not n:
+        return ""
+    return (f"  [{label}] {n} single ads not asked, their employer having refused in this run "
+            f"({len(who)}: {', '.join(who[:6])}{', ...' if len(who) > 6 else ''}); "
+            "their rows go on without text, to the retry")
 
 
 def workday_warnings() -> list[str]:
@@ -2778,6 +3556,25 @@ def _wd_headers(host: str) -> dict:
     }
 
 
+def _wd_site_links() -> bool:
+    return os.environ.get("JOBHUNTER_WORKDAY_LINK_SITE", "on").strip().lower() != "off"
+
+
+def _wd_job_link(host: str, site: str, path: str) -> str:
+    """The public address of one posting: https://{host}/{site}{path}, where
+    path is the list's externalPath (/job/...). Until 2026-12-09 the link was
+    built without the site: such links answer 404 (681 times in the later text
+    fetch from 4 to 9 December, and every Workday link in an email was dead),
+    while the same address with the site answers 200 and carries the ad as
+    JSON-LD. JOBHUNTER_WORKDAY_LINK_SITE=off builds the old link. "" without
+    a path."""
+    if not path:
+        return ""
+    if not path.startswith("/"):
+        path = "/" + path
+    return f"https://{host}/{site}{path}" if _wd_site_links() else f"https://{host}{path}"
+
+
 def _wd_fetch_description(host: str, tenant: str, site: str, external_path: str) -> str:
     """
     Second-stage GET to pull the full job description.
@@ -2794,6 +3591,8 @@ def _wd_fetch_description(host: str, tenant: str, site: str, external_path: str)
         r = _guarded_get(detail_url, headers=_wd_headers(host), timeout=10)
         if r.status_code != 200:
             _wd_note("detail", r.status_code, tenant)
+            if r.status_code in _REFUSALS or (r.status_code == 403 and refusals_left_alone()):
+                _wd_refuse(host)            # 2026-12-09: no further single ad of it in this run (403 since 12-10)
             return ""
         info = (r.json().get("jobPostingInfo") or {})
         desc_html = info.get("jobDescription", "") or ""
@@ -2859,6 +3658,13 @@ def _workday_cxs_tenant(entry, deadlines=None, mode="all", known=frozenset()) ->
     search_text = entry[3] if len(entry) >= 4 else ""
     host = f"{tenant}.{region}.myworkdayjobs.com"
     list_url = f"https://{host}/wday/cxs/{tenant}/{site}/jobs"
+    if mode == "fulltime" and _wd_asked_to_wait(host):
+        # Its list asked the base pass for a longer wait than the reader gives
+        # (2026-12-10): the full-time pass asks it nothing either; its ads come
+        # with a later run.
+        with _WD_STATS_LOCK:
+            _WD_LIST_CUT.add(host.lower())
+        return out
 
     # Phase 1 - LIST. Collect candidates across every pass before spending a
     # single detail request, so the detail budget can go to the best ones.
@@ -2884,6 +3690,7 @@ def _workday_cxs_tenant(entry, deadlines=None, mode="all", known=frozenset()) ->
     facet_judged = False                # the first faceted reply with postings decides
     retried = False                     # one wait after a 429 or 503 per tenant
     refused = False                     # a 403, or a second 429/503: leave this tenant alone
+    answered = cut = False              # for the retry counts (2026-12-09): a list answer; a search cut short
     try:
         for search in searches:
             if refused:
@@ -2895,6 +3702,7 @@ def _workday_cxs_tenant(entry, deadlines=None, mode="all", known=frozenset()) ->
                 if time.time() >= list_stop:
                     if offset == 0:
                         _wd_count("searches_skipped")
+                    cut = True
                     break
                 payload = dict(_WD_PAYLOAD)
                 payload["appliedFacets"] = facets
@@ -2911,7 +3719,10 @@ def _workday_cxs_tenant(entry, deadlines=None, mode="all", known=frozenset()) ->
                     retried = True
                     _wd_note("list", r.status_code, tenant)
                     wait = _wd_retry_wait(r)
-                    if time.time() + wait < list_stop:
+                    longer = _wd_asks_longer(r)
+                    if longer:
+                        _wd_long_wait(host, _retry_after(r))
+                    if time.time() + wait < list_stop and not longer:
                         time.sleep(wait)
                         continue            # the same page once more
                     refused = True
@@ -2919,9 +3730,16 @@ def _workday_cxs_tenant(entry, deadlines=None, mode="all", known=frozenset()) ->
                 if r.status_code != 200:
                     _wd_note("list", r.status_code, tenant)
                     # A refusal ends the tenant for this run; any other error
-                    # (404 for one search, a 500) ends only this search.
-                    refused = r.status_code in (403, 429, 503)
+                    # (404 for one search, a 500) ends only this search. A 451
+                    # is a refusal too (2026-12-09) and is not waited for: it is
+                    # what the robots guard answers when robots.txt disallows the
+                    # address or cannot be reached, which holds for the whole run
+                    # (115 such answers on 5 December 08:00, one per search).
+                    refused = r.status_code in (403, 429, 503) or (
+                        r.status_code == 451 and refusals_left_alone())
+                    cut = True
                     break
+                answered = True
                 data = r.json() or {}
                 postings = data.get("jobPostings", []) or []
                 if not postings:
@@ -2945,7 +3763,7 @@ def _workday_cxs_tenant(entry, deadlines=None, mode="all", known=frozenset()) ->
                     if not any(k in title.lower() for k in _WD_AI_KEYWORDS):
                         continue
                     path = jp.get("externalPath", "") or ""
-                    if path and f"https://{host}{path}" in known:
+                    if path and _wd_job_link(host, site, path) in known:
                         continue
                     cands.setdefault(path or title, {
                         "title": title,
@@ -2961,7 +3779,15 @@ def _workday_cxs_tenant(entry, deadlines=None, mode="all", known=frozenset()) ->
                 offset += 20
                 time.sleep(0.3)
     except Exception as e:
+        cut = True
         print(f"  [WD-CXS/{tenant}] failed: {e}")
+    if refused:
+        _wd_refuse(host)                # none of its single ads in this run (2026-12-09)
+    with _WD_STATS_LOCK:
+        if answered:
+            _WD_LIST_READ.add(host.lower())
+        if cut or refused:
+            _WD_LIST_CUT.add(host.lower())
 
     # Phase 2 - RANK. Base / all: student-form titles first, then junior ones,
     # then the rest. Full-time pass: tech titles first (the title gate in
@@ -2996,8 +3822,15 @@ def _workday_cxs_tenant(entry, deadlines=None, mode="all", known=frozenset()) ->
             _wd_count("details_skipped", len(picked) - n)    # the lowest-ranked ones
             break
         try:
-            job_url = f"https://{host}{c['path']}" if c["path"] else list_url
-            desc = _wd_fetch_description(host, tenant, site, c["path"])
+            job_url = _wd_job_link(host, site, c["path"]) or list_url
+            # 2026-12-09: once this employer has refused in this run (its list
+            # left alone, or a single ad refused) none of its single ads is
+            # asked; the row goes on without text, with its link, to the retry
+            # path. No wait and no faster asking makes up for it.
+            ask = not _wd_refused(host)
+            desc = _wd_fetch_description(host, tenant, site, c["path"]) if ask else ""
+            if not ask:
+                _wd_count("details_refused")
             location = c["location"]
             if c["de_facet"] and not _de_place(location) and not _foreign_place(location):
                 # The facet proved Germany; "2 Locations" alone would be
@@ -3016,7 +3849,8 @@ def _workday_cxs_tenant(entry, deadlines=None, mode="all", known=frozenset()) ->
             if not desc:
                 row["_stub"] = True       # a link is not an ad body
             out.append(row)
-            time.sleep(0.15)  # rate-limit description fetches
+            if ask:
+                time.sleep(0.15)  # rate-limit description fetches
         except Exception:
             continue
     return out
@@ -3040,15 +3874,16 @@ def scrape_workday_cxs() -> list[dict]:
     t0 = time.time()
     plan = _wd_plan(t0)
     with _WD_STATS_LOCK:
-        _WD_STATS.update(searches_skipped=0, details_skipped=0)
+        _WD_STATS.update(searches_skipped=0, details_skipped=0, details_refused=0)
         _WD_FACET_IGNORED.clear()
     _wd_answers_reset()
+    _wd_run_reset()
     _WD_WARNINGS.clear()
     results = _parallel_collect(_wd_tenants_quick_first(),
                                 lambda e: _workday_cxs_tenant(e, plan["base"], "base"), "WD-CXS")
-    line = _wd_answers_line("WD-CXS")
-    if line:
-        print(line)
+    for line in (_wd_answers_line("WD-CXS"), _wd_refused_line("WD-CXS"), _wd_long_wait_line("WD-CXS")):
+        if line:
+            print(line)
     with _WD_STATS_LOCK:
         refused = {t for (stage, _s), ts in _WD_ANSWER_TENANTS.items() if stage == "list" for t in ts}
     if not results and refused:
@@ -3074,16 +3909,23 @@ def scrape_workday_cxs_fulltime() -> list[dict]:
     t0 = time.time()
     plan = _wd_ft_plan(t0)
     with _WD_STATS_LOCK:
-        _WD_STATS.update(searches_skipped=0, details_skipped=0)
+        _WD_STATS.update(searches_skipped=0, details_skipped=0, details_refused=0)
     known = frozenset(_WD_BASE_URLS)
+    with _WD_STATS_LOCK:
+        long_waits_before = len(_WD_LONG_WAIT_RUN)    # for its own log line (2026-12-10)
     _wd_answers_reset()
+    with _WD_STATS_LOCK:
+        _WD_REFUSED_PASS.update(_WD_REFUSED_RUN)     # employers that refused the base pass (2026-12-09)
     results = _parallel_collect(_wd_tenants_quick_first(),
                                 lambda e: _workday_cxs_tenant(e, plan["fulltime"], "fulltime", known), "WD-CXS-FT")
     print(f"  [WD-CXS-FT] {len(results)} entry-level full-time jobs in {time.time() - t0:.0f}s "
           f"(budget {_WD_FT_BUDGET_SECONDS}s)")
-    line = _wd_answers_line("WD-CXS-FT")
-    if line:
-        print(line)
+    with _WD_STATS_LOCK:
+        new_long_waits = len(_WD_LONG_WAIT_RUN) > long_waits_before
+    for line in (_wd_answers_line("WD-CXS-FT"), _wd_refused_line("WD-CXS-FT"),
+                 _wd_long_wait_line("WD-CXS-FT") if new_long_waits else ""):
+        if line:
+            print(line)
     if _WD_STATS["searches_skipped"] or _WD_STATS["details_skipped"]:
         print(f"  [WD-CXS-FT] time limit reached: {_WD_STATS['searches_skipped']} search passes and "
               f"{_WD_STATS['details_skipped']} detail fetches skipped")
@@ -3781,6 +4623,7 @@ def _xing_fetch_description(url: str) -> str:
     try:
         import json as _json
         r = _guarded_get(url, headers={"User-Agent": HEADERS["User-Agent"]}, timeout=12)
+        _answer_note(url, r)              # a refusal is said to _fetch_full_description (2026-12-09)
         if r.status_code != 200:
             return ""
         soup = BeautifulSoup(_utf8_text(r), "html.parser")
@@ -4493,13 +5336,14 @@ def scrape_linkedin_guest() -> list[dict]:
 # not be read as far as planned keeps its place: sweep.py remembers the time
 # up to which each search has been read, the next run asks it for everything
 # since then, and such searches go first within their stage.
-# Since 1 December 2026 the lists (stages 1 and 3) and the keyword searches
-# (stages 2 and 4) take turns, the keyword searches with at least half of the
-# answered requests (_LI_SEARCH_SHARE); a keyword search that a read cuts short
-# goes on in the next read where it stopped (_LI_RESUME_HOURS), and a list that
-# a read could read only in part starts afresh in the next read instead of
-# keeping its place (_LI_LIST_RESTART_CARDS). JOBHUNTER_LINKEDIN_SHARE=off
-# restores the above.
+# Since 4 December 2026 (a first version on 1 December): a list asks only for
+# its new hours, since the read that last read it to its end or gave the rest
+# up (_LI_LIST_RESTART_CARDS); the lists' new hours go first, then the hours
+# they gave up before, then the keyword searches with what is left. Every hour
+# a list gives up is kept with its mark, said in the email and read again
+# while it is fresh. A keyword search that a read cuts short goes on in
+# the next read (_LI_RESUME_HOURS), its newest results first. A job page is
+# asked like a search page. JOBHUNTER_LINKEDIN_SHARE=off restores the above.
 _LI_PAGE_SIZE = 10            # cards per request
 _LI_RESULT_LIMIT = 1000       # LinkedIn serves nothing beyond the first 1,000 results
 # A list is stopped here, and counts as cut short. LinkedIn matches loosely:
@@ -4584,23 +5428,23 @@ _LI_REMOTE_QUERIES = ("Werkstudent remote", "Werkstudent Homeoffice", "Working S
 # shared 55, "Internship" and "Praktikum" 56 and 59 and shared 56).
 _LI_POOL_ALSO = {"werkstudent": ("working student",), "praktikum": ("internship",)}
 _LI_POOL_FIRST_HOURS = 3
-# The keyword searches' share of every read (2026-12-01). From 28 November
-# LinkedIn refused 147 of 395 requests in the email runs (37%), in 31 of 32
-# reads within the first eleven requests, and a read got 23 to 64 answered
-# requests (median 38). The two NRW lists, read first, need about 15 of them at
-# 06:30 and 11 at 10:00, but 33 at 13:30, 57 at 17:00 and 40 at 22:30 (medians
-# of the reads that read both to their end, 19 to 30 November): they took
-# whole reads, and five reads in a row (30 November 13:30 to 1 December 10:00)
-# finished none of the 114 searches. Per page, the keyword searches found 1.09
-# postings that no other search found and nobody had seen, the lists 0.22 (60
-# reads from 19 November). So while both parts have something open, the
-# keyword searches get at least this share of the answered requests: 19 of a
-# median read, about one keyword search to its full depth (_LI_DEPTH: 20
-# requests). The lists keep the rest, enough for both of them at 06:30 and
-# 10:00. What a read leaves of a keyword search, the next read goes on with
-# (_LI_RESUME_HOURS), so every answered page of the share moves the keyword
-# searches on.
-_LI_SEARCH_SHARE = 0.5
+# The order of a read (2026-12-04): the lists' new hours, then the hours the
+# lists gave up before, then the keyword searches with what is left. From 28
+# November LinkedIn refused 147 of 395 requests in the email runs (37%), and a
+# read got 23 to 64 answered requests (median 38). The two NRW lists need about
+# 15 of them at 06:30 and 11 at 10:00, 33 at 13:30, 57 at 17:00 and 40 at 22:30
+# (medians of the reads that read both to their end, 19 to 30 November) when
+# they ask only for their new hours. On 1 December the keyword searches got
+# half of every read, even when the lists alone would have fitted: in a
+# simulation with 17% refused the lists then kept 77% of their tech postings
+# against 99% with the lists first, and what a list did not reach was given up.
+# Shared half and half with the keyword searches, the hours a list gave up were
+# read again too slowly when reads come every two hours (a simulation of 4
+# December): the window from their start to now grows with every read, and
+# they went past the list's 48 hours unread. The keyword searches cannot keep
+# up from this address in any order: every one of them needed its 20 pages
+# since 24 November (801 of 801 first pages were full before), 2,240 requests
+# for one round of the 112 against about 40 answered a read.
 # A keyword search that a read cut short goes on in the next read from where
 # it stopped (sweep.open_pass), one page before it, for the same stretch plus
 # the hours since. Started again from its first page, as until 1 December
@@ -4612,25 +5456,38 @@ _LI_SEARCH_SHARE = 0.5
 # is gone on with only if it began at most this many hours before: two gaps
 # between reads, three reads in a row (17:00, 22:30, 06:30 is 13.5 hours);
 # after longer the order of the results has moved on too far.
+# Since 2026-12-04 that read first reads the search's newest results, for the
+# hours since the reading began: postings published since then can rank above
+# the point and push older results past the depth (a check of 4 December: 28
+# of the first 200 were never read when the new postings ranked on top). If
+# the newest results end before the depth, at most that many postings came in
+# above any older result, so the rest is read to the depth plus that many.
+# Only then does the search count as read. A reading is gone on with once.
 _LI_RESUME_HOURS = 16
 # The page before the point it stopped is read again: results that moved up
 # by up to a page since (a posting closed, a ranking that changed) are still
 # read. Without it they would fall between the two reads.
 _LI_RESUME_OVERLAP = _LI_PAGE_SIZE
 # A list that a read cut short after this many of its cards starts afresh in the
-# next read: it is asked only for the hours since that read, and what it did
-# not reach is given up (sweep.window_hours_from). Asked again for everything
-# since its last complete read, it brought back the same first cards, because
-# the order is not by date: on 1 December 10:00 both lists read 200 cards of
-# 26 hours, 25 were kept and all 25 had been seen before. Cut short after
-# fewer cards, it keeps its stretch: re-reading up to five pages costs little.
+# next read: it is asked only for the hours since that read (sweep.window_hours_from).
+# Asked again for everything since its last complete read, it brought back the
+# same first cards, because the order is not by date: on 1 December 10:00 both
+# lists read 200 cards of 26 hours, 25 were kept and all 25 had been seen
+# before. Cut short after fewer cards, it keeps its stretch: re-reading up to
+# five pages costs little. Since 2026-12-04 what it did not reach is kept with
+# its mark ("owed"), said in the next email and read again while it is fresh
+# (_li_again_plan); before, those hours were dropped without a word.
 _LI_LIST_RESTART_CARDS = 50
+# Turns of a keyword search kept with its mark: what it found that no other
+# search or list found, for the run statistics (2026-12-04).
+_LI_TURNS_KEPT = 10
 _LI_DONE = ("end", "depth", "limit")
 _LI_REFUSED = (429, 403, 999)
 # Why a search was cut short, in words (run log and digest note).
 _LI_WHY = {"time": "the time for LinkedIn was up", "refused": "LinkedIn refused further requests",
            "error": "requests failed", "long": "a list was longer than planned",
-           "not reached": "not reached"}
+           "not reached": "not reached",
+           "newest": "only the newest results of a search could be read"}
 _li_clock = time.monotonic
 
 # Set by main.node_scrape: title -> does it name tech work? None keeps every pool card.
@@ -4646,12 +5503,15 @@ def linkedin_lane_on() -> bool:
 
 
 def linkedin_share_on() -> bool:
-    """The keyword searches' share of every read, a keyword search going on
-    where a read stopped, and the fresh start of a list cut short
-    (2026-12-01), unless JOBHUNTER_LINKEDIN_SHARE=off asks for the lists
-    first, their growing windows and every keyword search from its first page,
-    as before. The marks keep where each search stopped either way, so the
-    switch can be turned back on at any time."""
+    """The lane of 4 December 2026 (see above): the lists' new hours first,
+    then the keyword searches and the hours the lists gave up, each such hour
+    said in the email and read again while fresh, a keyword search going on
+    where a read stopped, job pages asked like search pages. Unless
+    JOBHUNTER_LINKEDIN_SHARE=off asks for the lane as it was before 1 December:
+    the lists first with their growing windows, every keyword search from its
+    first page, main's job-page fetch, main's marks and main's warning. The
+    switch can be turned back on at any time: what the lane keeps with the
+    marks stays, and what is too old by then is said as lost."""
     return os.environ.get("JOBHUNTER_LINKEDIN_SHARE", "").strip().lower() != "off"
 
 
@@ -4700,63 +5560,64 @@ def _linkedin_plan() -> list[dict]:
     return plan
 
 
-def _li_order(plan: list[dict], share: float = 0.0):
+def _li_order(plan: list[dict], on: bool = False, again: list | tuple = ()):
     """The searches in the order they are asked, one page per turn: the lists
-    page by page across each other, the keyword searches one at a time, each
-    until it is done (see above). Without a `share` the lists go first. With
-    one (2026-12-01) the two parts take turns, so that while both have
-    something open the keyword searches have at least that share of the
-    answered requests; a refused request counts for neither and its part asks
-    again. A keyword search that goes on where an earlier read stopped comes
-    first, so what was read of it is not lost."""
+    page by page across each other, then the keyword searches one at a time,
+    each until it is done (see above). With the lane of 4 December (`on`) the
+    lists ask only for their new hours; after them come `again`, the hours the
+    lists gave up before, read again, and then the keyword searches. A keyword
+    search that goes on where an earlier read stopped comes first among them."""
     def still_open(stages):
         group = [s for s in plan if s["stage"] in stages and not s["status"]]
         # going on where an earlier read stopped, then the longest unread: first
         return sorted(group, key=lambda s: (not s.get("continued"), -s["unread"]))
-
-    def lists():
-        for stage in (1, 3):
-            while still_open((stage,)):
-                if share > 0:
-                    # The list with the fewest pages answered in this read, so a
-                    # refused request is asked again for the same list. Taken in
-                    # turn regardless, a refusal handed the turn to the other
-                    # list: with three requests in eight refused (a test), one
-                    # list got 40 cards a read and the other 120, and the first,
-                    # under _LI_LIST_RESTART_CARDS, kept a stretch that grew
-                    # with every read.
-                    yield min(still_open((stage,)), key=lambda s: s.get("pages", 0))
-                else:
-                    yield from still_open((stage,))
 
     def keyword():
         for s in still_open((2, 4)):
             while not s["status"]:
                 yield s
 
-    if share <= 0:
-        yield from lists()
+    if not on:
+        while still_open((1,)):
+            yield from still_open((1,))
+        while still_open((3,)):
+            yield from still_open((3,))
         yield from keyword()
         return
-    parts = {True: lists(), False: keyword()}           # a list or not -> the next search of that part
-    while parts:
-        if len(parts) == 2:
-            pages = {pool: sum(s.get("pages", 0) for s in plan if bool(s["pool"]) == pool) for pool in parts}
-            pool = pages[True] * share <= pages[False] * (1 - share)
-        else:
-            (pool,) = parts
-        s = next(parts[pool], None)
-        if s is None:
-            del parts[pool]
-            continue
-        yield s
+    turn = 0
+    for stage in (1, 3):
+        last, answered = None, 0
+        while True:
+            group = still_open((stage,))
+            if not group:
+                break
+            if last is not None and last.get("pages", 0) == answered and len(group) > 1:
+                # The list just asked got no answer (refused, failed): the other
+                # list goes first, as in the lists-first order, so the refused
+                # request is not asked again one pause sooner (a check of
+                # 4 December: 60.8 s after the refusal against 66.1 s before).
+                group = [s for s in group if s is not last] or group
+            # The list with the fewest pages answered in this read, between
+            # equals the one asked longest ago: the lists stay level after a
+            # refusal (with three requests in eight refused and a strict turn,
+            # one list got 40 cards a read and the other 120).
+            last = min(group, key=lambda s: (s.get("pages", 0), s.get("turn", -1)))
+            answered, turn = last.get("pages", 0), turn + 1
+            last["turn"] = turn
+            yield last
+    for s in again:
+        while not s["status"]:
+            yield s
+    yield from keyword()
 
 
-def _li_going_on(s: dict) -> tuple[int, int] | None:
-    """(the result to ask from, the hours to ask for) when a keyword search
-    goes on with a reading an earlier read left unfinished (2026-12-01): one
-    page before where it stopped, the oldest time of that reading's window to
-    now. None: it starts from its first page."""
+def _li_going_on(s: dict) -> tuple[int, int, int] | None:
+    """(the result to go on from, the hours to ask for, the hours since the
+    reading began) when a keyword search goes on with a reading an earlier read
+    left unfinished (2026-12-01): one page before where it stopped, the oldest
+    time of that reading's window to now. None: it starts from its first page."""
+    import math
+
     import sweep
     held = sweep.open_pass(s["key"])
     if held is None:
@@ -4765,7 +5626,143 @@ def _li_going_on(s: dict) -> tuple[int, int] | None:
     start = read - _LI_RESUME_OVERLAP
     if age > _LI_RESUME_HOURS or not 0 < start < (s["depth"] or _LI_RESULT_LIMIT) or hours > sweep.MAX_HOURS:
         return None
-    return start, hours
+    return start, hours, math.ceil(age)
+
+
+# -- The hours a list gave up (2026-12-04) -----------------------------------------
+# A list keeps with its mark ("owed") every stretch it could not read to its end
+# and gave up: {"since", "until"} (the window the read asked), "read" (postings
+# of it read, the point to go on from), "at" (when), "state" ("open": to be read
+# again; "read": read again; "lost": its start left the list's window before
+# that) and "said" (the state an email last said). A LinkedIn-only read sends no
+# email, so what it gives up waits there for the next email run; only a
+# delivered email run marks the entries said, and drops those read again or lost.
+_LI_OWED_STATES = ("open", "read", "lost")
+_LI_DAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+_LI_MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+
+
+def _li_time(value):
+    """An ISO time as an aware datetime, or None."""
+    from datetime import datetime, timezone
+    try:
+        when = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return None
+    return when if when.tzinfo else when.replace(tzinfo=timezone.utc)
+
+
+def _li_owed_entries(value) -> list[dict]:
+    """The usable stretches stored with a list's mark (anything else is left out)."""
+    out = []
+    for e in value if isinstance(value, list) else ():
+        if not isinstance(e, dict):
+            continue
+        since, until, read = _li_time(e.get("since")), _li_time(e.get("until")), e.get("read")
+        if since is None or until is None or not since < until:
+            continue
+        if not isinstance(read, int) or isinstance(read, bool) or read < 0:
+            read = 0
+        state = e.get("state") if e.get("state") in _LI_OWED_STATES else "open"
+        said = e.get("said") if e.get("said") in _LI_OWED_STATES else ""
+        out.append({"since": e["since"], "until": e["until"], "read": read,
+                    "at": str(e.get("at") or e["until"]), "state": state, "said": said})
+    return out
+
+
+def _li_span_text(since: str, until: str) -> str:
+    """'Wed 3 Dec 11:00 to 17:00' in Berlin time (the day again when it differs)."""
+    def local(value):
+        when = _li_time(value)
+        try:
+            from zoneinfo import ZoneInfo
+            return when.astimezone(ZoneInfo("Europe/Berlin")), ""
+        except Exception:
+            from datetime import timezone
+            return when.astimezone(timezone.utc), " UTC"
+
+    (a, zone), (b, _) = local(since), local(until)
+    day = lambda t: f"{_LI_DAYS[t.weekday()]} {t.day} {_LI_MONTHS[t.month - 1]}"
+    return (f"{day(a)} {a:%H:%M} to " + ("" if a.date() == b.date() else f"{day(b)} ")
+            + f"{b:%H:%M}{zone}")
+
+
+def _li_hours(entry: dict) -> int:
+    return round((_li_time(entry["until"]) - _li_time(entry["since"])).total_seconds() / 3600)
+
+
+def _li_list_window(s: dict, base: int, cap: int, now, owed: dict, given_up: dict) -> int:
+    """The hours a list asks for (2026-12-04): its new hours, since the read that
+    last read it to its end or gave the rest up (sweep "from"). Fills owed[key]
+    with its stretches as stored, plus what this read gives up at its start: the
+    rest of a stretch an old mark (written before 1 December) left unread, hours
+    older than the list's window (lost: they cannot be asked any more), and a
+    stretch whose start has left that window (lost)."""
+    from datetime import timedelta
+
+    import sweep
+    key, name = s["key"], s["key"].split("|", 1)[1]
+    entries = _li_owed_entries(sweep.mark_value(key, "owed"))
+    stamp = now.isoformat(timespec="seconds")
+    full = sweep.window_hours(key, base)
+    fresh = sweep.window_hours_from(key, base)
+    begun = sweep.resume_from(key)
+    if sweep.mark_value(key, "from") is None and fresh < full and begun is not None:
+        # An old mark: its last read cut it short (sweep._resume_from) and the
+        # rest of that read's window is given up now; how much of it that read
+        # read is not known.
+        entries.append({"since": (now - timedelta(hours=full)).isoformat(timespec="seconds"),
+                        "until": begun.isoformat(timespec="seconds"), "read": 0, "at": stamp,
+                        "state": "open", "said": ""})
+        given_up[name] = _li_hours(entries[-1])
+    if fresh > cap:
+        # LinkedIn is never asked for more than the list's window: older hours
+        # since its last read cannot be read any more.
+        lost_from = now - timedelta(hours=fresh)
+        latest = max((_li_time(e["until"]) for e in entries), default=None)
+        if latest is not None and latest > lost_from:
+            lost_from = latest
+        lost_until = now - timedelta(hours=cap)
+        if (lost_until - lost_from).total_seconds() >= 3600:
+            entries.append({"since": lost_from.isoformat(timespec="seconds"),
+                            "until": lost_until.isoformat(timespec="seconds"), "read": 0, "at": stamp,
+                            "state": "lost", "said": ""})
+    for e in entries:
+        if e["state"] == "open" and (now - _li_time(e["since"])).total_seconds() > cap * 3600:
+            e["state"] = "lost"             # its start has left the list's window
+    owed[key] = entries
+    return min(fresh, cap)
+
+
+def _li_again_plan(s: dict, entries: list[dict], now, cap: int) -> dict | None:
+    """The list's open stretches read again (2026-12-04): one window from the
+    oldest start among them, less the slack every window has, to now, going on
+    one page before the fewest postings any of them had read (or before the
+    point an earlier reading again reached from the same start). LinkedIn's
+    time filter only counts back from now, so the newer hours are in the window
+    too. Under a stable order (a longer window brought back the same first cards
+    on 1 December) the postings a stretch did not reach still rank at or after
+    its point: postings that come into the window, older or newer, only push
+    them down, and the page before covers up to ten taken down above it. Newer
+    postings ranked above the point were read by the list's new hours since."""
+    import math
+
+    import sweep
+    open_ = [e for e in entries if e["state"] == "open"]
+    if not open_:
+        return None
+    since = min(_li_time(e["since"]) for e in open_)
+    point = min(e["read"] for e in open_)
+    held = sweep.mark_value(s["key"], "again")
+    if isinstance(held, dict) and _li_time(held.get("since")) == since:
+        read = held.get("read")
+        if isinstance(read, int) and not isinstance(read, bool) and read > point:
+            point = read
+    hours = min(cap, max(1, math.ceil((now - since).total_seconds() / 3600)) + sweep.SLACK_HOURS)
+    return {"key": s["key"], "words": s["words"], "stage": s["stage"], "location": s["location"],
+            "pool": True, "depth": 0, "again": True, "list": s, "since": since, "hours": hours,
+            "offset": max(0, point - _LI_RESUME_OVERLAP), "unread": 0.0, "ids": set(), "errors": 0,
+            "status": "", "continued": False}
 
 
 def _li_tech_title(title: str) -> bool:
@@ -4799,7 +5796,8 @@ def _li_search_yield(plan: list[dict], found_by: dict, row_known: dict) -> dict:
     """Per search read in this run: [pages answered, postings found, postings
     no other search found, of those the ones not seen before]. A search that
     keeps finding nothing of its own only repeats the others: over several
-    runs these numbers say which searches can go."""
+    runs these numbers say which searches can go. A list's hours read again
+    (2026-12-04) count as pages of that list."""
     found, only, only_new = Counter(), Counter(), Counter()
     for url, keys in found_by.items():
         for key in keys:
@@ -4809,14 +5807,29 @@ def _li_search_yield(plan: list[dict], found_by: dict, row_known: dict) -> dict:
             only[key] += 1
             if url in row_known and not row_known[url]:
                 only_new[key] += 1
-    return {s["key"].split("|", 1)[1]: [s["pages"], found[s["key"]], only[s["key"]], only_new[s["key"]]]
-            for s in plan if s.get("pages")}
+    pages: Counter = Counter()
+    for s in plan:
+        if s.get("pages"):
+            pages[s["key"]] += s["pages"]
+    return {key.split("|", 1)[1]: [n, found[key], only[key], only_new[key]] for key, n in pages.items()}
+
+
+def _li_turns(value) -> list[list]:
+    """A keyword search's last turns as stored: [[read start, pages, postings only it brought], ...]."""
+    out = []
+    for t in value if isinstance(value, list) else ():
+        if (isinstance(t, list) and len(t) == 3 and isinstance(t[0], str)
+                and all(isinstance(n, int) and not isinstance(n, bool) and n >= 0 for n in t[1:])):
+            out.append(t)
+    return out[-_LI_TURNS_KEPT:]
 
 
 def scrape_linkedin(with_inbox: bool = True) -> list[dict]:
     """LinkedIn's public job search in one paced lane (see above). An email
     run (`with_inbox`) puts the postings that the LinkedIn-only reads found
     since (li_inbox.py) in front of what it reads itself."""
+    from datetime import timedelta
+
     import config as _cfg
     import sweep
 
@@ -4832,24 +5845,25 @@ def scrape_linkedin(with_inbox: bool = True) -> list[dict]:
         results.extend(waiting)
     plan = _linkedin_plan()
     base = _max_age_hours()
-    share = _LI_SEARCH_SHARE if linkedin_share_on() else 0.0
-    given_up: dict[str, int] = {}        # list -> hours since its last complete read no longer asked
+    on = linkedin_share_on()
+    catchup = _cfg.is_catchup()
+    keep = on and not catchup                   # the windows, marks and hours given up of 2026-12-04
+    now = sweep.run_start()
+    stamp = now.isoformat(timespec="seconds")
+    owed: dict[str, list] = {}                  # list key -> its stretches given up, as kept
+    given_up: dict[str, int] = {}               # list -> hours given up in this read
     for s in plan:
-        start, going_on = 0, None
-        if _cfg.is_catchup():
+        going_on = None
+        if catchup:
             hours = base
         elif s["pool"] and s["stage"] == 3 and sweep.covered_until(s["key"]) is None:
             hours = min(base, _LI_POOL_FIRST_HOURS)        # first read of a list for all of Germany
         elif s["pool"]:
             cap = max(base, _LI_POOL_HOURS)
-            hours = min(sweep.window_hours(s["key"], base), cap)
-            if share:
-                # Read in part by an earlier read: only the hours since then
-                # (_LI_LIST_RESTART_CARDS, 2026-12-01).
-                fresh = min(sweep.window_hours_from(s["key"], base), cap)
-                if fresh < hours:
-                    given_up[s["key"].split("|", 1)[1]] = hours - fresh
-                    hours = fresh
+            if keep:
+                hours = _li_list_window(s, base, cap, now, owed, given_up)
+            else:
+                hours = min(sweep.window_hours(s["key"], base), cap)
         else:
             # Everything since the search was last read to its end, but never
             # more than the age rule lets through (an internship search: a week).
@@ -4857,15 +5871,26 @@ def scrape_linkedin(with_inbox: bool = True) -> list[dict]:
             # a search read to its end an hour before asked for two days again.
             usual = _query_hours_old(s["words"])
             hours = min(sweep.window_hours(s["key"], usual), max(usual, _cfg.max_filter_age_hours()))
-            if share:
-                # Cut short by an earlier read: on from there (_LI_RESUME_HOURS).
+            if keep:
                 going_on = _li_going_on(s)
                 if going_on:
-                    start, hours = going_on
+                    # Cut short by an earlier read: its newest results first, for
+                    # the hours since that reading began, then on from the point.
+                    hours = going_on[2] + sweep.SLACK_HOURS
+                    s.update(going_on=going_on, part="newest")
         # `unread` orders the searches, not `hours`: an internship search asks
         # for a week in every run and would always stand first.
-        s.update(hours=int(hours), unread=sweep.hours_unread(s["key"]), offset=start, ids=set(),
-                 errors=0, status="", continued=bool(going_on))
+        unread = sweep.hours_unread(s["key"])
+        if keep and not s["pool"]:
+            # A keyword search whose last look was closed without counting as
+            # read waits behind the others all the same (2026-12-04).
+            looked = _li_time(sweep.mark_value(s["key"], "looked"))
+            if looked is not None:
+                unread = min(unread, max(0.0, round((now - looked).total_seconds() / 3600, 2)))
+        s.update(hours=int(hours), unread=unread, offset=0, ids=set(), errors=0, status="",
+                 continued=bool(going_on))
+    again = [a for a in (_li_again_plan(s, owed.get(s["key"]) or [], now, max(base, _LI_POOL_HOURS))
+                         for s in plan if keep and s["pool"]) if a]
 
     started = _li_clock()
     seen_urls: set[str] = {r["url"] for r in waiting}
@@ -4873,23 +5898,104 @@ def scrape_linkedin(with_inbox: bool = True) -> list[dict]:
     # the record that tells which searches only repeat others (2026-11-19).
     found_by: dict[str, set] = {}
     row_known: dict[str, bool] = {}
-    made_here: dict[str, dict] = {}      # url -> the row this read made for it
+    made_by: dict[str, dict] = {}        # url -> the search whose page made its row (2026-12-04)
     counts: Counter = Counter()
-    parts = {"lists": Counter(), "keyword": Counter()}      # requests, refused, answered, cards
+    parts = {"lists": Counter(), "keyword": Counter(), "again": Counter()}  # requests, refused, answered, cards
+    texts: Counter = Counter()           # job pages asked like search pages (2026-12-04)
     tally = [0, 0, 0]                    # descriptions fetched, needed, skipped on title
     batch: list[dict] = []
     pace, refusals, streak, halt, clean, top = _LI_PACE, 0, 0, "", 0, _LI_PACE
+    # What the search requests of this read cost (the pause after each, the
+    # waits after refusals; the waits alone), what the job pages cost (their
+    # number, the pauses before them and the waits after a refusal), and the
+    # pause still to come after the page just read (2026-12-04).
+    slept, paged, pending = [0.0, 0.0], [0, 0.0], [0.0]
+    silent = [0]                         # refusals since LinkedIn last answered anything
 
-    def publish() -> None:
+    def page_text(j: dict, owner: dict) -> bool:
+        """The job page of one new card, asked like a search page (2026-12-04):
+        a pause before it, one request, and after a refusal the lane's wait and
+        the slower pace; a refused page is asked again only after that wait,
+        and the lane stops after four waits without any answer. LinkedIn may
+        count job pages and search pages against one allowance, and job pages,
+        rarely refused, made a read that finds more new cards send more
+        requests a minute (a check of 4 December: twice the requests of a
+        read). So a job page waits until the read's requests so far, this one
+        included, come no faster than its search requests did on average. Once
+        LinkedIn has refused in the read, that is a search request at the
+        slowest pace plus the read's waits: the lists-first lane sends more
+        search requests in the same time, so its pace grows faster, and while
+        its lists are behind it re-reads cards it has seen and asks hardly any
+        job pages (simulations of 4 December: with the read's own average
+        instead, 17% refused and the lists behind, a read sent up to 209
+        requests against its 164). Without refusals all of this is the lane's
+        pause, as before. False: the lane stops."""
+        nonlocal pace, streak, halt, clean, top
+        while True:
+            searches = max(1, counts["requests"])
+            if slept[1] or texts["refused"]:     # LinkedIn has refused in this read
+                per_request = _LI_PACE_MAX + slept[1] / searches
+            else:
+                per_request = (slept[0] + pending[0]) / searches
+            spent = slept[0] + pending[0] + paged[1]
+            pause = max(pace, (counts["requests"] + paged[0] + 1) * per_request - spent)
+            elapsed = _li_clock() - started
+            # past the lane's time nothing more is asked; a longer pause than
+            # the lane's own is not begun when it would end past that time
+            if elapsed > _LI_SECONDS or (pause > pace and elapsed + pause > _LI_SECONDS):
+                counts["texts_left"] += 1
+                halt = halt or "time"
+                return False
+            answer: list = []
+            fetched, needed = tally[0], tally[1]
+            _enrich_jobspy_descriptions([j], quiet=True, stats=tally, linkedin_workers=1,
+                                        linkedin_pause=pause, once=answer)
+            if tally[1] == needed:
+                return True                         # no request: skipped on its title, or it had a text
+            paged[0] += 1
+            paged[1] += pause
+            owner["texts"] = owner.get("texts", 0) + 1
+            texts["asked"] += 1
+            if answer and answer[0] in _LI_REFUSED:
+                texts["refused"] += 1
+                # the wait of the search pages: an answered job page does not
+                # shorten the next one (only an answered search page does)
+                wait = _LI_WAITS[min(streak, len(_LI_WAITS) - 1)]
+                if silent[0] >= _LI_GIVE_UP_AFTER or _li_clock() - started + wait > _LI_SECONDS:
+                    halt = "refused"
+                    return False
+                streak += 1
+                silent[0] += 1
+                print(f"  [LinkedIn] job page refused: waiting {wait}s, then going on more slowly")
+                time.sleep(wait)
+                texts["waited_s"] += wait
+                paged[1] += wait
+                pace = min(pace * _LI_SLOWER, _LI_PACE_MAX)
+                top = max(top, pace)
+                clean = 0
+                continue
+            silent[0] = 0
+            if tally[0] == fetched:
+                texts["failed"] += 1                # no text: left for the email run's own fetch
+            return True
+
+    def publish() -> bool:
         """Descriptions for the cards found since the last call, then hand them over.
         They are fetched one at a time with the lane's own pause: LinkedIn
         refuses bursts, and two fetches at once between the search pages were
-        bursts."""
+        bursts. False: the lane must stop (a job page was refused too often)."""
         if not batch:
-            return
+            return True
         unseen = [j for j in batch if j["id"] not in KNOWN_JOB_IDS]
         counts["known"] += len(batch) - len(unseen)
+        going = True
         for j in unseen:
+            if on:
+                if going:
+                    going = page_text(j, made_by.get(j["url"], {}))
+                else:
+                    counts["texts_left"] += 1
+                continue
             # The lane's time counts the texts too: past it they are left for
             # the email run's own fetch (main._fill_missing_bodies), which asks
             # only for the postings that passed the checks before it.
@@ -4900,14 +6006,15 @@ def scrape_linkedin(with_inbox: bool = True) -> list[dict]:
                                         linkedin_workers=1, linkedin_pause=pace)
         results.extend(batch)
         batch.clear()
+        return going
 
-    for s in _li_order(plan, share):
+    for s in _li_order(plan, on, again):
         if _li_clock() - started > _LI_SECONDS:
             halt = "time"
             break
         outcome, body = _li_ask(s)
         counts["requests"] += 1
-        part = parts["lists" if s["pool"] else "keyword"]
+        part = parts["again" if s.get("again") else "lists" if s["pool"] else "keyword"]
         part["requests"] += 1
         n_cards, cards = _li_cards(body) if outcome == "ok" else (0, [])
         if outcome == "ok" and not n_cards and len(body.strip()) > _LI_EMPTY_PAGE_CHARS:
@@ -4929,6 +6036,9 @@ def scrape_linkedin(with_inbox: bool = True) -> list[dict]:
                   f"waiting {wait}s, then going on more slowly")
             time.sleep(wait)
             counts["waited"] += wait
+            slept[0] += wait
+            slept[1] += wait
+            silent[0] += 1
             pace = min(pace * _LI_SLOWER, _LI_PACE_MAX)
             top = max(top, pace)
             clean = 0
@@ -4942,11 +6052,13 @@ def scrape_linkedin(with_inbox: bool = True) -> list[dict]:
                 halt = "error"           # nothing answers at all: no point in asking 100 more
                 break
             time.sleep(pace)
+            slept[0] += pace
             continue
 
         counts["answered"] += 1
         part["answered"] += 1
         streak = 0
+        silent[0] = 0
         clean += 1
         if pace > _LI_PACE and clean >= _LI_EASE_AFTER:
             pace = max(_LI_PACE, pace / _LI_SLOWER)      # LinkedIn answers again: one step faster
@@ -4967,16 +6079,6 @@ def scrape_linkedin(with_inbox: bool = True) -> list[dict]:
                 1 for c in cards if re.search(r"rhine-westphalia|nordrhein-westfalen", c["location"], re.I))
         for c in new:
             if c["url"] in seen_urls:
-                # Since the parts take turns (2026-12-01) a keyword search can
-                # meet a posting before the list does. With the lists first it
-                # came from the list and carried its name (main._board_standing),
-                # or the list left it out for its title and said so.
-                held = made_here.get(c["url"]) if s["pool"] else None
-                if held is not None and "_board" not in held:
-                    if _li_tech_title(c["title"]):
-                        held["_board"] = s["key"]
-                    else:
-                        counts["pool_other"] += 1
                 continue
             if s["pool"] and not _li_tech_title(c["title"]):
                 counts["pool_other"] += 1
@@ -4991,50 +6093,135 @@ def scrape_linkedin(with_inbox: bool = True) -> list[dict]:
                 # planned before, a card not seen yet is new on it.
                 row["_board"] = s["key"]
             row_known[c["url"]] = row["id"] in KNOWN_JOB_IDS
-            made_here[c["url"]] = row
+            made_by[c["url"]] = s
             batch.append(row)
         if not new or n_cards < _LI_PAGE_SIZE:
             s["status"] = "end"
         elif s["depth"] and s["offset"] >= s["depth"]:
             s["status"] = "depth"
-        elif s["pool"] and s["stage"] == 1 and s["offset"] >= _LI_LIST_LIMIT:
+        elif s["pool"] and s["stage"] == 1 and s["offset"] >= _LI_LIST_LIMIT and not s.get("again"):
             s["status"] = "long"         # a list for NRW; one for all of Germany runs to the 1,000
         elif s["offset"] >= _LI_RESULT_LIMIT:
             s["status"] = "limit"
-        if len(batch) >= _LI_PUBLISH_EVERY:
-            publish()
+        if s.get("part") == "newest" and s["status"] == "end":
+            # Its newest results are read, and they held s["offset"] postings: at
+            # most that many can rank above an older result since the reading
+            # began, so the rest is read that much deeper (2026-12-04).
+            start, old_hours, _ = s["going_on"]
+            s.update(part="old", newest=s["offset"], offset=start, hours=old_hours, ids=set(), status="",
+                     depth=(s["depth"] or _LI_RESULT_LIMIT) + s["offset"])
+        pending[0] = pace
+        if len(batch) >= _LI_PUBLISH_EVERY and not publish():
+            break
+        pending[0] = 0.0
         time.sleep(pace)
+        slept[0] += pace
     publish()
 
+    for s in plan:
+        if s.get("part") == "newest" and s["status"] in _LI_DONE:
+            # Gone on with, its newest results reached the depth: more postings
+            # than that may have come in above the point, so the rest could not be
+            # joined on and the search is not read as far as planned (2026-12-04).
+            s["status"] = "newest"
     cut = [s for s in plan if s["status"] not in _LI_DONE]
     for s in cut:
         s["status"] = s["status"] or halt or "not reached"
+    for a in again:
+        a["status"] = a["status"] or halt or "not reached"
+
+    def complete(s: dict) -> bool:
+        # A keyword search that went on counts only with its rest read after its
+        # newest results, in this read (2026-12-04).
+        return s["status"] in _LI_DONE and (not s.get("continued") or s.get("part") == "old")
+
+    per_search = _li_search_yield(plan + again, found_by, row_known)
     # Everything found has been handed over above. If the run took the lane's
     # result as it stood before that (a snapshot), what was read to the end
     # afterwards reached nobody and must not count as read.
     recorded = "scrape_linkedin" not in _ABANDONED
-    if recorded:
-        for s in plan:
-            done = s["status"] in _LI_DONE
-            if s["pool"]:
-                # A list read this far gives up what it did not reach (sweep "from").
-                extra = {"restart": s["offset"] >= _LI_LIST_RESTART_CARDS}
-            else:
-                # How far a keyword search got, for the next read to go on (sweep "pass").
-                extra = {"continued": s["continued"]}
-                if s.get("pages") and not done:
-                    extra.update(pass_read=s["offset"], pass_hours=s["hours"])
-            sweep.record(s["key"], done, s["hours"], s["status"], read=s["offset"], **extra)
+    said: dict[str, list] = {}           # list -> its stretches as this email says them
+    only_here: dict[str, list] = {}
+    for s in plan:
+        name = s["key"].split("|", 1)[1]
+        done = s["status"] in _LI_DONE
+        if not keep:
+            if recorded:
+                sweep.record(s["key"], done, s["hours"], s["status"], read=s["offset"])
+            continue
+        if s["pool"]:
+            entries = [dict(e) for e in owed.get(s["key"], [])]
+            progress = sweep.mark_value(s["key"], "again")
+            if recorded:
+                a = next((x for x in again if x["list"] is s), None)
+                if a is not None and a["status"] in ("end", "limit"):
+                    for e in entries:
+                        if e["state"] == "open":
+                            e["state"] = "read"
+                elif a is not None and a.get("pages"):
+                    progress = {"since": a["since"].isoformat(timespec="seconds"), "read": a["offset"]}
+                if not done and s["offset"] >= _LI_LIST_RESTART_CARDS:
+                    # Read in part: the next read asks only for the hours since
+                    # this one (sweep "from"), and the rest is kept to be read again.
+                    entries.append({"since": (now - timedelta(hours=s["hours"])).isoformat(timespec="seconds"),
+                                    "until": stamp, "read": s["offset"], "at": stamp, "state": "open",
+                                    "said": ""})
+                    given_up[name] = given_up.get(name, 0) + s["hours"]
+                    progress = None              # a new stretch: the next reading again starts at its point
+            if not any(e["state"] == "open" for e in entries):
+                progress = None
+            if entries:
+                said[name] = [dict(e) for e in entries]
+            if not recorded:
+                continue
+            if with_inbox:
+                # An email run says them now (linkedin_lane_warnings); what it
+                # says was read again or lost leaves the mark once it is saved.
+                for e in entries:
+                    e["said"] = e["state"]
+                entries = [e for e in entries if e["state"] == "open"]
+            sweep.record(s["key"], done, s["hours"], s["status"], read=s["offset"],
+                         restart=s["offset"] >= _LI_LIST_RESTART_CARDS, owed=entries, again=progress)
+            continue
+        turns = _li_turns(sweep.mark_value(s["key"], "turns"))
+        if s.get("pages") and recorded:
+            turns = (turns + [[stamp, per_search[name][0], per_search[name][3]]])[-_LI_TURNS_KEPT:]
+        if turns:
+            only_here[name] = [len(turns), sum(t[1] for t in turns), sum(t[2] for t in turns)]
+        if not recorded:
+            continue
+        extra = {"continued": s["continued"]}
+        if s["continued"]:
+            if s.get("pages"):
+                extra["looked"] = True           # gone on with once: finished or closed now
+        elif done:
+            extra["looked"] = True
+        elif s.get("pages"):
+            # How far it got, for the next read to go on (sweep "pass").
+            extra.update(pass_read=s["offset"], pass_hours=s["hours"])
+        if s.get("pages"):
+            extra["turns"] = turns
+        sweep.record(s["key"], complete(s), s["hours"], s["status"], read=s["offset"], **extra)
     reasons = Counter(s["status"] for s in cut)
-    per_search = _li_search_yield(plan, found_by, row_known)
+    # Keyword searches not read as far as planned in the time the freshness
+    # rule lets an ad live: what they alone would find in it can be missed.
+    limit = _cfg.max_filter_age_hours()
+    unread_h: dict[str, int] = {}
+    for s in plan:
+        if keep and not s["pool"] and not complete(s):
+            covered = sweep.covered_until(s["key"])
+            hours = (now - covered).total_seconds() / 3600 if covered is not None else s["hours"]
+            if hours > limit:
+                unread_h[s["key"].split("|", 1)[1]] = round(hours)
     # Requests, answers and cards per part, and how many searches of each got
-    # a turn and were read as far as planned: whether the share works (2026-12-01).
+    # a turn and were read as far as planned: whether the order works.
     by_part = {}
-    for name, members in (("lists", [s for s in plan if s["pool"]]),
+    for name, members in (("lists", [s for s in plan if s["pool"]]), ("again", again),
                           ("keyword", [s for s in plan if not s["pool"]])):
         by_part[name] = {"searches": len(members), "turns": sum(1 for s in members if s.get("pages")),
-                         "done": sum(1 for s in members if s["status"] in _LI_DONE),
-                         **{k: parts[name][k] for k in ("requests", "refused", "answered", "cards")}}
+                         "done": sum(1 for s in members if complete(s)),
+                         **{k: parts[name][k] for k in ("requests", "refused", "answered", "cards")},
+                         "texts": sum(s.get("texts", 0) for s in members)}
     # keyword searches that went on where an earlier read had stopped
     by_part["keyword"]["continued"] = sum(1 for s in plan if s.get("continued") and s.get("pages"))
     LINKEDIN_REPORT.update({
@@ -5052,7 +6239,9 @@ def scrape_linkedin(with_inbox: bool = True) -> list[dict]:
         "pools": {s["key"].split("|", 1)[1]: {"read": s["offset"], "hours": s["hours"],
                                               "status": s["status"]}
                   for s in plan if s["pool"]},
-        "search_share": share, "parts": by_part, "lists_given_up_h": given_up,
+        "switch": "on" if on else "off", "parts": by_part, "lists_given_up_h": given_up,
+        "texts": {k: texts[k] for k in ("asked", "refused", "failed", "waited_s")} if on else {},
+        "owed": said, "only_here": only_here, "unread_h": unread_h,
     })
 
     why = ", ".join(f"{_LI_WHY.get(reason, reason)}: {n}" for reason, n in reasons.most_common())
@@ -5061,17 +6250,23 @@ def scrape_linkedin(with_inbox: bool = True) -> list[dict]:
           + f"; {counts['requests']} requests in {LINKEDIN_REPORT['seconds']}s, {refusals} refused"
           + (f" (waited {counts['waited']}s; pause up to {top:.1f}s, {pace:.1f}s at the end,"
              f" {counts['eased']} steps back down)" if refusals else ""))
-    lp, kp = by_part["lists"], by_part["keyword"]
-    print(f"  [LinkedIn] by part: full lists {lp['answered']} answered requests ({lp['refused']} refused), "
-          f"{lp['cards']} cards; keyword searches {kp['answered']} answered ({kp['refused']} refused), "
-          f"{kp['cards']} cards, {kp['turns']} of {kp['searches']} got a turn, {kp['done']} read to their end"
-          + (f", {kp['continued']} went on where an earlier read stopped" if kp["continued"] else "")
-          + (f" (at least {share:.0%} of the answered requests kept for them)" if share
-             else " (lists first: JOBHUNTER_LINKEDIN_SHARE=off)"))
-    if given_up:
-        print("  [LinkedIn] full lists read in part before, asked only for the hours since: " + "; ".join(
-            f"{name} {hours} h of the stretch since its last complete read no longer asked"
-            for name, hours in given_up.items()))
+    if on:
+        lp, kp, ap = by_part["lists"], by_part["keyword"], by_part["again"]
+        print(f"  [LinkedIn] by part: the full lists' new hours {lp['answered']} answered requests "
+              f"({lp['refused']} refused), {lp['cards']} cards, {lp['texts']} job pages"
+              + (f"; hours the lists gave up, read again: {ap['answered']} answered ({ap['refused']} refused), "
+                 f"{ap['texts']} job pages, {ap['done']} of {ap['searches']} lists to the end"
+                 if ap["searches"] else "")
+              + f"; keyword searches {kp['answered']} answered ({kp['refused']} refused), {kp['cards']} cards, "
+              f"{kp['texts']} job pages, {kp['turns']} of {kp['searches']} got a turn, "
+              f"{kp['done']} read as far as planned"
+              + (f", {kp['continued']} went on where an earlier read stopped" if kp["continued"] else ""))
+        print(f"  [LinkedIn] job pages asked like search pages: {texts['asked']}, {texts['refused']} refused"
+              + (f" (waited {texts['waited_s']}s)" if texts["refused"] else "")
+              + (f", {texts['failed']} without a text" if texts["failed"] else ""))
+        if given_up:
+            print("  [LinkedIn] full lists gave up hours in this read, kept to be read again: " + "; ".join(
+                f"{name} {hours} h" for name, hours in given_up.items()))
     print("  [LinkedIn] full lists: " + "; ".join(
         f"{name} {p['read']} in {p['hours']}h ({p['status']})"
         for name, p in LINKEDIN_REPORT["pools"].items()))
@@ -5098,30 +6293,53 @@ def scrape_linkedin(with_inbox: bool = True) -> list[dict]:
     return list(results)
 
 
-def _li_lists_read_in_part(r: dict) -> list[tuple[str, dict]]:
-    """The lists this run cut short after reading enough of them to give up the
-    rest (_LI_LIST_RESTART_CARDS), when the share is on: (name, its pool entry).
-    Only a run whose lane recorded its searches gives anything up: otherwise the
-    marks stay and the next read asks the same stretch again."""
-    if not r.get("search_share") or not r.get("recorded"):
-        return []
-    return [(name, p) for name, p in (r.get("pools") or {}).items()
-            if p.get("status") not in _LI_DONE and (p.get("read") or 0) >= _LI_LIST_RESTART_CARDS]
+def _li_owed_sentences(owed: dict) -> list[str]:
+    """What the email says about the hours the lists gave up (2026-12-04): every
+    stretch whose state no email has said yet."""
+    def item(name, e, read=False):
+        words = name.split("|", 1)[1].capitalize()
+        try:
+            span = f"{_li_hours(e)} hours ({_li_span_text(e['since'], e['until'])}"
+        except Exception:               # never lose the sentence over the clock text
+            span = f"the hours from {e.get('since')} to {e.get('until')} ("
+        return (f"'{words}' {span}" + (f"; {e['read']} postings of them read" if read and e.get("read") else "")
+                + ")")
+
+    groups = {state: [] for state in _LI_OWED_STATES}
+    for name, entries in (owed or {}).items():
+        for e in entries:
+            if e.get("state") in groups and e.get("state") != e.get("said"):
+                groups[e["state"]].append((name, e))
+    out = []
+    if groups["open"]:
+        out.append("LinkedIn: full lists that could not read all their hours: "
+                   + ", ".join(item(n, e, read=True) for n, e in groups["open"])
+                   + ". These hours are asked for again while they are fresh.")
+    if groups["read"]:
+        out.append("LinkedIn: full lists that read again hours they had missed: "
+                   + ", ".join(item(n, e) for n, e in groups["read"]) + ".")
+    if groups["lost"]:
+        out.append("LinkedIn: full lists that lost hours: " + ", ".join(item(n, e) for n, e in groups["lost"])
+                   + ". They went past the freshness rule before they could be read again, so an ad in "
+                   "them is missed unless a keyword search found it.")
+    return out
 
 
 def _li_keyword_turns(r: dict) -> str:
-    """'the keyword searches 19 of 38 answered requests: ...' (after "This run
-    gave"), or '' without the share."""
+    """'the full lists' new hours 19 of 38 answered requests, ...' (after "This
+    run gave"), or '' with the switch off."""
     parts = r.get("parts") or {}
     kp = parts.get("keyword")
-    if not r.get("search_share") or not kp:
+    if r.get("switch") != "on" or not kp:
         return ""
     answered = sum(p.get("answered", 0) for p in parts.values())
+    lp, ap = parts.get("lists") or {}, parts.get("again") or {}
     going_on = kp.get("continued") or 0
-    return (f"the keyword searches {kp['answered']} of {answered} answered requests: {kp['turns']} of "
-            f"{kp['searches']} got a turn"
+    return (f"the full lists' new hours {lp.get('answered', 0)} of {answered} answered requests, the keyword "
+            f"searches {kp['answered']}: {kp['turns']} of {kp['searches']} got a turn"
             + (f" ({going_on} where an earlier read had stopped)" if going_on else "")
-            + f", {kp['done']} were read to their end")
+            + f", {kp['done']} were read as far as planned"
+            + (f"; the hours the lists gave up {ap.get('answered', 0)}" if ap.get("searches") else ""))
 
 
 def linkedin_lane_note() -> str:
@@ -5135,10 +6353,6 @@ def linkedin_lane_note() -> str:
         main_reason = max(reasons, key=reasons.get)
         why = _LI_WHY.get(main_reason, "the lane stopped early")
         text += f"; {r['cut_short']} were cut short ({why}) and are asked first in the next run"
-        in_part = _li_lists_read_in_part(r)
-        if in_part:
-            text += (" (the full lists " + ", ".join(f"'{name}'" for name, _ in in_part)
-                     + " only for the hours since this run)")
         turns = _li_keyword_turns(r)
         if turns:
             text += "; this run gave " + turns
@@ -5149,9 +6363,11 @@ def linkedin_lane_note() -> str:
 
 def linkedin_lane_warnings(hours: int = 48) -> list[str]:
     """A warning once a search has gone unread for longer than the freshness
-    rule allows: from then on, what it finds late is dropped as too old. A
-    list that this run read only in part (2026-12-01) is said on its own: what
-    it did not reach is not asked again."""
+    rule allows: from then on, what it finds late is dropped as too old.
+    With the lane of 4 December 2026: every hour a full list gave up, read
+    again or lost that no email has said yet, and the keyword searches not
+    read as far as planned within the freshness rule's hours, which clears
+    once every keyword search is read in that time."""
     import sweep
     out = []
     unreadable = LINKEDIN_REPORT.get("unreadable_pages", 0)
@@ -5169,33 +6385,25 @@ def linkedin_lane_warnings(hours: int = 48) -> list[str]:
         out.append(f"LinkedIn: the list for all of Germany '{name.split('|', 1)[1]}' reached LinkedIn's "
                    f"limit of {_LI_RESULT_LIMIT} postings for {p.get('hours')} hours; the postings past it "
                    f"were not read.")
-    in_part = _li_lists_read_in_part(LINKEDIN_REPORT)
-    if in_part:
-        def last_end(name: str) -> str:
-            # The LinkedIn-only reads in between are counted too: read in
-            # part there, the list's last complete read stays where it was.
-            unread = sweep.hours_unread("linkedin|" + name)
-            return f"; last read to its end {unread:.0f} hours before this run" if unread else ""
-
-        out.append("LinkedIn: full lists that could not be read to their end in this run: " + ", ".join(
-            f"'{name}' {p['read']} postings of {p['hours']} hours read ({_LI_WHY.get(p['status'], p['status'])}"
-            f"{last_end(name)})" for name, p in in_part)
-            + ". What was not reached is not asked again: the next read asks only for the hours since this "
-            "run, so an ad in the rest is missed unless a keyword search finds it.")
     late = sweep.overdue(hours, "linkedin|")
-    # Those lists are said above: they do not find later what they gave up.
-    late = [(key, h) for key, h in late if key.split("|", 1)[1] not in dict(in_part)]
+    if LINKEDIN_REPORT.get("switch") != "on":
+        if late:
+            lists = sum(1 for key, _ in late if not key.startswith("linkedin|q|"))
+            out.append(f"LinkedIn: {len(late)} searches ({lists} of them full lists) have not been read as "
+                       f"far as planned for more than {hours} hours (longest: {late[0][1]:.0f} h). "
+                       f"What they find later can be too old for the freshness rule.")
+        return out
+    out += _li_owed_sentences(LINKEDIN_REPORT.get("owed"))
+    # The lists are said above, hour by hour: their new hours are read first.
+    late = [key for key, _ in late if not key.startswith(("linkedin|nrw|", "linkedin|de|"))]
     if late:
-        # Only nrw| and de| are full lists; nrwq| (2026-11-18) are keyword
-        # searches with NRW as location and were counted as lists until 2026-12-01.
-        lists = sum(1 for key, _ in late if key.startswith(("linkedin|nrw|", "linkedin|de|")))
-        text = (f"LinkedIn: {len(late)} searches ({lists} of them full lists) have not been read as "
-                f"far as planned for more than {hours} hours (longest: {late[0][1]:.0f} h). "
-                f"What they find later can be too old for the freshness rule.")
-        turns = _li_keyword_turns(LINKEDIN_REPORT)
-        if turns:
-            text += f" This run gave {turns}."
-        out.append(text)
+        rows = sweep.outcomes("linkedin|")
+        keyword = [k for k in rows if not k.startswith(("linkedin|nrw|", "linkedin|de|"))]
+        day = sum(1 for k in keyword if rows[k]["complete"] or 0 < sweep.hours_unread(k) <= 24)
+        out.append(f"LinkedIn: {len(late)} of {len(keyword)} keyword searches were not read as far as planned "
+                   f"in the last {hours} hours, so ads that only they would find can be missed; "
+                   f"{day} {'was' if day == 1 else 'were'} read in the last day. What each search found "
+                   f"that no other search found is in the run statistics (linkedin_lane, only_here).")
     return out
 
 
@@ -6719,6 +7927,9 @@ def scrape_all() -> list[dict]:
     _robots.reset()
     with _BODY_LOCK:
         _BODY_OUTCOMES.clear()
+        _TEXT_REFUSED.clear()
+    TEXT_FETCH_REPORT.clear()
+    _wd_run_reset()           # refusals and Workday lists are this run's alone (2026-12-09)
     all_jobs: list[dict] = []
 
     scrapers_in_order = [
@@ -6786,6 +7997,7 @@ def scrape_all() -> list[dict]:
         scrape_join,               # join.com (best-effort, no confirmed public endpoint)
         scrape_company_pages,      # Generic German company pages (restored, noisy but attempted)
         scrape_brave_search,       # Brave web search API
+        scrape_claude_web_search,  # web search through the Claude API, until 2026-12-13 (web_search.py)
         # scrape_web_search OFF since 2026-11-19 (owner's word): the
         # duckduckgo_search library sends these searches to bing.com/search,
         # which robots.txt disallows for every user agent, and its requests
@@ -6803,6 +8015,18 @@ def scrape_all() -> list[dict]:
                              for s in scrapers_in_order if s is not scrape_linkedin_guest]
     else:
         scrapers_in_order = [s for s in scrapers_in_order if s is not scrape_linkedin]
+    # Sources left out on purpose (2026-12-04, source_cadence.py): Brave while it
+    # is switched off, and the slow sources until their hours have passed. They
+    # are not called at all, and the run says why.
+    import source_cadence
+    try:
+        source_cadence.begin()
+        skip = source_cadence.plan([s.__name__ for s in scrapers_in_order], brave_max_queries=_BRAVE_MAX_QUERIES)
+    except Exception as e:                   # a refinement: on any fault every source is asked
+        print(f"  [Plan] could not work out which sources to leave out ({type(e).__name__}): all are asked")
+        skip = {}
+        source_cadence.SKIPPED.clear()
+    scrapers_in_order = [s for s in scrapers_in_order if s.__name__ not in skip]
     _ABANDONED.clear()
     with _BOARDS_LOCK:
         _BOARDS_READ.clear()
@@ -6820,6 +8044,10 @@ def scrape_all() -> list[dict]:
         jobs, timed_out = _run_scraper_guarded(scraper)
         if not timed_out:
             _boards_done(scraper.__name__)       # its result is taken: its boards were read
+            try:
+                source_cadence.done(scraper.__name__)   # a slow source read in time waits its hours again
+            except Exception:
+                pass
         if timed_out:
             print(f"  [{scraper.__name__}] TIMED OUT after {SCRAPER_TIMEOUT_SECONDS}s "
                   f"\u2014 abandoned, continuing with the other sources")

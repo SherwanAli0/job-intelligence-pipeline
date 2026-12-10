@@ -8,6 +8,7 @@ from types import SimpleNamespace as NS
 import pytest
 
 import scorer
+from answer_keys import keyed_response, keyed_text
 
 
 @pytest.fixture(autouse=True)
@@ -31,7 +32,8 @@ def _batch_result(custom_id, scores_json=None, errored=False):
 
 
 class FakeClient:
-    """messages.create + messages.batches.* with programmable behaviour."""
+    """messages.create + messages.batches.* with programmable behaviour. Every
+    answer carries the key of the job at each index (2026-12-09, answer_keys)."""
     def __init__(self, batch_results=None, statuses=None, sync_text=None):
         self.cancelled = False
         self.created_requests = None
@@ -47,7 +49,12 @@ class FakeClient:
                 return NS(id=batch_id, processing_status=status)
 
             def results(self, batch_id):
-                yield from (batch_results or [])
+                prompts = {r["custom_id"]: r["params"]["messages"][0]["content"]
+                           for r in outer.created_requests or []}
+                for res in batch_results or []:
+                    if res.result.type == "succeeded":
+                        res.result.message = keyed_response(res.result.message, prompts.get(res.custom_id, ""))
+                    yield res
 
             def cancel(self, batch_id):
                 outer.cancelled = True
@@ -57,8 +64,8 @@ class FakeClient:
 
             @staticmethod
             def create(**kw):
-                return NS(content=[NS(type="text", text=sync_text or
-                          '{"scores": [{"index": 0, "score": 50, "reason": "sync"}]}')])
+                return NS(content=[NS(type="text", text=keyed_text(sync_text or
+                          '{"scores": [{"index": 0, "score": 50, "reason": "sync"}]}', kw))])
 
         self.messages = Messages()
 
@@ -66,12 +73,14 @@ class FakeClient:
 class TestApplyScores:
     def test_structured_object_format(self):
         batch = _jobs(1)
-        scorer._apply_scores(batch, '{"scores": [{"index": 0, "score": 77, "reason": "r"}]}')
+        scorer._apply_scores(batch, keyed_text('{"scores": [{"index": 0, "score": 77, "reason": "r"}]}',
+                                               scorer._build_prompt(batch)))
         assert batch[0]["score"] == 77
 
     def test_legacy_array_format_still_parses(self):
         batch = _jobs(1)
-        scorer._apply_scores(batch, '[{"index": 0, "score": 42, "reason": "r"}]')
+        scorer._apply_scores(batch, keyed_text('[{"index": 0, "score": 42, "reason": "r"}]',
+                                               scorer._build_prompt(batch)))
         assert batch[0]["score"] == 42
 
 
@@ -82,8 +91,10 @@ class TestThinkingConfig:
         kw = scorer._thinking_kwargs(scorer.SONNET_MODEL)
         assert kw == {"thinking": {"type": "disabled"}}
 
-    def test_haiku_sends_no_thinking_field(self):
-        assert scorer._thinking_kwargs(scorer.HAIKU_MODEL) == {}
+    def test_haiku_4_5_sends_no_thinking_field(self):
+        # 2026-12-04: the scoring model is Claude Haiku 5.5, which gets the
+        # field (tests/test_fixes_1204_haiku_55.py); Haiku 4.5 still gets none.
+        assert scorer._thinking_kwargs(scorer.HAIKU_45_MODEL) == {}
 
 
 class TestBatchAPIPath:
@@ -178,8 +189,9 @@ class TestTimeoutKeepsCompletedWork:
             def results(self, _id):
                 payload = '{"scores":[{"index":0,"score":77,"reason":"ok"}]}'
                 for gi in (0, 2):          # only these two completed
+                    keyed = keyed_text(payload, scorer._build_prompt(groups[gi][0]))
                     msg = type("M", (), {
-                        "content": [type("T", (), {"type": "text", "text": payload})()],
+                        "content": [type("T", (), {"type": "text", "text": keyed})()],
                         "usage": None})()
                     yield type("R", (), {
                         "custom_id": f"g{gi}",

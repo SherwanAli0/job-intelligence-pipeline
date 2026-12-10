@@ -172,8 +172,9 @@ def _job(**kw):
 
 def test_prompt_is_unchanged_without_evidence():
     j = _job()
+    # Every job of a request carries its key since 2026-12-09 (scorer._job_keys), evidence or not.
     expected = scorer.USER_TEMPLATE.format(n=1, jobs_block=(
-        "[0] Title: Data Scientist\n    Company: Acme\n    Location: Bonn\n"
+        "[0] Title: Data Scientist\n    Key: " + scorer._job_keys([j])[0] + "\n    Company: Acme\n    Location: Bonn\n"
         "    Description snippet: " + j["description"][:1500]))
     assert scorer._build_prompt([j]) == expected
     assert "evidence" not in scorer._build_prompt([j]).lower()

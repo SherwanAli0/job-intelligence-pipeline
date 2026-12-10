@@ -8,6 +8,7 @@ import json
 import pytest
 
 import scorer
+from answer_keys import keyed_text
 
 
 # -- Fake Anthropic clients ----------------------------------------------------
@@ -18,7 +19,8 @@ class _Resp:
 
 
 def make_client(text=None, exc=None, texts=None):
-    """Client returning fixed text, raising, or yielding a sequence."""
+    """Client returning fixed text, raising, or yielding a sequence. Each verdict
+    in the text gets the key of the job at its index (2026-12-09, answer_keys)."""
     seq = list(texts) if texts else None
 
     class C:
@@ -29,10 +31,10 @@ def make_client(text=None, exc=None, texts=None):
                     item = seq.pop(0)
                     if isinstance(item, Exception):
                         raise item
-                    return _Resp(item)
+                    return _Resp(keyed_text(item, kw))
                 if exc:
                     raise exc
-                return _Resp(text)
+                return _Resp(keyed_text(text, kw))
     return C
 
 

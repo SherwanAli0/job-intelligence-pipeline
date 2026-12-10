@@ -32,6 +32,7 @@ import evidence
 import main
 import scorer
 import scrapers
+from answer_keys import keyed_entries, keyed_response
 
 
 @pytest.fixture
@@ -243,7 +244,8 @@ def _answer(entries):
 
 
 class _Model:
-    """messages.create gives every request the answer `reply(titles)`."""
+    """messages.create gives every request the answer `reply(titles)`, each verdict with
+    the key of the job at its index (2026-12-09, answer_keys)."""
 
     def __init__(self, reply):
         self.calls = []
@@ -253,7 +255,8 @@ class _Model:
             @staticmethod
             def create(**kw):
                 outer.calls.append(kw)
-                return reply(re.findall(r"^\[\d+\] Title: (.*)$", kw["messages"][0]["content"], re.M))
+                return keyed_response(reply(re.findall(r"^\[\d+\] Title: (.*)$", kw["messages"][0]["content"], re.M)),
+                                      kw)
 
         self.messages = _Messages()
 
@@ -286,7 +289,8 @@ class TestTheKindOfACap:
         assert item["properties"]["cap_kind"] == {"type": "string", "enum": list(scorer._CAP_KINDS)}
         assert item["properties"]["uncapped_score"] == {"type": "integer"}
         assert item["properties"]["cap"] == {"type": "integer"}            # as before
-        assert item["required"] == ["index", "score", "reason"]              # both new fields are optional
+        # both new fields are optional; the key of the job is required since 2026-12-09
+        assert item["required"] == ["key", "index", "score", "reason"]
         assert {"place", "german", "work_authorization", "domain", "experience", "other"} <= set(scorer._CAP_KINDS)
 
     def test_the_output_format_asks_for_both_and_names_every_kind(self):
@@ -396,7 +400,16 @@ class TestIncompleteAndInconsistentAnswers:
         j = _judge(monkeypatch, reason="Tier 2", **entry)
         assert j["score"] == 30 and j["reason"].startswith("Tier 2")
 
-    def test_a_score_without_the_cap_above_100_counts_as_100(self, monkeypatch):
+    def test_a_score_without_the_cap_above_100_is_never_used(self, monkeypatch):
+        # 2026-12-09: it counted as 100 until then (one answer gave 103); now the model's own
+        # score stays, and the number is kept on the job for the archive.
+        monkeypatch.delenv("JOBHUNTER_SCORE_CAP_RAISE", raising=False)
+        j = _judge(monkeypatch, score=15, reason="Capped at 15: Hamburg", cap=15, cap_kind="place",
+                   uncapped_score=130)
+        assert j["score"] == 15 and j["uncapped_score"] == 130 and j["cap_refused"] is True
+
+    def test_with_the_raise_switch_old_a_score_without_the_cap_above_100_counts_as_100(self, monkeypatch):
+        monkeypatch.setenv("JOBHUNTER_SCORE_CAP_RAISE", "old")
         j = _judge(monkeypatch, score=15, reason="Capped at 15: Hamburg", cap=15, cap_kind="place",
                    uncapped_score=130)
         assert j["score"] == 100 and j["uncapped_score"] == 130
@@ -461,7 +474,8 @@ class TestTheBatchRouteAndTheArchive:
                 return NS(id=batch_id, processing_status="ended")
 
             def results(self, batch_id):
-                yield NS(custom_id="g0", result=NS(type="succeeded", message=_answer(entries)))
+                yield NS(custom_id="g0", result=NS(type="succeeded",
+                                                   message=_answer(keyed_entries(entries, scorer._build_prompt(g0)))))
 
         model = _Model(lambda t: _answer([]))
         model.messages.batches = _Batches()

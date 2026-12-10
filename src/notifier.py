@@ -129,12 +129,27 @@ def _by_hand_html(by_hand: list[dict] | None) -> str:
     # 2026-12-01) also when copies of the job were merged into it before the
     # filters, for example a German ad with its full text: their links follow
     # the row, so the readable copy is one click away (2026-12-02).
+    # A link only when it is http(s), as in _also_html (2026-12-04).
+    # A row let through because the same role was emailed before for another
+    # town says so here too, as a scored row does (2026-12-04): web-search rows
+    # whose page gives no ad text come to this list.
+    def link(j):
+        url, title = str(j.get("url") or ""), escape(str(j.get("title") or ""))
+        if not url.lower().startswith("http"):
+            return title
+        return (f'<a href="{escape(url, quote=True)}" style="color:#1d4ed8;text-decoration:none;">'
+                f'{title}</a>')
+    # A row whose ad text could not be fetched in its last attempt says so
+    # (2026-12-09, follow-up: main._body_retry_rows).
+    def text_note(j):
+        note = str(j.get("_text_note") or "")
+        return (f'<br><span style="color:#6b7280;font-size:12px;">{escape(note)}</span>'
+                if note else "")
     items = "".join(
-        f'<div style="margin-top:4px;">&bull; <a href="{escape(str(j.get("url") or ""), quote=True)}" '
-        f'style="color:#1d4ed8;text-decoration:none;">{escape(str(j.get("title") or ""))}</a>'
+        f'<div style="margin-top:4px;">&bull; {link(j)}'
         f' <span style="color:#6b7280;">{escape(str(j.get("company") or ""))}'
         f'{", " + escape(str(j.get("location") or "")) if j.get("location") else ""}</span>'
-        f'{_also_html(j)}</div>'
+        f'{_also_html(j)}{_other_site_html(j)}{text_note(j)}</div>'
         for j in shown)
     # main.node_filter keeps the rest unseen, so the next email lists them.
     more = (f'<div style="margin-top:4px;color:#6b7280;">and {len(by_hand) - len(shown)} more '
@@ -182,6 +197,24 @@ def _also_html(j: dict) -> str:
     return f'<br><span style="color:#6b7280;font-size:12px;">Same job {" · ".join(parts)}</span>'
 
 
+def _other_site_html(j: dict) -> str:
+    """The same role was emailed before for another town (main.node_filter,
+    2026-12-04): the row says so, with the earlier town and day. Escaped."""
+    sites = [s for s in (j.get("_other_site") or []) if isinstance(s, dict) and s.get("towns")]
+    if not sites:
+        return ""
+    parts = []
+    for s in sites[:3]:
+        day = str(s.get("date") or "")
+        try:
+            day = date.fromisoformat(day).strftime("%d %b %Y").lstrip("0")
+        except ValueError:
+            pass
+        parts.append(f"{html.escape(str(s['towns']))}" + (f" ({html.escape(day)})" if day else ""))
+    return ('<br><span style="color:#6b7280;font-size:12px;">Same role emailed before for another site: '
+            + "; ".join(parts) + "</span>")
+
+
 def _build_html(jobs: list[dict], warnings: list[str] | None = None,
                 notes: list[str] | None = None, by_hand: list[dict] | None = None) -> str:
     today = date.today().strftime("%d %b %Y")
@@ -208,8 +241,11 @@ def _build_html(jobs: list[dict], warnings: list[str] | None = None,
         )
     # Plain facts about this run (which sources were checked), in grey. Not
     # warnings: they are the proof that a quiet day was a checked day.
+    # Five since 2026-12-04: a run every two hours already has four, and the
+    # web-search line is the fifth.
     if notes:
-        items = "".join(f"<div>{n}</div>" for n in notes[:4])
+        # Escaped like everything else that comes from a board (2026-12-04).
+        items = "".join(f"<div>{html.escape(str(n), quote=False)}</div>" for n in notes[:5])
         warn_html += (
             f'<div style="background:#f9fafb;border:1px solid #e5e7eb;color:#4b5563;'
             f'border-radius:8px;padding:8px 14px;margin:10px 28px 0;font-size:12px;">'
@@ -243,30 +279,34 @@ def _build_html(jobs: list[dict], warnings: list[str] | None = None,
 
         # -- Enrichment extras (all additive; render only when present) --------
         # Direct-apply link: apply at the company's own ATS, not the board relay.
-        apply_url = (j.get("apply_url") or "").strip()
+        # Every value below comes from a job board or the model's answer and is
+        # escaped; a link is a link only when it is http(s) (2026-12-04: title,
+        # company, place, reason, salary and contact went in as they were).
+        esc = lambda value: html.escape(str(value or ""))              # noqa: E731
+        apply_url = str(j.get("apply_url") or "").strip()
         apply_html = (
-            f' &nbsp;<a href="{apply_url}" style="color:#16a34a;font-size:12px;'
+            f' &nbsp;<a href="{html.escape(apply_url, quote=True)}" style="color:#16a34a;font-size:12px;'
             f'font-weight:600;text-decoration:none;">⚡ apply direct</a>'
         ) if apply_url and apply_url.lower().startswith("http") else ""
 
         # Salary band
-        salary = (j.get("salary") or "").strip()
+        salary = str(j.get("salary") or "").strip()
         salary_html = (
-            f'<span style="color:#059669;font-size:12px;"> · 💶 {salary}</span>'
+            f'<span style="color:#059669;font-size:12px;"> · 💶 {esc(salary)}</span>'
         ) if salary else ""
 
         # Named contact / email / phone pulled from the ad body
-        contact = (j.get("contact") or "").strip()
+        contact = str(j.get("contact") or "").strip()
         contact_html = (
-            f'<br><span style="color:#0369a1;font-size:12px;">📇 {contact}</span>'
+            f'<br><span style="color:#0369a1;font-size:12px;">📇 {esc(contact)}</span>'
         ) if contact else ""
 
         # Keyword-gap tailoring hint
         mk = j.get("missing_keywords") or []
-        hint = (j.get("cv_hint") or "").strip()
+        hint = esc(str(j.get("cv_hint") or "").strip())
         tailor_html = ""
         if mk or hint:
-            kw = ", ".join(str(x) for x in mk[:8])
+            kw = ", ".join(esc(x) for x in mk[:8])
             kw_line = (f'<b>Tailor \u2014 add/emphasise:</b> {kw}' if kw else "")
             hint_line = (f'<br>{hint}' if hint else "")
             tailor_html = (
@@ -280,9 +320,9 @@ def _build_html(jobs: list[dict], warnings: list[str] | None = None,
         kit_html = ""
         if kit:
             qa = "".join(
-                f'<div style="margin-top:4px;"><b style="color:#3730a3;">Q: {x["q"]}</b>'
-                f'<br><span style="color:#4b5563;">A: {x["a"]}</span></div>'
-                for x in kit[:6]
+                f'<div style="margin-top:4px;"><b style="color:#3730a3;">Q: {esc(x.get("q"))}</b>'
+                f'<br><span style="color:#4b5563;">A: {esc(x.get("a"))}</span></div>'
+                for x in kit[:6] if isinstance(x, dict)
             )
             kit_html = (
                 f'<div style="margin-top:5px;padding:6px 9px;background:#eef2ff;'
@@ -306,7 +346,7 @@ def _build_html(jobs: list[dict], warnings: list[str] | None = None,
                 f'<span style="background:{wcol};color:#fff;padding:1px 6px;'
                 f'border-radius:8px;font-size:10px;font-weight:700;margin-right:6px;">{wtxt}</span>'
             )
-        row_notes = _also_html(j)
+        row_notes = _also_html(j) + _other_site_html(j)
         # Shown with the higher score of another copy of the job
         # (main._one_row_per_job); the reason below is this copy's own and can
         # name a cap under that score (2026-12-02).
@@ -369,14 +409,18 @@ def _build_html(jobs: list[dict], warnings: list[str] | None = None,
         # Evidence table rides on tailor_html so the flag-off HTML is byte-identical.
         tailor_html += _evidence_html(j)
 
+        url = str(j.get("url") or "")
+        title_html = (
+            f'<a href="{html.escape(url, quote=True)}" style="font-weight:600;color:#111827;'
+            f'text-decoration:none;font-size:14px;">\n              {esc(j.get("title"))}\n            </a>'
+            if url.lower().startswith("http") else
+            f'<span style="font-weight:600;color:#111827;font-size:14px;">{esc(j.get("title"))}</span>')
         row_html = f"""
         <tr{' style="opacity:0.75;"' if (j.get('near_miss') or j.get('ghost')) else ''}>
           <td style="padding:10px 8px;border-bottom:1px solid #e5e7eb;">
-            <a href="{j['url']}" style="font-weight:600;color:#111827;text-decoration:none;font-size:14px;">
-              {j['title']}
-            </a>{badge}{ghost_html}{apply_html}<br>
-            {where_html}{form_html}<span style="color:#6b7280;font-size:13px;">{j['company']} · {j['location']}{salary_html}</span>{contact_html}{row_notes}<br>
-            <span style="color:#6b7280;font-size:12px;font-style:italic;">{j.get('reason','')}</span>
+            {title_html}{badge}{ghost_html}{apply_html}<br>
+            {where_html}{form_html}<span style="color:#6b7280;font-size:13px;">{esc(j.get('company'))} · {esc(j.get('location'))}{salary_html}</span>{contact_html}{row_notes}<br>
+            <span style="color:#6b7280;font-size:12px;font-style:italic;">{esc(j.get('reason', ''))}</span>
             {tailor_html}
             {kit_html}
           </td>
@@ -384,7 +428,7 @@ def _build_html(jobs: list[dict], warnings: list[str] | None = None,
             <span style="background:{color};color:#fff;padding:3px 10px;border-radius:12px;font-size:13px;font-weight:600;">
               {j['score']} \u2014 {label}
             </span><br>
-            <span style="color:#9ca3af;font-size:11px;">{j['source']}</span>
+            <span style="color:#9ca3af;font-size:11px;">{esc(j.get('source'))}</span>
           </td>
         </tr>"""
         if j.get("near_miss"):

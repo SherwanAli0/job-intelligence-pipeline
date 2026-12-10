@@ -176,7 +176,7 @@ class TestTheAuditLineSaysWhy:
         monkeypatch.setattr(main, "_ever_shown_keys", lambda: set())
         monkeypatch.setattr(main, "_fill_missing_bodies", lambda js: [])
         monkeypatch.setattr(main, "_skill_radar", lambda js: None)
-        monkeypatch.setattr(main, "_body_retry_ids", lambda: set())
+        monkeypatch.setattr(main, "_body_retry_ids", lambda reads=None: set())
         monkeypatch.setattr(config, "is_catchup", lambda today=None: False)
         out = main.node_filter({"seen": {}, "all_jobs": jobs})
         return {j["id"] for j in out["new_jobs"]}, {r["id"]: r for r in main._RUN_AUDIT}

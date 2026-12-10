@@ -371,7 +371,9 @@ class TestAShortWebRowKeptAsTheEnglishCopy:
         (kept,) = main._dedup_cross_source([web, german])
         assert kept["id"] == "web" and kept["_merged_ids"] == ["li"]
         out, audit = run_filter([kept])
-        assert out["new_jobs"] == [] and audit == {}                     # nothing dropped
+        assert out["new_jobs"] == [] and not [r for r in audit.values() if r["stage"] != "merged"]
+        # nothing dropped; the merged copy's row names the row it went with (2026-12-04)
+        assert (audit["li"]["stage"], audit["li"]["into_id"]) == ("merged", "web")
         assert [j["id"] for j in out["by_hand"]] == ["web"]
         box = notifier._by_hand_html(out["by_hand"])
         assert "To check by hand" in box and "Same job also on" in box

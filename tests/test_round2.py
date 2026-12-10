@@ -305,7 +305,7 @@ class TestSameLinkNewTitle:
         monkeypatch.setattr(main, "_ever_shown_url_hashes", lambda: {main._url_hash(old)})
         monkeypatch.setattr(main, "_fill_missing_bodies", lambda js: [])
         monkeypatch.setattr(main, "_skill_radar", lambda js: None)
-        monkeypatch.setattr(main, "_body_retry_ids", lambda: set())
+        monkeypatch.setattr(main, "_body_retry_ids", lambda reads=None: set())
         out = main.node_filter({"seen": {}, "all_jobs": [repost, other]})
         ids = {j["id"] for j in out["new_jobs"]}
         assert "new" not in ids, "same link, edited title: already emailed"

@@ -261,9 +261,10 @@ def _loose_from_key(k: str) -> str:
 #      the same title words in the same order once filler words go and German
 #      title words are put into English ("Praktikum im Bereich Customer
 #      Analytics & Insights", "Internship Customer Analytics & Insights"); or a
-#      German and an English title with the same words in any order, or, when
-#      the German title is mostly words put into English, one word in five
-#      apart ("autonomen" against "automated").
+#      German and an English title with the same words in any order, every
+#      word with its counterpart ("autonomen Fahren" against "automated
+#      driving" through a short phrase list; since 2026-12-04 no word may
+#      differ).
 # A wrong merge hides a job for good, a missed one repeats a row, so every
 # condition errs towards two rows: two different jobs of one employer ("AI
 # Security and Compliance Intern" and "Data Analytics and HSE Engagement
@@ -699,15 +700,40 @@ def _language_copies(a: _Ident, b: _Ident) -> bool:
         return False
     if a.tokens == b.tokens:
         return True
-    # One word in five apart, only where the German title is mostly words put
-    # into English: DLR's "autonomen Fahren" is "automated driving" in its
-    # English ad. One German word in an English title is no language version:
-    # MSX International's "Data and AI Expert Aftersales - Automotive" and
-    # "Data and AI Expert Vertrieb - Automotive" are two jobs.
-    de = a if a.lang == "de" else b
-    shared = len(a.tokens & b.tokens)
-    return (de.share >= 0.5 and shared >= 4
-            and 5 * shared >= 4 * max(len(a.tokens), len(b.tokens)))
+    # Otherwise every word of one title must have its counterpart in the
+    # other, through the word list above (2026-12-04). Until then one word in
+    # five could differ, and two jobs of one employer became one row:
+    # "Werkstudent Datenanalyse und KI Entwicklung im Vertrieb" and "Working
+    # Student Data Analysis and AI Development in Marketing" (the check of 4
+    # December 2026; the Vertrieb ad was marked seen with no verdict). The
+    # word that differs is mostly the one that names the department, the
+    # field, the product, the technology or the place, so no word may differ:
+    # when in doubt, two rows. DLR's "autonomen Fahren" against "automated
+    # driving" is a counterpart of its own (_EN_COUNTERPART_PHRASES).
+    return _counterpart_tokens(a.seq) == _counterpart_tokens(b.seq)
+
+
+# Established English words that the one-to-one word list cannot give: the
+# English ad of a job can use another word than the translation of the German
+# ad's word. DLR advertised "Virtuelles Labor für KI im autonomen Fahren" as
+# "Virtual laboratory for AI in automated driving" (30 November 2026). Kept as
+# phrases, so "Automated Systems" and "Autonome Systeme" stay two jobs.
+_EN_COUNTERPART_PHRASES = {("automated", "driving"): ("autonomous", "driving")}
+
+
+def _counterpart_tokens(seq: tuple) -> frozenset:
+    """The title's English words with each counterpart phrase said one way."""
+    out, i = [], 0
+    while i < len(seq):
+        for phrase, same in _EN_COUNTERPART_PHRASES.items():
+            if tuple(seq[i:i + len(phrase)]) == phrase:
+                out.extend(same)
+                i += len(phrase)
+                break
+        else:
+            out.append(seq[i])
+            i += 1
+    return frozenset(out)
 
 
 def _one_job(a: _Ident, b: _Ident) -> bool:
@@ -834,9 +860,25 @@ def _text_judged(j: dict) -> bool:
 
 
 def _copy_note(j: dict) -> dict:
-    """What the email row and the emailed memory keep of a merged copy."""
+    """What the email row and the emailed memory keep of a merged copy (the
+    title since 2026-12-04, for a town that only the title names)."""
     return {"id": j.get("id") or "", "key": _digest_key(j), "url": j.get("url") or "",
-            "source": j.get("source") or "", "location": j.get("location") or ""}
+            "source": j.get("source") or "", "location": j.get("location") or "",
+            "title": (j.get("title") or "")[:160]}
+
+
+def _merged_note(j: dict) -> dict:
+    """What the audit row of a merged copy names (2026-12-04)."""
+    return {"id": j.get("id") or "", "title": (j.get("title") or "")[:160],
+            "company": (j.get("company") or "")[:80], "location": (j.get("location") or "")[:80],
+            "source": j.get("source") or "", "url": j.get("url") or ""}
+
+
+def _merged_audit_row(copy: dict, kept: dict, step: str, **extra) -> dict:
+    """The audit row of a copy merged into `kept`: which copy it went with."""
+    return _audit_row(copy, "merged", why=step, into_id=kept.get("id", ""),
+                      into_title=(kept.get("title") or "")[:160], into_source=kept.get("source", ""),
+                      into_url=kept.get("url", ""), **extra)
 
 
 def _merge_copies(kept: dict, group: list[dict], identity: bool = True) -> None:
@@ -852,6 +894,16 @@ def _merge_copies(kept: dict, group: list[dict], identity: bool = True) -> None:
     # a later day it looked like a job the pipeline had never read.
     merged = {i for c in group for i in (c.get("_merged_ids") or [])} | {c.get("id") for c in group}
     kept["_merged_ids"] = sorted(i for i in merged if i and i != kept.get("id"))
+    # Each merged copy as it was read, for its audit row (2026-12-04): it is
+    # marked seen with the kept one, and without a row of its own a wrong
+    # merge left no trace (node_filter and _one_row_per_job write the rows).
+    rows, have = [], {kept.get("id")}
+    for c in group:
+        for r in list(c.get("_merged_from") or []) + ([] if c is kept else [_merged_note(c)]):
+            if r.get("id") and r["id"] not in have:
+                have.add(r["id"])
+                rows.append(r)
+    kept["_merged_from"] = rows
     if not identity:
         return
     # Each other copy's link, source, place and company+title key (2026-12-01):
@@ -867,14 +919,20 @@ def _merge_copies(kept: dict, group: list[dict], identity: bool = True) -> None:
             seen.add(mark)
             also.append(e)
     kept["_also"] = also
-    # One role at several sites: the other places, for the email row.
-    here = _place_keys(kept.get("location") or "")
+    # One role at several sites: the other places, for the email row. The
+    # towns a title ends with count too (2026-12-04): one employer's "Event
+    # Coordinator - <town>" ads all said "Remote, Germany" and became one row
+    # with no word about the other towns.
+    here = _named_places(str(kept.get("title") or ""), str(kept.get("location") or ""))
     places = []
     for e in also:
-        loc = str(e.get("location") or "")
-        keys = _place_keys(loc)
-        # The town as written: "Nordrhein-Westfalen, Münster" -> "Münster".
+        loc, title = str(e.get("location") or ""), str(e.get("title") or "")
+        keys = _named_places(title, loc)
+        # The town as written: "Nordrhein-Westfalen, Münster" -> "Münster";
+        # from the title when the place names none.
         name = next((p.strip() for p in loc.split(",") if _place_keys(p)), "")
+        if not name and _title_towns(title, loc):
+            name = _RE_TITLE_TAIL_TEXT.split(title)[-1].strip(" ()")
         if keys and not keys & here and name and name not in places:
             places.append(name)
             here = here | keys
@@ -984,6 +1042,14 @@ def _one_row_per_job(good: list[dict]) -> list[dict]:
         top_copy = max(group, key=lambda c: c.get("score", 0))
         best = top_copy.get("score", 0)
         _merge_copies(kept, group)
+        for c in group:                       # each folded copy names the row shown (2026-12-04)
+            if c is not kept:
+                _RUN_AUDIT.append(_merged_audit_row(c, kept, "merged into one email row",
+                                                    score=c.get("score", 0)))
+        # The row says the role was emailed for another site when any copy did.
+        sites = [s for c in [kept] + group for s in (c.get("_other_site") or [])]
+        if sites:
+            kept["_other_site"] = [s for n, s in enumerate(sites) if s not in sites[:n]][:3]
         if best > kept.get("score", 0):
             kept["_own_score"] = kept.get("score", 0)
             kept["score"] = best
@@ -1838,8 +1904,12 @@ def _german_demand_words(body: str) -> str:
         import scorer
         own = scorer._candidate_german_rank()
         rank, wording = evidence.required_level(body, "german")
+        # The level is the code's reading when the words state none ("sehr gute
+        # Ausdrucksfähigkeit ... (Deutsch und Englisch)" reads as C1): the note
+        # says so (2026-12-04).
         if rank > own and wording:
-            return f'German {_CEFR.get(rank, "above B1")} demanded: "{wording}"'
+            return (f'German {_CEFR.get(rank, "above B1")} demanded: "{wording}"'
+                    + ("" if re.search(r"\b[abc][12]\b", wording, re.I) else _READ_LEVEL))
         hit = scorer._german_demand_hit(body)
         if hit is None:
             return ""
@@ -1852,11 +1922,15 @@ def _german_demand_words(body: str) -> str:
         hi = cut if hi < len(body) and cut != -1 else hi
         quote = " ".join(body[lo:hi].split())
         if level and level[0] in _CEFR:
-            return f'German {_CEFR[level[0]]} demanded: "{quote}"'
+            return (f'German {_CEFR[level[0]]} demanded: "{quote}"'
+                    + ("" if re.search(r"\b[abc][12]\b", phrase, re.I) else _READ_LEVEL))
         return f'German demanded, no level stated: "{quote}"'
     except Exception:
         pass
     return ""
+
+
+_READ_LEVEL = " (level read from the words)"     # the audit note is cut at 200 characters
 
 
 # -- Werkstudent mode: student roles only, commutable from Bonn or DE-remote --
@@ -2199,12 +2273,20 @@ def _fill_missing_bodies_inner(jobs: list[dict]) -> list[str]:
         changed = (j.get("description") or "") != before[id(j)]
         if _words(j) >= _BODY_MIN_WORDS and (changed or not j.get("_stub")):
             j.pop("_stub", None)         # a real body arrived
+            j["_text_fetched"] = True    # (2026-12-09, follow-up: counted for the kept rows)
         else:
             unresolved.append(j)
     got = len(need) - len(unresolved)
     unresolved += over
     for j in unresolved:
         j["_body_unresolved"] = True
+    try:
+        import scrapers as _s
+        if _s.text_fetch_waits():
+            for j in over:
+                j["_text_unasked"] = True    # its page was not asked: it keeps its count (2026-12-09, follow-up)
+    except Exception:
+        pass
     print(f"[Body fetch] {got}/{len(need)} stub-body ads fetched"
           + (f" ({len(over)} over the {cap} cap)" if over else "")
           + (f"; {len(unresolved)} unresolved, eligible for a retry" if unresolved else ""))
@@ -2229,57 +2311,358 @@ _BODY_RETRY_FILE = Path("body_retry.json")
 _BODY_RETRY_MAX = 3              # total attempts, including the first
 
 
-def _body_retry_ids() -> set[str]:
+# -- The retry files, read once a run (2026-12-10) ----------------------------------------------------------
+# The files of jobs kept for a later try (body_retry.json and body_retry_jobs.json for
+# ads without their text, score_retry.json and score_retry_jobs.json for jobs without a
+# score) were read anew by every step that needed them, and a step whose read failed
+# went on as if the file were empty: a failed read at the end of a run lost the rows of
+# that run, and a count file that could not be read was written over with this run's
+# entries only. Now what a run reads of them is kept in the run state (`retry_reads`,
+# name -> text, None for no file). node_scrape reads the two count files before any
+# site is asked (_retry_reads_at_start) and keeps what it could read of the two files
+# of kept rows; node_filter reads the rest before anything is scored, sent or written.
+# A file read there that cannot be read in _RETRY_READ_TRIES tries stops the run
+# (storage.StorageUnavailable), as a failed read of seen_jobs.json does: nothing is
+# asked, spent, sent or written after it, and the next run reads the files again and
+# covers the window (the email names a missed run only when no run delivered for
+# _MISSED_RUN_HOURS). Every later step takes the text the run read; nothing else writes
+# these files during a run. JOBHUNTER_RETRY_READ_ONCE=off never stops a run for them:
+# a file that cannot be read is left to the steps that need it, which read it
+# themselves and go on as if it were empty, as before.
+_RETRY_READ_TRIES = 3
+_RETRY_READ_PAUSE = 5.0          # seconds between two tries
+
+
+def _retry_read_once_on() -> bool:
+    return os.environ.get("JOBHUNTER_RETRY_READ_ONCE", "on").strip().lower() != "off"
+
+
+def _retry_path(name: str) -> Path:
+    """The path of a retry file by its name (tests point these files at a temporary folder)."""
+    return {"body_retry.json": Path(_BODY_RETRY_FILE), "body_retry_jobs.json": _body_retry_rows_file(),
+            "score_retry.json": Path(_SCORE_RETRY_FILE),
+            "score_retry_jobs.json": _score_retry_rows_file()}[name]
+
+
+def _retry_text(name: str, reads: dict | None = None):
+    """The text of a retry file as this run read it (`reads`), or read now when the run has not."""
+    if isinstance(reads, dict) and name in reads:
+        return reads[name]
+    return storage.read_text(str(_retry_path(name)))
+
+
+def _retry_read_strict(name: str):
+    """The text of a retry file, read in up to _RETRY_READ_TRIES tries; when none
+    succeeds, storage.StorageUnavailable (see above)."""
+    import time as _time
+    last = None
+    for attempt in range(_RETRY_READ_TRIES):
+        try:
+            return storage.read_text(str(_retry_path(name)))
+        except Exception as e:
+            last = e
+            if attempt + 1 < _RETRY_READ_TRIES:
+                _time.sleep(_RETRY_READ_PAUSE)
+    print(f"[Retry files] {name} could not be read in {_RETRY_READ_TRIES} tries ({type(last).__name__}): the run "
+          "stops before anything more is asked, sent or written; the next run reads it again")
+    raise storage.StorageUnavailable(f"could not read the retry file {name}: {last}") from last
+
+
+def _retry_reads_at_start() -> dict:
+    """node_scrape, before any site is asked: the two count files (see above). The
+    two files of kept rows are read by _score_retry_rows and _body_retry_rows; one
+    that fails there leaves the run `unread` and node_filter reads it again."""
+    reads: dict = {}
+    if _retry_read_once_on():
+        for name in ("body_retry.json", "score_retry.json"):
+            reads[name] = _retry_read_strict(name)
+    return reads
+
+
+def _retry_reads_for_run(state: dict) -> dict:
+    """The run's reads of the retry files, completed (node_filter, see above). A file
+    node_scrape could not read, or did not need, is read now; when it cannot be read,
+    storage.StorageUnavailable stops the run before anything is scored, sent or written.
+    With JOBHUNTER_RETRY_READ_ONCE=off such a file is left out, as before."""
+    reads = dict(state.get("retry_reads") or {})
+    names = ["body_retry.json", "score_retry.json"]
+    if _body_retry_rows_on():
+        names.append("body_retry_jobs.json")
+    if _score_retry_rows_on():
+        names.append("score_retry_jobs.json")
+    for name in names:
+        if name in reads:
+            continue
+        if not _retry_read_once_on():
+            try:
+                reads[name] = storage.read_text(str(_retry_path(name)))
+            except Exception as e:
+                print(f"[Retry files] {name} could not be read ({type(e).__name__}): left to the steps that "
+                      "need it (JOBHUNTER_RETRY_READ_ONCE=off)")
+            continue
+        reads[name] = _retry_read_strict(name)
+    return reads
+
+
+def _body_retry_ids(reads: dict | None = None) -> set[str]:
     """Ids carried over from earlier runs because their body could not be
     fetched. node_filter lets them past the age check: each one was fresh
     when the pipeline first found it, and the delay is the pipeline's own
     failure, not the posting's. Without this a LinkedIn ad retried the next
-    morning is over 24 hours old and is dropped before the retry can help."""
+    morning is over 24 hours old and is dropped before the retry can help.
+    Given the run's reads (2026-12-10), the file as the run read it."""
     try:
-        raw = storage.read_text(str(_BODY_RETRY_FILE))
+        raw = _retry_text("body_retry.json", reads)
         return set(json.loads(raw)) if raw else set()
     except Exception:
         return set()
 
 
+def _retry_counts(ids: list[str], attempts: dict, max_attempts: int, hold=frozenset(),
+                  carry=frozenset(), prior: dict | None = None) -> tuple[set, dict, list]:
+    """One more attempt for each id, worked out without writing: (the ids that
+    still have attempts left, the counts to write, the ids of `carry` kept).
+    An id in `prior` counts from that number instead of its own entry
+    (2026-12-09, follow-up: a row and the copies merged into it, _body_retry_plan)."""
+    keep: set[str] = set()
+    nxt: dict[str, int] = {}
+    for i in ids:
+        before = prior[i] if prior is not None and i in prior else attempts.get(i, 0)
+        n = int(before or 0) + (0 if i in hold else 1)
+        if n < max_attempts:
+            nxt[i] = n
+            keep.add(i)
+    carried = [i for i in carry if i in attempts and i not in ids]
+    for i in carried:
+        nxt[i] = int(attempts.get(i, 0) or 0)
+        keep.add(i)
+    return keep, nxt, carried
+
+
+def _retry_write(path: Path, max_attempts: int, label: str, what: str, ids: list[str],
+                 attempts: dict, keep: set, nxt: dict, carried: list, hold=frozenset(),
+                 keep_on_failure: bool = False) -> set[str]:
+    """Write the counts of _retry_counts when they changed, and say what they
+    mean. Returns `keep`, or nothing when the counts cannot be saved, unless
+    `keep_on_failure` (2026-12-10, the kept rows: _body_retry_write)."""
+    try:
+        # Only ids that failed in THIS run are carried: anything that resolved,
+        # vanished or aged out drops off by itself, so the file stays tiny.
+        # (Since 2026-12-09 also the ids in `carry`, see _body_retry_update.)
+        if nxt != attempts:             # nothing to record: do not create the file
+            storage.write_text(str(path), json.dumps(nxt, indent=1))
+    except Exception as e:
+        if keep_on_failure:
+            # 2026-12-10: marked seen, the rows of this run without their text were
+            # gone. They stay unseen and their rows are kept (_body_retry_rows_update);
+            # the next run reads the counts as they were, and a kept row without a
+            # count comes back from a count of 0 (_body_retry_rows).
+            print(f"  [{label}] could not save retry state ({type(e).__name__}): the {what} stay unseen, "
+                  "their counts as they were")
+            return keep
+        # If the attempt count cannot be remembered, fall back to the old
+        # behaviour (mark seen) rather than risk retrying forever.
+        print(f"  [{label}] could not save retry state ({e}) \u2014 marking seen")
+        return set()
+    if ids:
+        held = sum(1 for i in ids if i in hold and i in keep)
+        print(f"[{label}] {len(keep) - len(carried)} {what} left unseen for a retry, "
+              f"{len(ids) - (len(keep) - len(carried))} given up after {max_attempts} attempts"
+              + (f" ({held} keep their count: their page was refused or not asked in this run)"
+                 if held else ""))
+    if carried:
+        print(f"[{label}] {len(carried)} {what} of earlier runs keep their count: "
+              "their source or their employer's list was not read in this run")
+    return keep
+
+
 def _retry_update(ids_in: list[str], path: Path, max_attempts: int,
-                  label: str, what: str) -> set[str]:
+                  label: str, what: str, hold=frozenset(), carry=frozenset()) -> set[str]:
     """Record one more attempt for each id. Returns the ids that still have
-    attempts left and must therefore NOT be marked seen."""
+    attempts left and must therefore NOT be marked seen. An id in `hold` keeps
+    its count, and an id of the file in `carry` that did not fail in this run
+    is kept with its count (2026-12-09, _body_retry_update)."""
     ids = [i for i in dict.fromkeys(ids_in or []) if i]
     try:
         raw = storage.read_text(str(path))
         attempts = dict(json.loads(raw)) if raw else {}
     except Exception:
         attempts = {}
-    keep: set[str] = set()
-    nxt: dict[str, int] = {}
-    for i in ids:
-        n = int(attempts.get(i, 0) or 0) + 1
-        if n < max_attempts:
-            nxt[i] = n
-            keep.add(i)
+    keep, nxt, carried = _retry_counts(ids, attempts, max_attempts, hold, carry)
+    return _retry_write(path, max_attempts, label, what, ids, attempts, keep, nxt, carried, hold)
+
+
+# An ad without text used to lose its count whenever it did not fail in THIS
+# run (2026-12-09): a run that leaves Workday out on purpose (source_cadence)
+# erased every Workday entry, and an employer whose list was refused erased its
+# own, so the ad came back as new (159 Workday ads more than three times from 4
+# to 9 December). An entry now keeps its count when its source was left out of
+# this run, when its Workday employer's list did not answer or was cut short
+# (refused, an error, the time limit), and when its site refused in this run so
+# that its page was not asked (scrapers: refusals are left alone). The three
+# attempts still end every entry that was asked; an entry first kept more than
+# _BODY_RETRY_KEEP_DAYS ago counts as before. Where each entry comes from (its
+# source, the host of its link, the day it was first kept) is kept in
+# body_retry_from.json beside body_retry.json, whose form is unchanged.
+# JOBHUNTER_BODY_RETRY_KEEP_COUNT=off restores the old counting.
+_BODY_RETRY_KEEP_DAYS = 14
+
+
+def _body_retry_keep_count_on() -> bool:
+    return os.environ.get("JOBHUNTER_BODY_RETRY_KEEP_COUNT", "on").strip().lower() != "off"
+
+
+def _body_retry_from_file() -> Path:
+    """Next to body_retry.json (tests point that file at a temporary folder)."""
+    return Path(_BODY_RETRY_FILE).with_name("body_retry_from.json")
+
+
+def _body_retry_plan(unresolved_ids: list[str], state: dict | None = None) -> dict:
+    """What _body_retry_update records for this run, worked out without writing
+    (2026-12-09, follow-up): node_filter needs to know which rows without text
+    end in this run, and node_persist then writes exactly this. Keys: ids,
+    attempts (the file as read), keep, nxt, carried, hold, and known/after (the
+    origin file as read and as it will be; None when origins are not kept).
+
+    Since the follow-up a row the later text fetch has seen says itself whether
+    its page got any answer but a refusal (`_text_unasked`); a row without that
+    mark is judged by its host, as on 9 December. With the kept rows
+    (_body_retry_rows_on) a row counts from the highest count of the copies
+    merged into it, and is first kept on the earliest day of any of them."""
+    ids = [i for i in dict.fromkeys(unresolved_ids or []) if i]
     try:
-        # Only ids that failed in THIS run are carried: anything that resolved,
-        # vanished or aged out drops off by itself, so the file stays tiny.
-        if nxt != attempts:             # nothing to record: do not create the file
-            storage.write_text(str(path), json.dumps(nxt, indent=1))
-    except Exception as e:
-        # If the attempt count cannot be remembered, fall back to the old
-        # behaviour (mark seen) rather than risk retrying forever.
-        print(f"  [{label}] could not save retry state ({e}) \u2014 marking seen")
-        return set()
-    if ids:
-        print(f"[{label}] {len(keep)} {what} left unseen for a retry, "
-              f"{len(ids) - len(keep)} given up after {max_attempts} attempts")
+        # As the run read it (2026-12-10, _retry_reads_for_run).
+        raw = _retry_text("body_retry.json", state.get("retry_reads") if isinstance(state, dict) else None)
+        attempts = dict(json.loads(raw)) if raw else {}
+    except Exception:
+        attempts = {}
+    plan = {"ids": ids, "attempts": attempts, "hold": set(), "known": None, "after": None}
+    # The kept rows could not be read in this run (2026-12-10, _body_retry_rows):
+    # every entry this run did not meet keeps its count, as nothing tells which
+    # of them are kept rows.
+    unread = isinstance(state, dict) and bool(state.get("body_rows_unread"))
+    if not isinstance(state, dict) or not _body_retry_keep_count_on():
+        lost = frozenset()
+        if unread:
+            jobs = [j for j in state.get("all_jobs") or [] if isinstance(j, dict)]
+            met_ids = {j.get("id") for j in jobs} | {str(i) for j in jobs for i in (j.get("_merged_ids") or ())}
+            lost = {i for i in attempts if i not in met_ids}
+        plan["keep"], plan["nxt"], plan["carried"] = _retry_counts(ids, attempts, _BODY_RETRY_MAX, carry=lost)
+        return plan
+    import urllib.parse
+    from datetime import date, timedelta
+    today = date.today()
+    oldest = today - timedelta(days=_BODY_RETRY_KEEP_DAYS)
+    try:
+        raw = storage.read_text(str(_body_retry_from_file()))
+        data = json.loads(raw) if raw else {}
+    except Exception:
+        data = {}
+    known = {str(k): v for k, v in (data.items() if isinstance(data, dict) else ()) if isinstance(v, dict)}
+    rows = {j["id"]: j for j in state.get("all_jobs") or [] if isinstance(j, dict) and j.get("id")}
+    met = set(rows) | {str(i) for j in rows.values() for i in (j.get("_merged_ids") or ())}
+    try:
+        import scrapers as _s
+        refused = _s.refused_hosts()
+        lists_read, lists_cut = _s.workday_lists()
+    except Exception:
+        refused, lists_read, lists_cut = set(), set(), set()
+    skipped = set(state.get("sources_skipped") or ())
+    merged = _body_retry_rows_on()
+
+    def _host(j: dict) -> str:
+        return urllib.parse.urlsplit(str(j.get("url") or "")).netloc.lower()
+
+    def _copies(i: str) -> list:
+        if not merged or i not in rows:
+            return [i]
+        return [i] + [str(k) for k in (rows[i].get("_merged_ids") or ()) if k]
+
+    def _since(i: str):
+        """The day the entry was first kept; None (counts as before) when unreadable."""
+        days, unreadable = [], False
+        for k in _copies(i):
+            raw_day = (known.get(k) or {}).get("since")
+            if raw_day is None:
+                continue
+            try:
+                days.append(date.fromisoformat(str(raw_day)))
+            except ValueError:
+                unreadable = True
+        if days:
+            return min(days)
+        return None if unreadable else today
+
+    def _young(i: str) -> bool:
+        day = _since(i)
+        return day is not None and day >= oldest
+
+    def _not_read(ctx: dict) -> bool:
+        source, host = ctx.get("source"), ctx.get("host")
+        if source in skipped:
+            return True
+        return source == "Workday-CXS" and (host not in lists_read or host in lists_cut)
+
+    def _unasked(j: dict) -> bool:
+        flag = j.get("_text_unasked")
+        return _host(j) in refused if flag is None else bool(flag)
+
+    hold = {i for i in ids if i in rows and _unasked(rows[i]) and _young(i)}
+    carry = {i for i, ctx in known.items() if i not in met and _young(i) and _not_read(ctx)}
+    if unread:
+        # However long it has been kept: its row may wait in the file unread, and
+        # only a run that reads it can let it end, on the list to check by hand.
+        carry |= {i for i in attempts if i not in met}
+    prior = None
+    if merged:
+        prior = {}
+        for i in ids:
+            counts = []
+            for k in _copies(i):
+                try:
+                    counts.append(int(attempts.get(k, 0) or 0))
+                except (TypeError, ValueError):
+                    counts.append(0)
+            prior[i] = max(counts)
+    keep, nxt, carried = _retry_counts(ids, attempts, _BODY_RETRY_MAX, hold, carry, prior)
+    after = {}
+    for i in keep:
+        if i in rows:
+            day = _since(i) or today
+            after[i] = {"source": str(rows[i].get("source") or ""), "host": _host(rows[i]),
+                        "since": day.isoformat()}
+        elif i in known:
+            after[i] = known[i]
+    plan.update(keep=keep, nxt=nxt, carried=carried, hold=hold, known=known, after=after)
+    return plan
+
+
+def _body_retry_write(plan: dict) -> set[str]:
+    """Write a plan of _body_retry_plan. Returns the ids to leave unseen."""
+    keep = _retry_write(_BODY_RETRY_FILE, _BODY_RETRY_MAX, "Body retry", "unresolved ads", plan["ids"],
+                        plan["attempts"], plan["keep"], plan["nxt"], plan["carried"], plan["hold"],
+                        keep_on_failure=_body_retry_rows_on())
+    if plan.get("after") is None:
+        return keep
+    after = {i: v for i, v in plan["after"].items() if i in keep}
+    if after != plan.get("known"):      # nothing to record: do not create the file
+        try:
+            storage.write_text(str(_body_retry_from_file()), json.dumps(after, indent=1))
+        except Exception as e:
+            print(f"  [Body retry] could not save where the kept ads come from ({type(e).__name__})")
     return keep
 
 
-def _body_retry_update(unresolved_ids: list[str]) -> set[str]:
+def _body_retry_update(unresolved_ids: list[str], state: dict | None = None) -> set[str]:
     """Record one more attempt for each unresolved id. Returns the ids that
-    still have attempts left and must therefore NOT be marked seen."""
-    return _retry_update(unresolved_ids, _BODY_RETRY_FILE, _BODY_RETRY_MAX,
-                         "Body retry", "unresolved ads")
+    still have attempts left and must therefore NOT be marked seen. Given the
+    run's state (node_persist), entries this run did not ask or did not meet
+    keep their count (see above); the counts node_filter worked out for the
+    rows without text are written as they are (2026-12-09, follow-up)."""
+    plan = ((state.get("text_retry") or {}).get("plan")) if isinstance(state, dict) else None
+    if not isinstance(plan, dict):
+        plan = _body_retry_plan(unresolved_ids, state)
+    return _body_retry_write(plan)
 
 
 # Jobs the model returned no score for (API outage, malformed response) used to
@@ -2292,26 +2675,505 @@ def _body_retry_update(unresolved_ids: list[str]) -> set[str]:
 _SCORE_RETRY_FILE = Path("score_retry.json")
 _SCORE_RETRY_MAX = 3             # total attempts, including the first
 
+# The row of each such job is kept too (2026-12-04), so that the next runs
+# judge it even when its source does not list it again: the sources asked by
+# time window (JobSpy, the Arbeitsagentur, Adzuna, the second run of a day)
+# never do, and a job kept as an id only was never judged nor named (the check
+# of 4 December 2026). Bounded: the fields a filter or the model reads, as much
+# ad text as the scored archive keeps, and one run's jobs at most.
+# JOBHUNTER_SCORE_RETRY_ROWS=off keeps ids only, as before.
+_SCORE_RETRY_TEXT_CHARS = 8000
+_SCORE_RETRY_ROWS_MAX = 300      # a run judges up to about 140 new jobs
+_RETRY_ROW_FIELDS = ("id", "title", "company", "location", "url", "apply_url", "source", "description",
+                     "posted_at", "salary", "contact", "_seen_on", "_merged_ids", "_also", "_merged_from")
 
-def _score_retry_update(failed_ids: list[str]) -> set[str]:
-    return _retry_update(failed_ids, _SCORE_RETRY_FILE, _SCORE_RETRY_MAX,
-                         "Score retry", "unscored jobs")
+
+def _score_retry_rows_on() -> bool:
+    return os.environ.get("JOBHUNTER_SCORE_RETRY_ROWS", "on").strip().lower() != "off"
 
 
-def _score_retry_ids() -> set[str]:
+def _score_retry_rows_file() -> Path:
+    """Next to score_retry.json (tests point that file at a temporary folder)."""
+    return Path(_SCORE_RETRY_FILE).with_name("score_retry_jobs.json")
+
+
+def _score_retry_attempts(reads: dict | None = None):
+    """{id: attempts so far} from score_retry.json, {} when there is none,
+    None when it cannot be read. Old or odd contents count as none. Given the
+    run's reads (2026-12-10), the file as the run read it."""
+    try:
+        raw = _retry_text("score_retry.json", reads)
+        data = json.loads(raw) if raw else {}
+    except Exception:
+        return None
+    out: dict[str, int] = {}
+    for k, v in (data.items() if isinstance(data, dict) else ()):
+        try:
+            out[str(k)] = int(v or 0)
+        except (TypeError, ValueError):
+            out[str(k)] = 0
+    return out
+
+
+def _score_attempt(job, attempts: dict) -> int:
+    """This run's attempt for a job (a row or an id): one more than any of its
+    copies had. The copy kept can change from run to run (2026-12-04): the
+    count went 1, 1, 1 when another copy was kept each time."""
+    ids = [job.get("id")] + list(job.get("_merged_ids") or []) if isinstance(job, dict) else [job]
+    return max([int(attempts.get(str(i), 0) or 0) for i in ids if i] or [0]) + 1
+
+
+def _retry_row(j: dict) -> dict:
+    row = {k: j[k] for k in _RETRY_ROW_FIELDS if k in j}
+    if isinstance(row.get("description"), str):
+        row["description"] = row["description"][:_SCORE_RETRY_TEXT_CHARS]
+    return row
+
+
+def _score_retry_update(failed, state: dict | None = None) -> set[str]:
+    """Record one more attempt for each job the model gave no score (rows, or
+    ids as before). Returns the ids with attempts left, which must NOT be
+    marked seen; their rows are kept for the next runs (see above).
+
+    When the files cannot be written the jobs still stay unseen (2026-12-04):
+    the email has said so, and a job marked seen is never looked at again.
+
+    Given the run's state (node_persist) and the kept rows could not be read
+    when the run began (`score_rows_unread`, 2026-12-10), none of them came
+    back: every job of score_retry.json this run did not meet keeps its count
+    and its row, and the rows file is not written unless it is read here."""
+    jobs, have = [], set()
+    for f in failed or []:
+        i = f.get("id") if isinstance(f, dict) else f
+        if i and i not in have:
+            have.add(i)
+            jobs.append(f)
+    # The files as the run read them (2026-12-10, _retry_reads_for_run).
+    reads = state.get("retry_reads") if isinstance(state, dict) else None
+    attempts = _score_retry_attempts(reads)
+    counts_read = attempts is not None
+    attempts = {} if attempts is None else attempts
+    keep: set[str] = set()
+    nxt: dict[str, int] = {}
+    rows: dict[str, dict] = {}
+    for f in jobs:
+        i = f.get("id") if isinstance(f, dict) else f
+        n = _score_attempt(f, attempts)
+        if n < _SCORE_RETRY_MAX:
+            nxt[i] = n
+            keep.add(i)
+            if isinstance(f, dict) and _score_retry_rows_on() and len(rows) < _SCORE_RETRY_ROWS_MAX:
+                rows[i] = _retry_row(f)
+    write_rows = _score_retry_rows_on()
+    unread = isinstance(state, dict) and bool(state.get("score_rows_unread"))
+    if unread and not counts_read:
+        write_rows = False              # nothing tells which rows are kept: the file stays as it is
+    elif unread and attempts:
+        now = [j for j in state.get("all_jobs") or [] if isinstance(j, dict)]
+        met = {j.get("id") for j in now} | {str(k) for j in now for k in (j.get("_merged_ids") or ())}
+        old_rows = None
+        if write_rows:
+            try:
+                raw = _retry_text("score_retry_jobs.json", reads)
+                old_rows = json.loads(raw) if raw else {}
+                old_rows = old_rows if isinstance(old_rows, dict) else {}
+            except Exception as e:
+                print(f"  [Score retry] the kept rows could not be read ({type(e).__name__}): the file is left "
+                      "as it is")
+                write_rows = False
+        carried = 0
+        for i, n in attempts.items():
+            if i in nxt or i in met:
+                continue
+            nxt[i] = n                  # not asked in this run: the count stays
+            keep.add(i)
+            carried += 1
+            if old_rows and isinstance(old_rows.get(i), dict) and len(rows) < _SCORE_RETRY_ROWS_MAX:
+                rows[i] = old_rows[i]
+        if carried:
+            print(f"  [Score retry] {carried} jobs waiting for a score were not met in this run: their counts "
+                  "and rows are kept")
+    try:
+        # Only jobs that failed in THIS run are carried: anything that was
+        # judged, vanished or ran out of attempts drops off by itself (apart
+        # from the jobs not met in a run that could not read their rows, above).
+        if nxt != attempts:             # nothing to record: do not create the files
+            storage.write_text(str(_SCORE_RETRY_FILE), json.dumps(nxt, indent=1))
+            if write_rows:
+                storage.write_text(str(_score_retry_rows_file()), json.dumps(rows, ensure_ascii=False))
+    except Exception as e:
+        print(f"  [Score retry] could not save the retry state ({type(e).__name__}): "
+              f"{len(keep)} unscored jobs stay unseen without a new count")
+        return keep
+    if jobs:
+        print(f"[Score retry] {len(keep)} unscored jobs left unseen for a retry"
+              f"{f' ({len(rows)} with their row)' if rows else ''}, "
+              f"{len(jobs) - len(keep)} given up after {_SCORE_RETRY_MAX} attempts")
+    return keep
+
+
+# A source that lists a kept job again gives the fresh row. When that row comes
+# without the ad's text, it takes the text kept for the job (2026-12-09). Since
+# that day a Workday employer that refuses in a run has none of its single ads
+# asked, and the later text fetch asks nothing more of a host that refused in
+# the run (LinkedIn included), so the fresh row of a kept job can well be a
+# stub. Such a row went to the retry of ads without text instead of to the
+# model, and the kept text was dropped with the kept row: the job then waited
+# for its site to give the page in a later run. Only a row the body fetch would
+# ask the page for (a stub, or under _BODY_MIN_WORDS words) takes the kept
+# text, never a row to check by hand. JOBHUNTER_SCORE_RETRY_TEXT=off gives the
+# fresh row as it comes, as before.
+def _score_retry_text_on() -> bool:
+    return os.environ.get("JOBHUNTER_SCORE_RETRY_TEXT", "on").strip().lower() != "off"
+
+
+def _without_ad_text(j: dict) -> bool:
+    """A row whose page the body fetch would ask for: a stub, or too few words to judge."""
+    words = len(re.findall(r"[a-zäöüß]+", str(j.get("description") or "").lower()))
+    return bool(j.get("_stub")) or words < _BODY_MIN_WORDS
+
+
+def _score_retry_rows(seen: dict, jobs: list[dict], report: dict | None = None,
+                      reads: dict | None = None) -> list[dict]:
+    """The kept rows of jobs still waiting for a score that no source lists in
+    this run (2026-12-04): node_scrape adds them before the merge of copies,
+    so they go through the filters (the age rule lets them past) and to the
+    model again. A source that lists the job again gives the fresh row, with
+    the kept text when it comes without the ad's text (2026-12-09, above).
+
+    When the file cannot be read, `report["unread"]` is set (2026-12-10): the
+    run then keeps the count and the row of every job of it that it does not
+    meet (_score_retry_update), as for the rows without text. What it could
+    read goes into `reads`, the run's reads of the retry files (2026-12-10)."""
+    if not _score_retry_rows_on():
+        return []
+    try:
+        raw = _retry_text("score_retry_jobs.json", reads)
+        if isinstance(reads, dict):
+            reads["score_retry_jobs.json"] = raw
+        rows = json.loads(raw) if raw else {}
+    except Exception as e:
+        print(f"[Score retry] the kept rows could not be read ({type(e).__name__}): they and their counts "
+              "are kept for the next run")
+        if isinstance(report, dict):
+            report["unread"] = True
+        return []
+    # A kept row normally has its count (they are written together); when the
+    # count cannot be read at all, every kept row comes back rather than none, and
+    # since 2026-12-10 so does a row whose count is missing (the count file was
+    # replaced or written apart from it): a job judged or given up meanwhile is
+    # seen, and the check of `seen` below leaves it out.
+    try:
+        raw = _retry_text("score_retry.json", reads)
+        if isinstance(reads, dict):
+            reads["score_retry.json"] = raw
+        attempts = _score_retry_attempts({"score_retry.json": raw})
+    except Exception:
+        attempts = None
+    listed: dict = {}
+    for j in jobs:
+        listed.setdefault(j.get("id"), []).append(j)
+    out, filled, uncounted, back = [], 0, 0, []
+    for i, r in (rows.items() if isinstance(rows, dict) else ()):
+        if not isinstance(r, dict) or i in seen:
+            continue
+        if attempts is not None and i not in attempts:
+            uncounted += 1
+        back.append(i)                                # back as its row or as a source's fresh row
+        if i in listed:
+            text = r.get("description")
+            if (_score_retry_text_on() and isinstance(text, str)
+                    and not _without_ad_text({"description": text})):
+                for j in listed[i]:
+                    if not j.get("_by_hand") and _without_ad_text(j):
+                        j["description"] = text
+                        j.pop("_stub", None)
+                        filled += 1
+            continue
+        row = {k: r[k] for k in _RETRY_ROW_FIELDS if k in r}
+        row.update(id=i, score=0, reason="", _retry_row=True)
+        if isinstance(row.get("title"), str) and isinstance(row.get("url"), str):
+            out.append(row)
+    if filled:
+        print(f"[Score retry] {filled} jobs waiting for a score are listed again without the ad's text: "
+              "they take the text kept for them")
+    if uncounted:
+        print(f"[Score retry] {uncounted} kept rows had no count in score_retry.json: they come back and are "
+              "judged again")
+    if isinstance(report, dict):
+        report["back"] = back                         # past the age rule in node_filter (2026-12-10)
+    if out:
+        print(f"[Score retry] {len(out)} jobs still waiting for a score are judged again from their kept rows")
+    return out
+
+
+def _score_retry_ids(reads: dict | None = None) -> set[str]:
     """Ids carried over because the model gave them no score. node_filter
     lets them past the age check, as it does the body retries: each one
     passed every filter, the age check included, in the run that tried to
     score it, and an ad that was a day old when it was found is past the
     48-hour limit by the next morning, before the retry can help (2026-12-02).
-    JOBHUNTER_SCORE_RETRY_EXEMPT=off puts them through the age check again."""
+    JOBHUNTER_SCORE_RETRY_EXEMPT=off puts them through the age check again.
+    Given the run's reads (2026-12-10), the file as the run read it."""
     if os.environ.get("JOBHUNTER_SCORE_RETRY_EXEMPT", "on").strip().lower() == "off":
         return set()
     try:
-        raw = storage.read_text(str(_SCORE_RETRY_FILE))
+        raw = _retry_text("score_retry.json", reads)
         return set(json.loads(raw)) if raw else set()
     except Exception:
         return set()
+
+
+# -- Rows without their own ad text, kept for the next runs (2026-12-09, follow-up) ----------
+# A row whose ad text could not be fetched (its site refused, its page failed, the
+# text fetch ran out of time, or it was never asked) was kept as an id only
+# (body_retry.json): it came back only when a source listed it again, which LinkedIn
+# ads rarely are, so a wanted job could be lost without a word. A row that has passed
+# every check not needing the text (the filters before the English filter, which
+# drops a row for lack of text: "stub: the ad's own text was not fetched", "too short
+# to judge"; since 2026-12-10 the checks that read the text wait for it, see
+# _rows_wait_for_text_on) is now kept whole in body_retry_jobs.json beside body_retry.json, like
+# the rows of jobs without a score (score_retry_jobs.json). node_scrape adds it to
+# the next runs after the source counts, so it counts neither as its source
+# delivering nor in the dead-source checks, and before the merge of copies, so a
+# copy listed again joins it; the text fetch asks its page again under its rules,
+# until it has its text (then it goes through every filter and to the model like any
+# row) or its attempts are used up: three failed asks, or for a page its site would
+# not answer, the 14 days of _BODY_RETRY_KEEP_DAYS. Then it goes to the list to check
+# by hand in the email, with its link and a note, instead of being dropped, and is
+# marked seen once listed. A row is never scored without its text. Kept rows of a
+# source left out of a run stay kept. JOBHUNTER_BODY_RETRY_ROWS=off keeps ids only
+# and drops a row whose attempts end, as before.
+_BODY_RETRY_ROWS_MAX = 300
+_BODY_ROW_FIELDS = tuple(f for f in _RETRY_ROW_FIELDS if f != "_merged_from") + ("_stub", "_student")
+_TEXT_BY_HAND_NOTE = "Its ad text could not be fetched, so it has no score."
+_TEXT_BY_HAND_WARN = 5           # more rows by hand than this in one run: a line in the email
+
+
+def _body_retry_rows_on() -> bool:
+    return os.environ.get("JOBHUNTER_BODY_RETRY_ROWS", "on").strip().lower() != "off"
+
+
+# A row without its text waits for it before the checks that read the text
+# (2026-12-10). The Tech-relevance and Focus-area filters read the ad text when
+# there is one; without it they judged a row on its title and place alone and
+# dropped it for good: from 4 to 9 December 1,479 rows without text in 63 runs
+# (median 18 a run, 94% of the failed pages Workday's) went that way, and only 52 reached the
+# English filter and were kept. Of the 153 jobs scored 45 or more in those days,
+# 58 would have failed these two checks without their text (a remote or hybrid
+# job outside North Rhine-Westphalia whose title does not say so, a data job whose
+# title names no tech word). Such a row now passes both checks while it has no
+# text and is kept whole for the next runs (_text_waiting); once its page gives
+# the text it goes through every check like any row, and when its attempts end it
+# must pass the checks a title and a place can pass (_by_hand_kept) to reach the
+# list to check by hand; one that does not is dropped with an audit row, as
+# before. The Location filter still drops a row whose place it knows is outside
+# the EU (a place elsewhere in Europe waits for the text like any other).
+# JOBHUNTER_ROWS_WAIT_FOR_TEXT=off judges such rows on title and place, as before.
+def _rows_wait_for_text_on() -> bool:
+    return (_body_retry_rows_on()
+            and os.environ.get("JOBHUNTER_ROWS_WAIT_FOR_TEXT", "on").strip().lower() != "off")
+
+
+def _body_retry_rows_file() -> Path:
+    """Next to body_retry.json (tests point that file at a temporary folder)."""
+    return Path(_BODY_RETRY_FILE).with_name("body_retry_jobs.json")
+
+
+def _body_row(j: dict) -> dict:
+    row = {k: j[k] for k in _BODY_ROW_FIELDS if k in j}
+    if isinstance(row.get("description"), str):
+        row["description"] = row["description"][:_SCORE_RETRY_TEXT_CHARS]
+    return row
+
+
+def _body_retry_rows(seen: dict, jobs: list[dict], report: dict | None = None,
+                     reads: dict | None = None) -> list[dict]:
+    """The kept rows of ads still without their own text that no source lists in
+    this run (see above), for node_scrape. A row whose attempts have ended and
+    that waits for a place in the list to check by hand comes back for that
+    list; a source that lists it again without the ad's text sends its fresh
+    row there too.
+
+    When the file cannot be read, `report["unread"]` is set (2026-12-10): the
+    run then keeps every count of body_retry.json it does not meet
+    (_body_retry_plan), never writes the file over without having read it, and
+    keeps every row of it that the run did not meet (_body_retry_rows_update),
+    so one failed read loses no kept row. What it could read goes into
+    `reads`, the run's reads of the retry files (2026-12-10)."""
+    if not _body_retry_rows_on():
+        return []
+    try:
+        raw = _retry_text("body_retry_jobs.json", reads)
+        if isinstance(reads, dict):
+            reads["body_retry_jobs.json"] = raw
+        rows = json.loads(raw) if raw else {}
+    except Exception as e:
+        print(f"[Body retry] the kept rows could not be read ({type(e).__name__}): they and their counts "
+              "are kept for the next run")
+        if isinstance(report, dict):
+            report["unread"] = True
+        return []
+    if not isinstance(rows, dict) or not rows:
+        return []
+    # A kept row normally has its count (they are written together); when the
+    # count cannot be read at all, every kept row comes back rather than none, and
+    # since 2026-12-10 so does a row whose count is missing (the count file was
+    # replaced or written apart from it): it is asked again and counts from 0. A
+    # row that got its text or was listed meanwhile is seen and left out.
+    try:
+        raw = _retry_text("body_retry.json", reads)
+        if isinstance(reads, dict):
+            reads["body_retry.json"] = raw
+        counts = json.loads(raw) if raw else {}
+        counts = counts if isinstance(counts, dict) else {}
+    except Exception:
+        counts = None
+    listed: dict = {}
+    for j in jobs:
+        listed.setdefault(j.get("id"), []).append(j)
+    out, to_hand, uncounted, back = [], 0, 0, []
+    for i, r in rows.items():
+        if not isinstance(r, dict) or i in seen:
+            continue
+        hand = bool(r.get("_text_by_hand"))
+        note = str(r.get("_text_note") or _TEXT_BY_HAND_NOTE)
+        back.append(i)                                # back as its row or as a source's fresh row
+        if i in listed:
+            for j in listed[i] if hand else ():
+                if not j.get("_by_hand") and _without_ad_text(j):
+                    j.update(_by_hand=True, _text_note=note, _body_kept=True)
+                    to_hand += 1
+            continue
+        if not hand and counts is not None and i not in counts:
+            uncounted += 1
+        row = {k: r[k] for k in _BODY_ROW_FIELDS if k in r}
+        if not isinstance(row.get("title"), str) or not isinstance(row.get("url"), str):
+            continue
+        row.update(id=i, score=0, reason="", _body_kept=True)
+        if hand:
+            row.update(_by_hand=True, _text_note=note)
+            to_hand += 1
+        out.append(row)
+    if uncounted:
+        print(f"[Body retry] {uncounted} kept rows had no count in body_retry.json: they come back and are asked "
+              "again from a count of 0")
+    if isinstance(report, dict):
+        report["back"] = back                         # past the age rule in node_filter (2026-12-10)
+    if out or to_hand:
+        print(f"[Body retry] {len(out)} kept rows without their ad text come back"
+              + (f"; {to_hand} of them wait for the list to check by hand" if to_hand else "")
+              + "; the others have their pages asked again")
+    return out
+
+
+def _text_waiting(new_jobs: list[dict], body_unresolved: list[str], state: dict,
+                  all_jobs: list[dict]) -> dict:
+    """The rows still without their own ad text that reach the English filter,
+    having passed every check before it or waited past the checks that read the
+    text (node_filter, 2026-12-10). Works out this run's
+    retry counts, which node_persist writes as they are, and names the rows
+    whose attempts end in this run: they go to the list to check by hand.
+    Returns {"waiting": ids, "by_hand": ids, "plan": counts}, or {} with
+    JOBHUNTER_BODY_RETRY_ROWS=off or nothing waiting."""
+    if not _body_retry_rows_on():
+        return {}
+    waiting = [j for j in new_jobs if j.get("_body_unresolved") and j.get("id")]
+    if not waiting:
+        return {}
+    plan = _body_retry_plan(body_unresolved, {"all_jobs": all_jobs,
+                                              "sources_skipped": state.get("sources_skipped") or {},
+                                              "body_rows_unread": bool(state.get("body_rows_unread")),
+                                              "retry_reads": state.get("retry_reads")})
+    ended = [j["id"] for j in waiting if j["id"] not in plan["keep"]]
+    return {"waiting": [j["id"] for j in waiting], "by_hand": ended, "plan": plan}
+
+
+def _body_retry_rows_update(state: dict, keep) -> None:
+    """Write body_retry_jobs.json (node_persist, a delivered run): the rows of this
+    run still without their ad text whose count goes on, the rows listed by hand
+    that wait for a place in the next email, and the kept rows of earlier runs
+    whose count this run carried without meeting them. Only when it changes."""
+    if not _body_retry_rows_on():
+        return
+    text_retry = state.get("text_retry") or {}
+    seen = state.get("seen") or {}
+    keep = set(keep or ())
+    by_id = {j["id"]: j for j in state.get("all_jobs") or [] if isinstance(j, dict) and j.get("id")}
+    try:
+        # As the run read it (2026-12-10, _retry_reads_for_run): no read at the end of a run.
+        raw = _retry_text("body_retry_jobs.json", state.get("retry_reads"))
+        old = json.loads(raw) if raw else {}
+        old = old if isinstance(old, dict) else {}
+    except Exception as e:
+        # Written over unread, the file would lose every row kept before
+        # (2026-12-10): it stays as it is, and this run's rows keep their counts.
+        print(f"  [Body retry] the kept rows could not be read ({type(e).__name__}): the file is left as it "
+              "is; this run's rows without text keep their counts")
+        return
+    rows: dict = {}
+    for i in text_retry.get("waiting") or []:
+        if i in keep and i in by_id and i not in seen:
+            rows[i] = _body_row(by_id[i])
+    held = set(state.get("held_over") or [])
+    for j in state.get("by_hand") or []:
+        i = j.get("id") if isinstance(j, dict) else None
+        if i and j.get("_text_note") and i in held and i not in seen:
+            rows[i] = dict(_body_row(j), _text_by_hand=True, _text_note=str(j["_text_note"]))
+    for i, r in old.items():
+        if i not in rows and i in keep and i not in by_id and i not in seen and isinstance(r, dict):
+            rows[i] = r                  # its count was carried: its source was not read
+    if state.get("body_rows_unread"):
+        # The file could not be read when this run began, so none of its rows came
+        # back and the run cannot tell which of them have ended. Each one this run
+        # did not meet stays as it is: the rows waiting for a place in the list to
+        # check by hand and those kept longer than _BODY_RETRY_KEEP_DAYS as well,
+        # which keep no count to carry. They come after this run's rows, so that at
+        # the cap below this run's rows are kept first, as in any run.
+        met = set(by_id) | {str(k) for j in by_id.values() for k in (j.get("_merged_ids") or ())}
+        for i, r in old.items():
+            if i not in rows and isinstance(r, dict) and i not in seen and i not in met:
+                rows[i] = r
+    if len(rows) > _BODY_RETRY_ROWS_MAX:
+        print(f"  [Body retry] {len(rows) - _BODY_RETRY_ROWS_MAX} rows without text past the "
+              f"{_BODY_RETRY_ROWS_MAX} kept: they keep their count only")
+        rows = dict(list(rows.items())[:_BODY_RETRY_ROWS_MAX])
+    if rows == old:                      # nothing to record: do not create the file
+        return
+    try:
+        storage.write_text(str(_body_retry_rows_file()), json.dumps(rows, ensure_ascii=False))
+    except Exception as e:
+        print(f"  [Body retry] could not save the kept rows ({type(e).__name__}); their counts stay")
+        return
+    hand = sum(1 for r in rows.values() if r.get("_text_by_hand"))
+    print(f"[Body retry] {len(rows) - hand} rows without their ad text kept whole for the next runs"
+          + (f", {hand} waiting for a place in the list to check by hand" if hand else ""))
+
+
+def _text_retry_stats(state: dict) -> dict:
+    """The rows without text of this run, for the run statistics (2026-12-09, follow-up)."""
+    jobs = [j for j in state.get("all_jobs") or [] if isinstance(j, dict)]
+    text_retry = state.get("text_retry") or {}
+    hand = {j.get("id") for j in state.get("by_hand") or [] if isinstance(j, dict) and j.get("_text_note")}
+    held = set(state.get("held_over") or [])
+    try:
+        import scrapers as _s
+        fetch = dict(_s.TEXT_FETCH_REPORT)
+    except Exception:
+        fetch = {}
+    waiting = set(text_retry.get("waiting") or [])
+    dropped = set(text_retry.get("dropped") or [])
+    return {"back": sum(1 for j in jobs if j.get("_body_kept")),
+            "got_text": sum(1 for j in jobs if j.get("_body_kept") and j.get("_text_fetched")),
+            "kept": len(waiting - set(text_retry.get("by_hand") or []) - dropped),
+            "by_hand": len(hand - held), "by_hand_waiting": len(hand & held),
+            # attempts ended and the title and place checks failed: dropped (2026-12-10)
+            "ended_on_title": len(dropped),
+            # without their text, dropped by the checks before the English filter
+            # on title and place alone (since 2026-12-10 a place outside the EU only,
+            # JOBHUNTER_ROWS_WAIT_FOR_TEXT): kept as ids only, as before
+            "ids_only": len(set(state.get("body_unresolved") or []) - waiting),
+            "text_fetch": fetch}
 
 
 # -- Tech-relevance gate (free) -----------------------------------------------
@@ -2599,7 +3461,8 @@ _RE_FULLTIME_STRONG_TECH_TITLE = re.compile(
 # Web search (Brave / DuckDuckGo) returns pay guides, course pages and blog posts
 # next to real postings. Student rows were screened by the student gate; a
 # full-time row from those sources must at least have a job-posting URL.
-_WEB_SEARCH_SOURCES = ("BraveSearch", "WebSearch")
+# 2026-12-04: the web search through the Claude API (web_search.py) as well.
+_WEB_SEARCH_SOURCES = ("BraveSearch", "WebSearch", "ClaudeWebSearch")
 _RE_JOB_URL_PATH = re.compile(
     r"/(?:jobs?|job-details?|jobdetail\w*|stellen\w*|karriere\w*|careers?|vacanc\w*|vacatures?"
     r"|positions?|openings?|apply|offers?)(?:[/_.?#-]|$)",
@@ -2935,6 +3798,11 @@ def _shown_record(j: dict, band: str, shown_at: str) -> dict:
     if also:
         rec["also_keys"] = sorted({e["key"] for e in also if e.get("key") and e["key"] != rec["key"]})
         rec["also_url_hashes"] = sorted({_url_hash(e) for e in also if _url_hash(e)} - {rec["url_hash"]})
+    # The other sites of one role shown in this row ("also in Münster"): the
+    # emailed filter counts them as emailed places too (2026-12-04).
+    places = [str(p)[:80] for p in (j.get("_also_places") or []) if p]
+    if places:
+        rec["also_places"] = places
     return rec
 
 
@@ -3019,7 +3887,7 @@ def _archive_scored(scored: list[dict], skip_ids=()) -> None:
                 "uncapped_score": j.get("uncapped_score"),
                 "cap_refused": bool(j.get("cap_refused")),
                 "category": j.get("disqualified_category") or "",
-                "model": "" if by_rule else HAIKU_MODEL,
+                "model": "" if by_rule else (j.get("_scored_by") or HAIKU_MODEL),   # the fallback's, after a refusal (2026-12-04)
                 "reason": str(j.get("reason", ""))[:1000],
                 "shown_chars": SNIPPET_CHARS,       # how much of the text the model saw
                 "evidence": bool(j.get("evidence")),
@@ -3109,8 +3977,9 @@ def _ever_shown_keys() -> set[str]:
     keys: set[str] = set()
     for rec in _ever_shown_records():
         # also_keys: the copies of the job merged into the emailed one (2026-12-01).
+        # Text only: a line whose key was a number stopped the run (2026-12-04).
         for k in [rec.get("key")] + _str_list(rec.get("also_keys")):
-            if k:
+            if k and isinstance(k, str):
                 keys.add(k)
     return keys
 
@@ -3122,7 +3991,7 @@ def _ever_shown_url_hashes() -> set[str]:
     out: set[str] = set()
     for rec in _ever_shown_records():
         for h in [rec.get("url_hash")] + _str_list(rec.get("also_url_hashes")):
-            if h:
+            if h and isinstance(h, str):
                 out.add(h)
     return out
 
@@ -3188,6 +4057,140 @@ def _emailed_identity(keys, records):
                     return label
         return ""
     return emailed
+
+
+# -- The same role at another site (2026-12-04) ---------------------------------
+# A role emailed for one town blocked the same title of the employer in every
+# other town for good, without a word (the replay check of 4 December 2026:
+# "Werkstudent Data Science - München" emailed blocked "... - Köln" and the
+# same title in Bonn; a role emailed for Düsseldorf in August hid the
+# employer's new ad for several sites in November). A job in Köln or Bonn
+# is what the owner wants most. Now, when the emailed record and the new ad
+# both name a place and the places differ, the ad goes on and its row says it
+# is the same role at another site, with the earlier town. A record written
+# before 2026-12-01 carries no place: it blocks what main blocks (the same
+# company and title key, the loose key, the link) and nothing more, so a copy
+# under another name of a job emailed before then can come once more.
+# JOBHUNTER_OTHER_SITE=off blocks as before.
+def _other_site_on() -> bool:
+    return os.environ.get("JOBHUNTER_OTHER_SITE", "on").strip().lower() != "off"
+
+
+_RE_TITLE_TAIL_TEXT = re.compile(r"\s[-–—|]\s|,\s|\s\(|\sin\s")
+
+
+def _title_towns(title: str, location: str = "") -> frozenset:
+    """The towns a title ends with ("... - Köln", "... in Bonn oder Köln"),
+    folded as _place_keys folds them; the same tails _strip_title_tail cuts."""
+    _, towns = _place_lists()
+    places = towns | _place_keys(location)
+    t = _MORE_GENDER_MARKER.sub(" ", _ANY_GENDER_MARKER.sub(" ", _normalize(title)))
+    t = _REQ_ID_TAIL.sub("", t.strip())
+    found: set = set()
+    for _ in range(2):
+        cut = None
+        for cut in _TITLE_TAIL_SEP.finditer(t):
+            pass
+        if cut is None:
+            break
+        tail = _TITLE_TAIL_FILLER.sub(" ", t[cut.end():].strip(" )"))
+        parts = [_fold_place(" ".join(p.split())) for p in _TITLE_TAIL_SPLIT.split(tail) if p.strip()]
+        head = t[:cut.start()].strip(" -–—|,(")
+        if not parts or not head or not all(p in places or p in _TITLE_TAIL_MODE for p in parts):
+            break
+        found |= {_PLACE_ALIAS.get(p, p) for p in parts if p not in _TITLE_TAIL_MODE}
+        t = head
+    return frozenset(found)
+
+
+def _named_places(title: str, location: str) -> frozenset:
+    """The towns an ad names, in its place and at the end of its title."""
+    return _place_keys(location) | _title_towns(title, location)
+
+
+def _record_places(rec: dict):
+    """The towns an emailed record names (its place, its title, the other
+    sites merged into it), or None when it names none: records written
+    before 2026-12-01 carry no place at all."""
+    if not isinstance(rec.get("location"), str):
+        return None
+    places = set(_named_places(str(rec.get("title") or ""), rec["location"]))
+    for p in _str_list(rec.get("also_places")):
+        places |= _place_keys(p)
+    return frozenset(places) or None
+
+
+def _record_site(rec: dict) -> dict:
+    """The earlier town(s) as written and the day, for the email row."""
+    names = []
+    loc = str(rec.get("location") or "")
+    name = next((p.strip() for p in loc.split(",") if _place_keys(p)), "")
+    title = str(rec.get("title") or "")
+    if not name and _title_towns(title, loc):
+        name = _RE_TITLE_TAIL_TEXT.split(title)[-1].strip(" ()")
+    for n in [name] + _str_list(rec.get("also_places")):
+        if n and n not in names:
+            names.append(n)
+    return {"towns": ", ".join(names)[:120], "date": str(rec.get("shown_at") or "")[:10]}
+
+
+def _emailed_sites(records) -> dict:
+    """{company+title key: [(towns or None, site)]} of the emailed log. The
+    key of a copy merged into an emailed job counts with no place: that copy
+    was shown with the job, wherever it is."""
+    sites: dict = {}
+    for rec in records:
+        site = _record_site(rec)
+        key = rec.get("key")
+        if isinstance(key, str) and key:
+            sites.setdefault(key, []).append((_record_places(rec), site))
+        for k in _str_list(rec.get("also_keys")):
+            sites.setdefault(k, []).append((None, site))
+    return sites
+
+
+def _emailed_identity_sites(records):
+    """The identity test of _emailed_identity over the records that name a
+    place only (2026-12-04). Returns a function that gives, for a job, every
+    emailed record it matches: [(towns, label, site)]."""
+    from datetime import date as _date
+    today = _date.today().toordinal()
+    exact: dict = {}
+    by_employer: dict = {}
+    for rec in records:
+        places = _record_places(rec)
+        if places is None:
+            continue                          # a record without a place blocks what main blocks
+        job = {f: str(rec.get(f) or "") for f in ("company", "title", "location", "source", "posted_at")}
+        ident = _ident(job, _iso_day(rec.get("shown_at")))
+        hit = (places, f"{job['title'][:60]} @ {job['company'][:40]}, emailed {str(rec.get('shown_at') or '')[:10]}",
+               _record_site(rec))
+        for key in _exact_keys(ident):
+            if key[0] != "L":
+                exact.setdefault(key, []).append(hit)
+        if ident.place and len(ident.seq) >= 2:
+            for name in [("N", c) for c in ident.names] + [("A", c) for c in ident.acronyms]:
+                by_employer.setdefault(name, []).append((ident, hit))
+
+    def matches(j: dict) -> list:
+        ident = _ident(j, today)
+        out = []
+        for key in _exact_keys(ident):
+            if key[0] != "L":
+                out.extend(exact.get(key, ()))
+        for name in [("N", c) for c in ident.names] + [("A", c) for c in ident.acronyms]:
+            out.extend(hit for other, hit in by_employer.get(name, ()) if _language_copies(ident, other))
+        return out
+    return matches
+
+
+def _site_verdict(sources, here: frozenset):
+    """None to block, or the earlier sites when every emailed record behind a
+    match names a place and none of them is a place of the new ad."""
+    sources = list(sources or [(None, None)])
+    if not here or any(p is None for p, _ in sources) or any(p & here for p, _ in sources):
+        return None
+    return [s for _, s in sources]
 
 
 def _is_fresh_enough(j: dict) -> bool:
@@ -3542,6 +4545,23 @@ _RETIRED_SOURCES = frozenset({
     "WebSearch",    # duckduckgo_search sent to bing.com/search, disallowed by robots.txt; Brave stays (2026-11-19)
 })
 
+# Sources this run left out ON PURPOSE (2026-12-04, source_cadence.py and
+# web_search.py): Brave while it is switched off, the slow sources between
+# their reads, the web search once its date has passed or its cap is spent.
+# Set by node_scrape for its run. The three checks below skip them, and a run
+# that left a source out (run_stats "sources_skipped") is no zero for it.
+_SKIPPED_SOURCES: frozenset = frozenset()
+
+
+def _skipped_in(h) -> set:
+    """The sources a run-history line names as left out on purpose."""
+    names = h.get("sources_skipped") if isinstance(h, dict) else None
+    if isinstance(names, dict):
+        return set(names)
+    if isinstance(names, list):
+        return {n for n in names if isinstance(n, str)}
+    return set()
+
 
 def _dead_source_warnings(history: list[dict], current: dict) -> list[str]:
     """Sources whose history says they deliver, but which have now been at
@@ -3553,14 +4573,18 @@ def _dead_source_warnings(history: list[dict], current: dict) -> list[str]:
     known = set()
     for h in history:
         known.update((h.get("sources") or {}).keys())
-    recent = history[-(_DEAD_RUNS - 1):]
     for src in sorted(known):
-        if src in _RETIRED_SOURCES:
+        if src in _RETIRED_SOURCES or src in _SKIPPED_SOURCES:
             continue
-        series = [int((h.get("sources") or {}).get(src, 0)) for h in history]
+        # Only the runs that asked the source say anything about it.
+        read = [h for h in history if src not in _skipped_in(h)]
+        if len(read) < _DEAD_RUNS:
+            continue
+        series = [int((h.get("sources") or {}).get(src, 0)) for h in read]
         med = statistics.median(series)
         if med < _DEAD_MIN_MEDIAN:
             continue
+        recent = read[-(_DEAD_RUNS - 1):]
         recent_zero = all(int((h.get("sources") or {}).get(src, 0)) == 0 for h in recent)
         if recent_zero and int(current.get(src, 0)) == 0:
             warnings.append(
@@ -3695,7 +4719,7 @@ def _absent_source_warnings_from(registry: dict, current: dict, now=None) -> lis
     now = now or datetime.now(timezone.utc)
     out = []
     for src, e in sorted(registry.items()):
-        if src in _RETIRED_SOURCES:
+        if src in _RETIRED_SOURCES or src in _SKIPPED_SOURCES:
             continue
         if int(e.get("typical", 0)) < _REGISTRY_MIN_TYPICAL:
             continue
@@ -3722,7 +4746,7 @@ def _quiet_today(registry: dict, current: dict) -> list[str]:
     run. One empty day is not an alarm (the two checks above wait for three),
     but the digest names them so a quiet source is visible the same day."""
     return sorted(src for src, e in registry.items()
-                  if src not in _RETIRED_SOURCES
+                  if src not in _RETIRED_SOURCES and src not in _SKIPPED_SOURCES
                   and int(e.get("typical", 0)) >= _REGISTRY_MIN_TYPICAL
                   and int(current.get(src, 0)) <= 0)
 
@@ -3892,6 +4916,9 @@ def node_scrape(state: dict) -> dict:
     from datetime import datetime as _dt, timezone as _tz
     run_started = _dt.now(_tz.utc)          # the missed-run line measures to here
     seen = load_seen()
+    # The two count files of the jobs kept for a later try, before any site is
+    # asked: one that cannot be read stops the run here (2026-12-10, _retry_path).
+    retry_reads = _retry_reads_at_start()
     print(f"Previously seen jobs: {len(seen)}")
 
     # Let JobSpy skip description downloads for postings seen on earlier days.
@@ -3905,6 +4932,12 @@ def node_scrape(state: dict) -> dict:
     _sweep.begin()
     _scrapers.TITLE_IS_TECH = lambda title: _is_tech_relevant({"title": title, "description": ""})
     _scrapers.LINKEDIN_REPORT.clear()
+    # The web search's figures and the sources left out on purpose are this
+    # run's alone (2026-12-04, web_search.py, source_cadence.py).
+    import source_cadence as _cadence
+    import web_search as _web
+    _web.REPORT.clear()
+    _cadence.reset()
 
     # A second run on the same day asks the boards only for what was published
     # since the previous run started (config.since_last_run_requested).
@@ -3931,6 +4964,9 @@ def node_scrape(state: dict) -> dict:
 
     from collections import Counter as _Counter
     src_counts = dict(_Counter(j.get("source", "?") for j in all_jobs))
+    global _SKIPPED_SOURCES
+    skipped = dict(_cadence.SKIPPED)
+    _SKIPPED_SOURCES = frozenset(skipped)       # the checks below leave these out
     history = _load_run_history()
     # A missed email run comes first: the banner shows five lines (2026-12-01).
     try:
@@ -3975,7 +5011,11 @@ def node_scrape(state: dict) -> dict:
                          + ", ".join(wl_ok) + ".")
     quiet = _quiet_today(_load_source_registry(), src_counts)
     run_notes.append(f"Sources that delivered today: {len(src_counts)}."
-                     + (f" Usually active but empty today: {', '.join(quiet)}." if quiet else ""))
+                     + (f" Usually active but empty today: {', '.join(quiet)}." if quiet else "")
+                     + (f" Left out on purpose: {_cadence.note(skipped)}." if skipped else ""))
+    web_line = _web.email_line(dict(_web.REPORT))
+    if web_line:
+        run_notes.append(web_line)
     if _cfg.source_window_narrowed():
         run_notes.append("Second run of the day: the job boards were asked only for postings "
                          f"of the last {_cfg.max_posting_age_hours()} hours.")
@@ -3991,13 +5031,40 @@ def node_scrape(state: dict) -> dict:
         print(f"WARNING: {w}")
 
     before = len(all_jobs)
+    # Jobs still waiting for a score that no source lists now (2026-12-04),
+    # after the source counts, which they must not inflate. The same for the
+    # rows still waiting for their ad text (2026-12-09, follow-up).
+    score_read: dict = {}
+    all_jobs = all_jobs + _score_retry_rows(seen, all_jobs, score_read, retry_reads)
+    body_read: dict = {}
+    all_jobs = all_jobs + _body_retry_rows(seen, all_jobs, body_read, retry_reads)
     all_jobs = _dedup_cross_source(all_jobs)
     after = len(all_jobs)
     print(f"Cross-source dedup: merged {before} jobs, {after} after dedup")
 
-    return {"seen": seen, "all_jobs": all_jobs, "src_counts": src_counts,
-            "health_warnings": health_warnings, "run_notes": run_notes,
-            "scraped": before, "deduped": after}
+    out = {"seen": seen, "all_jobs": all_jobs, "src_counts": src_counts,
+           "health_warnings": health_warnings, "run_notes": run_notes,
+           "scraped": before, "deduped": after,
+           "web_search": dict(_web.REPORT), "sources_skipped": skipped,
+           "source_marks": _cadence.run_marks(), "retry_reads": retry_reads,
+           "retry_rows_back": {"score": list(score_read.get("back") or []),
+                               "body": list(body_read.get("back") or [])}}
+    if body_read.get("unread"):
+        # Nothing of them is lost (2026-12-10, _body_retry_rows), but a file
+        # that keeps failing would hold them back: the email says so.
+        line = ("The jobs kept for a later try because their ad text could not be fetched could not be read "
+                "in this run: they and their counts are kept for the next run.")
+        print(f"WARNING: {line}")
+        out["health_warnings"] = list(out["health_warnings"]) + [line]
+        out["body_rows_unread"] = True
+    if score_read.get("unread"):
+        # The same for the jobs the model gave no score (2026-12-10, _score_retry_update).
+        line = ("The jobs kept for a later try because the model gave them no score could not be read in this "
+                "run: they and their counts are kept for the next run.")
+        print(f"WARNING: {line}")
+        out["health_warnings"] = list(out["health_warnings"]) + [line]
+        out["score_rows_unread"] = True
+    return out
 
 
 # Every job a filter dropped and every job the scorer judged, for this run.
@@ -4059,7 +5126,19 @@ def _by_hand_kept(rows: list[dict]) -> list[dict]:
 
 def node_filter(state: dict) -> dict:
     _RUN_AUDIT.clear()
+    # The retry files the start of the run could not read are read now; a read
+    # that fails stops the run before anything is scored, sent or written
+    # (2026-12-10, _retry_reads_for_run). Every later step uses what was read.
+    retry_reads = _retry_reads_for_run(state)
+    state = dict(state, retry_reads=retry_reads)
     seen, all_jobs = state["seen"], state["all_jobs"]
+    # A copy merged into another before the filters (_dedup_cross_source) is
+    # marked seen with it by node_persist: its row names the copy it went with
+    # (2026-12-04). A copy seen in an earlier run left its trace then.
+    for j in all_jobs:
+        for c in j.get("_merged_from") or []:
+            if c.get("id") and c["id"] not in seen:
+                _RUN_AUDIT.append(_merged_audit_row(c, j, "merged before the filters"))
     new_jobs = [j for j in all_jobs if j["id"] not in seen]
     print(f"New (unseen) jobs: {len(new_jobs)}")
 
@@ -4105,11 +5184,20 @@ def node_filter(state: dict) -> dict:
     # (2026-12-01): the identity of _dedup_cross_source, on top of the keys.
     # The log is read first: a storage outage still stops the run, as above.
     emailed_as = None
+    sites = None                              # the place rule (2026-12-04), see _other_site_on
     if _same_job_on():
         records = _ever_shown_records()
         try:
-            emailed_as = _emailed_identity(blocked, records)
+            if _other_site_on():
+                key_sites = _emailed_sites(records)
+                loose_sites: dict = {}
+                for k in blocked:
+                    loose_sites.setdefault(_loose_from_key(k), []).extend(key_sites.get(k) or [(None, None)])
+                sites = (key_sites, loose_sites, _emailed_identity_sites(records))
+            else:
+                emailed_as = _emailed_identity(blocked, records)
         except Exception as e:                # the keys above still block
+            sites = None
             print(f"[Emailed memory] same-job test off for this run: {type(e).__name__}")
 
     def _same_job_emailed(j: dict) -> str:
@@ -4118,7 +5206,56 @@ def node_filter(state: dict) -> dict:
         except Exception:
             return ""
 
+    def _another_site(j: dict):
+        """None: emailed before, block. False: not emailed. A list of earlier
+        sites: the same role was emailed for other towns only."""
+        key_sites, loose_sites, identity = sites
+        here = _named_places(j.get("title") or "", j.get("location") or "")
+        found, checks = [], []
+        if _digest_key(j) in blocked:
+            checks.append((key_sites.get(_digest_key(j)), here, ""))
+        if _loose_key(j) in blocked_loose:
+            checks.append((loose_sites.get(_loose_key(j)), here, ""))
+        for e in j.get("_also") or []:
+            if not isinstance(e, dict):
+                continue
+            copy_note = f"emailed before as its copy from {e.get('source') or '?'}"
+            if _url_hash(e) in ever_urls:
+                j["_drop_note"] = copy_note
+                return None
+            key = str(e.get("key") or "")
+            copy_here = _place_keys(str(e.get("location") or ""))
+            if key in blocked:
+                checks.append((key_sites.get(key), copy_here, copy_note))
+            elif key and _loose_from_key(key) in blocked_loose:
+                checks.append((loose_sites.get(_loose_from_key(key)), copy_here, copy_note))
+        try:
+            for places, label, site in identity(j):
+                checks.append(([(places, site)], here, f"same job as {label}"))
+        except Exception:
+            pass                              # the keys still block
+        for sources, where, why in checks:
+            earlier = _site_verdict(sources, where)
+            if earlier is None:
+                if why:
+                    j["_drop_note"] = why
+                return None
+            found += [s for s in earlier if s and s not in found]
+        return found[:3] if found else False
+
     def _not_emailed(j: dict) -> bool:
+        if sites is not None:
+            if _url_hash(j) in ever_urls:
+                return False
+            earlier = _another_site(j)
+            if earlier is None:
+                return False
+            if earlier:
+                j["_other_site"] = earlier
+                print(f"  [Emailed memory] {(j.get('title') or '')[:60]} @ {(j.get('company') or '')[:30]}: "
+                      f"the same role was emailed for {earlier[0]['towns']} ({earlier[0]['date']}); "
+                      f"this ad is for {j.get('location') or 'another site'}, so it goes on")
+            return True
         if (_digest_key(j) in blocked or _loose_key(j) in blocked_loose
                 or _url_hash(j) in ever_urls):
             return False
@@ -4138,11 +5275,24 @@ def node_filter(state: dict) -> dict:
     new_jobs = _apply_filter(new_jobs, _not_emailed, "Already-digested filter (company+title)")
     # Stale postings never reach the digest; the whole point is applying fast.
     # Ads carried over for a body or score retry were fresh when first found.
-    retrying = _body_retry_ids() | _score_retry_ids()
+    retrying = _body_retry_ids(retry_reads) | _score_retry_ids(retry_reads)
+    # ...and every kept row that came back, as its row or as a source's fresh
+    # row, also one whose count is missing (2026-12-10, _score_retry_rows,
+    # _body_retry_rows), also when another copy of the job is kept and the kept
+    # row is merged into it (below). The score side follows
+    # JOBHUNTER_SCORE_RETRY_EXEMPT, as _score_retry_ids does.
+    back = state.get("retry_rows_back") or {}
+    if isinstance(back, dict):
+        retrying |= set(back.get("body") or ())
+        if os.environ.get("JOBHUNTER_SCORE_RETRY_EXEMPT", "on").strip().lower() != "off":
+            retrying |= set(back.get("score") or ())
     # ...also when this run keeps another copy of the job and merges the
     # retried one into it (_dedup_cross_source): the retry files hold the id of
     # the copy kept in the earlier run (2026-12-02).
     retrying |= {j["id"] for j in new_jobs if retrying.intersection(j.get("_merged_ids") or ())}
+    # ...and a row kept for its ad text, also one waiting for the list to check
+    # by hand, which has no count left (2026-12-09, follow-up).
+    retrying |= {j["id"] for j in new_jobs if j.get("_body_kept")}
     # An ad that is new on a board read before is new, whatever date it prints.
     _, over_the_limit = _mark_new_on_read_boards(new_jobs, retrying)
     new_jobs = _apply_filter(new_jobs, lambda j: j["id"] in retrying or _fresh_or_noted(j),
@@ -4167,7 +5317,10 @@ def node_filter(state: dict) -> dict:
     by_hand = [j for j in new_jobs if j.get("_by_hand")]
     new_jobs = [j for j in new_jobs if not j.get("_by_hand")]
     body_unresolved = _fill_missing_bodies(new_jobs)
-    new_jobs = _apply_filter(new_jobs, _is_tech_relevant,
+    # A row still without its text waits for it before the two checks that
+    # read the text (2026-12-10, _rows_wait_for_text_on).
+    waits = _rows_wait_for_text_on()
+    new_jobs = _apply_filter(new_jobs, lambda j: (waits and j.get("_body_unresolved")) or _is_tech_relevant(j),
                              "Tech-relevance filter (CV keywords)")
     new_jobs = _apply_filter(new_jobs, _is_attendable_from_germany, "Location filter (Germany-attendable)")
     # Every job is labelled REMOTE / HYBRID / ON-SITE plus belt/NRW here, then
@@ -4175,7 +5328,7 @@ def node_filter(state: dict) -> dict:
     # on-site only in NRW or the Bonn belt (owner, 2026-09-07).
     for j in new_jobs:
         _tag_where(j)
-    new_jobs = _apply_filter(new_jobs, _is_in_focus_area,
+    new_jobs = _apply_filter(new_jobs, lambda j: (waits and j.get("_body_unresolved")) or _is_in_focus_area(j),
                              "Focus-area filter (remote/hybrid DE, on-site NRW+Bonn)")
     by_hand = _by_hand_kept(by_hand)
     # The email lists the first 15 of them (notifier._BY_HAND_MAX). The rest
@@ -4190,6 +5343,40 @@ def node_filter(state: dict) -> dict:
         if by_hand_later:
             print(f"  {len(by_hand_later)} of them wait for the next email "
                   f"({_notifier._BY_HAND_MAX} are listed in one email)")
+    # Rows still without their own ad text have passed every check that does
+    # not need it (since 2026-12-10 the Tech-relevance and Focus-area filters
+    # wait for the text too): they are kept whole for the next runs (the English
+    # filter below drops them for this run), and those whose attempts end in
+    # this run go to the list to check by hand instead of being dropped, once
+    # they pass the checks of title and place (2026-12-09, follow-up,
+    # _body_retry_rows, _rows_wait_for_text_on).
+    text_retry = _text_waiting(new_jobs, body_unresolved, state, all_jobs)
+    if text_retry.get("by_hand"):
+        ended = set(text_retry["by_hand"])
+        moved = [j for j in new_jobs if j.get("id") in ended]
+        new_jobs = [j for j in new_jobs if j.get("id") not in ended]
+        if waits:
+            # They waited for their text past the checks that read it: now the
+            # checks a title and a place can pass decide (2026-12-10).
+            listed = _by_hand_kept(moved)
+            text_retry["dropped"] = [j["id"] for j in moved if not any(j is k for k in listed)]
+            text_retry["by_hand"] = [j["id"] for j in listed]
+            if text_retry["dropped"]:
+                print(f"[By hand] {len(text_retry['dropped'])} roles whose ad text could not be fetched in their "
+                      "last attempt fail the checks of title and place: dropped")
+            moved = listed
+        for j in moved:
+            j["_text_note"] = _TEXT_BY_HAND_NOTE
+        by_hand = moved + list(by_hand)
+        print(f"[By hand] {len(moved)} roles whose ad text could not be fetched in their last attempt "
+              "go to the list to check by hand:")
+        for j in moved[:5]:
+            print(f"  - {j.get('title', '')[:90]} @ {j.get('company', '')} ({j.get('url', '')})")
+    if text_retry.get("waiting"):
+        ended_now = len(text_retry.get("by_hand") or []) + len(text_retry.get("dropped") or [])
+        print(f"[Body retry] {len(text_retry['waiting']) - ended_now} rows without their ad text "
+              + ("wait for it: " if waits else "passed every check before the English filter: ")
+              + "kept for the next runs")
     new_jobs = _apply_filter(new_jobs, _is_english_friendly,
                              "English filter (ad must read as English)")
     new_jobs = _apply_filter(new_jobs, _no_experience_overload, "ExperienceFilter (>=2 years)")
@@ -4198,7 +5385,19 @@ def node_filter(state: dict) -> dict:
     # Web-search rows with too little text to judge are listed by hand after
     # every check, not scored (2026-12-01, _web_rows_by_hand).
     new_jobs, by_hand = _web_rows_by_hand(new_jobs, by_hand)
+    # Rows whose ad text could not be fetched come first: no source brings them
+    # back, while a site that refuses its pages lists its rows again (2026-12-09,
+    # follow-up).
+    by_hand = ([j for j in by_hand if j.get("_text_note")]
+               + [j for j in by_hand if not j.get("_text_note")])
     by_hand_later = by_hand[_notifier._BY_HAND_MAX:]
+    text_warnings = []
+    by_hand_text = sum(1 for j in by_hand if j.get("_text_note"))
+    if by_hand_text > _TEXT_BY_HAND_WARN:
+        text_warnings.append(
+            f"{by_hand_text} jobs are in the list to check by hand because their ad text could not be "
+            "fetched in several runs (their sites refused, or their pages gave no text); they have no "
+            "score. The run log names the hosts.")
 
     if drop_by_filter_track:
         print("\n-- A2 per-track drop matrix (which filter kills which track) --")
@@ -4217,7 +5416,10 @@ def node_filter(state: dict) -> dict:
     waiting = set(held_over)
     held_over += [j["id"] for j in by_hand_later if j.get("id") and j["id"] not in waiting]
     out = {"new_jobs": new_jobs, "drop_by_filter_track": drop_by_filter_track,
-           "body_unresolved": body_unresolved, "by_hand": by_hand, "held_over": held_over}
+           "body_unresolved": body_unresolved, "by_hand": by_hand, "held_over": held_over,
+           "retry_reads": retry_reads}
+    if text_retry:
+        out["text_retry"] = text_retry
     if over_the_limit:
         # A newly added board with many ads, or far more new ads than usual
         # on known boards: seen_jobs emptied, or a board that changed every link.
@@ -4228,6 +5430,9 @@ def node_filter(state: dict) -> dict:
             f"through this way). If no board was added, the memory of seen ads may have been reset."
             + (f" {past} more were judged by their printed date: not more than "
                f"{_NEW_ON_BOARD_WAIT} wait." if past else "")]
+    if text_warnings:
+        out["health_warnings"] = list(out.get("health_warnings") or state.get("health_warnings") or []) \
+            + text_warnings
     return out
 
 
@@ -4276,25 +5481,52 @@ def node_score(state: dict) -> dict:
     from scorer import SCORER_FAILED_PREFIX
     unscored = [j for j in scored if str(j.get("reason", "")).startswith(SCORER_FAILED_PREFIX)]
     if unscored:
-        try:
-            raw = storage.read_text(str(_SCORE_RETRY_FILE))
-            tries = {str(k): int(v or 0) for k, v in dict(json.loads(raw)).items()} if raw else {}
-        except Exception:
-            tries = {}
-        last = [j for j in unscored if tries.get(str(j.get("id")), 0) + 1 >= _SCORE_RETRY_MAX]
-        again = len(unscored) - len(last)
+        def named(jobs):
+            # With the links of the copies merged into each job, so no copy is
+            # marked seen without its link in the email (2026-12-04).
+            def links(j):
+                other = [str(e.get("url")) for e in (j.get("_also") or []) if isinstance(e, dict) and e.get("url")
+                         and e.get("url") != j.get("url")][:3]
+                return f" (also {', '.join(other)})" if other else ""
+            return "; ".join(f"{(j.get('title') or '?')[:80]} at {(j.get('company') or '?')[:40]} "
+                             f"{j.get('url') or ''}".strip() + links(j) for j in jobs)
+
+        # The attempt is counted as node_persist counts it (_score_attempt), so
+        # the jobs named here are the ones it gives up (2026-12-04).
+        tries = _score_retry_attempts(state.get("retry_reads"))
         lines = []
+        if tries is None:
+            # The count cannot be read: which job is on its last attempt is not
+            # known, so every one is named (2026-12-04).
+            n = len(unscored)
+            lines.append(f"{n} job{'' if n == 1 else 's'} got no score from the model in this run, and the "
+                         f"count of earlier attempts could not be read. Please look at "
+                         f"{'it' if n == 1 else 'them'} by hand if {'it does' if n == 1 else 'they do'} not "
+                         f"come back: " + named(unscored))
+            last, again = [], []
+        else:
+            last = [j for j in unscored if _score_attempt(j, tries) >= _SCORE_RETRY_MAX]
+            again = [j for j in unscored if _score_attempt(j, tries) < _SCORE_RETRY_MAX]
+        rows = _score_retry_rows_on()
+        # Rows past the store's bound are not kept: named now, they cannot vanish.
+        unkept = again[_SCORE_RETRY_ROWS_MAX:] if rows else []
         if again:
-            lines.append(f"{again} job{'' if again == 1 else 's'} got no score from the model in this "
-                         f"run. {'It stays' if again == 1 else 'They stay'} unseen, so the next run tries "
-                         f"{'it' if again == 1 else 'them'} again if the source still lists "
-                         f"{'it' if again == 1 else 'them'}.")
+            n = len(again)
+            lines.append(f"{n} job{'' if n == 1 else 's'} got no score from the model in this run. "
+                         f"{'It stays' if n == 1 else 'They stay'} unseen, so the next "
+                         + (f"runs try {'it' if n == 1 else 'them'} again, also if the source no longer "
+                            f"lists {'it' if n == 1 else 'them'} ({_SCORE_RETRY_MAX} runs in all)."
+                            if rows else
+                            f"run tries {'it' if n == 1 else 'them'} again if the source still lists "
+                            f"{'it' if n == 1 else 'them'}."))
+        if unkept:
+            lines.append(f"{len(unkept)} of them could not be kept for another try. Please look at them by "
+                         f"hand: " + named(unkept))
         if last:
             lines.append(f"{len(last)} job{'' if len(last) == 1 else 's'} got no score from the model in "
                          f"{_SCORE_RETRY_MAX} runs and {'is' if len(last) == 1 else 'are'} not tried "
                          f"again. Please look at {'it' if len(last) == 1 else 'them'} by hand: "
-                         + "; ".join(f"{(j.get('title') or '?')[:80]} at {(j.get('company') or '?')[:40]} "
-                                     f"{j.get('url') or ''}".strip() for j in last))
+                         + named(last))
         for w in lines:
             print(f"WARNING: {w}")
         out["health_warnings"] = lines + list(state.get("health_warnings") or [])
@@ -4431,13 +5663,18 @@ def node_persist(state: dict) -> dict:
         from datetime import date as _date
         today = _date.today().isoformat()
         # ...except ads whose body could not be fetched this run: those stay
-        # unseen for a bounded number of retries (_body_retry_update).
-        retry = _body_retry_update(state.get("body_unresolved") or [])
-        # ...and jobs the model returned no score for (see _score_retry_update).
+        # unseen for a bounded number of retries (_body_retry_update), and those
+        # that passed every check before the English filter keep their rows
+        # (2026-12-09, follow-up).
+        body_keep = _body_retry_update(state.get("body_unresolved") or [], state)
+        _body_retry_rows_update(state, body_keep)
+        retry = set(body_keep)
+        # ...and jobs the model returned no score for (see _score_retry_update),
+        # with their rows for the next runs (2026-12-04).
         from scorer import SCORER_FAILED_PREFIX
         retry |= _score_retry_update(
-            [j["id"] for j in state.get("scored", [])
-             if str(j.get("reason", "")).startswith(SCORER_FAILED_PREFIX)])
+            [j for j in state.get("scored", [])
+             if str(j.get("reason", "")).startswith(SCORER_FAILED_PREFIX)], state)
         # ...and ads that wait for a later run because this run had let its
         # limit of older ads past the age rule (_mark_new_on_read_boards).
         retry |= set(state.get("held_over") or [])
@@ -4466,6 +5703,10 @@ def node_persist(state: dict) -> dict:
         # else: a run that did not deliver has, for the next one, read nothing.
         import sweep as _sweep
         _sweep.save()
+        # The same for when the slow sources and the web-search groups were
+        # read (source_cadence.py, 2026-12-04).
+        import source_cadence as _cadence
+        _cadence.save(state.get("source_marks") or {})
         # Source-health long-term memory (see _update_source_registry).
         _update_source_registry(state.get("src_counts", {}))
         print("\nDone. seen_jobs.json + digested_keys.json updated.")
@@ -4481,6 +5722,12 @@ def node_persist(state: dict) -> dict:
             llm_cost, token_usage = _sc.estimated_cost_usd(), dict(_sc.TOKEN_USAGE)
         except Exception:
             llm_cost, token_usage = 0.0, {}
+        # Web search is paid to the same API (2026-12-04, web_search.py).
+        web = state.get("web_search") if isinstance(state.get("web_search"), dict) else {}
+        try:
+            llm_cost = round(llm_cost + float(web.get("cost_run_usd") or 0), 4)
+        except (TypeError, ValueError):
+            pass
         print(f"Measured LLM cost this run: ${llm_cost:.4f}")
 
         drops = state.get("drop_by_filter_track") or {}
@@ -4505,6 +5752,10 @@ def node_persist(state: dict) -> dict:
             # What the LinkedIn lane read: searches done and cut short,
             # requests, refusals, and the size of every full list.
             "linkedin_lane": _linkedin_lane_stats(),
+            # Web search through the Claude API, and the sources this run left
+            # out on purpose: skipped, not zero (2026-12-04).
+            "web_search": web,
+            "sources_skipped": state.get("sources_skipped") or {},
             "scrapers": dict(sorted(_scraper_timings().items(), key=lambda x: -x[1])[:10]),
             "llm_cost_usd": round(llm_cost, 4),
             "batch_means": getattr(_sc, "SCORE_BATCH_MEANS", []),
@@ -4515,6 +5766,10 @@ def node_persist(state: dict) -> dict:
             # words or outside the prompt's caps.
             "scoring": dict(getattr(_sc, "SCORE_CHECKS", {})),
             "tokens": {k: v for k, v in token_usage.items() if k != "by_model"},
+            # Rows without their own ad text (2026-12-09, follow-up): kept rows
+            # back in this run and how many got their text, rows kept for the
+            # next runs, rows listed by hand, and what the text fetch waited for.
+            "text_retry": _text_retry_stats(state),
         })
 
         # CloudWatch (no-op unless JOBHUNTER_METRICS=1)

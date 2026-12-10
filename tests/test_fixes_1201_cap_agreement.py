@@ -31,6 +31,7 @@ import pytest
 import main
 import scorer
 import scrapers
+from answer_keys import keyed_entries
 
 
 @pytest.fixture(autouse=True)
@@ -59,7 +60,8 @@ def _answer(entries):
 
 
 class _Model:
-    """messages.create gives every request the same answer."""
+    """messages.create gives every request the same answer, each verdict with the key
+    of the job at its index (2026-12-09, answer_keys)."""
 
     def __init__(self, entries):
         self.calls = []
@@ -69,7 +71,7 @@ class _Model:
             @staticmethod
             def create(**kw):
                 outer.calls.append(kw)
-                return _answer(entries)
+                return _answer(keyed_entries(entries, kw))
 
         self.messages = _Messages()
 
@@ -350,7 +352,7 @@ class TestTheCounters:
         def create(**kw):                     # score_jobs shuffles a group: answer by title
             model.calls.append(kw)
             titles = re.findall(r"^\[\d+\] Title: (.*)$", kw["messages"][0]["content"], re.M)
-            return _answer([dict({"index": i}, **by_title[t]) for i, t in enumerate(titles)])
+            return _answer(keyed_entries([dict({"index": i}, **by_title[t]) for i, t in enumerate(titles)], kw))
         model.messages.create = create
         monkeypatch.setattr(scorer, "client", model)
         scorer.score_jobs(jobs)
@@ -578,7 +580,8 @@ class TestTheBatchRoute:
                 return NS(id=batch_id, processing_status="ended")
 
             def results(self, batch_id):
-                yield NS(custom_id="g0", result=NS(type="succeeded", message=_answer(entries)))
+                yield NS(custom_id="g0", result=NS(type="succeeded",
+                                                   message=_answer(keyed_entries(entries, scorer._build_prompt(g0)))))
 
         model = _Model([])
         model.messages.batches = _Batches()

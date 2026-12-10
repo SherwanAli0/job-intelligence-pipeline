@@ -1,9 +1,30 @@
 name: Calibrate scorer
 
-# Manual only - the LLM layer costs ~EUR 0.07/run. Run it before merging any
-# edit to the scoring prompt in scorer.py, and compare band accuracy.
+# Manual only - the LLM layer costs about EUR 0.07 a run on Claude Haiku 4.5,
+# the default scoring model (about a cent on Claude Haiku 5.5, 15 to 40 US
+# cents on Claude Sonnet 5.5). Run it before merging any edit to the scoring
+# prompt in scorer.py, and compare band accuracy. The three inputs (2026-12-04)
+# choose the scoring model, its thinking and its effort for one run, so each
+# setting can be measured on a pushed branch; left empty, the scorer's own
+# defaults apply.
 on:
   workflow_dispatch:
+    inputs:
+      scorer_model:
+        description: "Scoring model: empty for the default (claude-haiku-4-5-20251001), or claude-sonnet-5-5, or claude-haiku-5-5"
+        required: false
+        default: ""
+        type: string
+      scorer_thinking:
+        description: "Thinking on Claude Haiku 5.5 and Sonnet 5.5: empty for the default (adaptive), or disabled (sent as between_tools to Sonnet 5.5)"
+        required: false
+        default: ""
+        type: string
+      scorer_effort:
+        description: "Effort on Claude Haiku 5.5 and Sonnet 5.5: empty for the default (low), or medium, high, xhigh, max"
+        required: false
+        default: ""
+        type: string
 
 # Read-only: the calibration needs the code and its own secrets, no repository access.
 permissions:
@@ -45,4 +66,9 @@ jobs:
       - name: Run calibration (pre-screen + LLM band accuracy)
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          # The inputs reach the scorer as its switches, through the environment
+          # only (never written into the command). Empty means the default.
+          JOBHUNTER_SCORER_MODEL: ${{ inputs.scorer_model }}
+          JOBHUNTER_SCORER_THINKING: ${{ inputs.scorer_thinking }}
+          JOBHUNTER_SCORER_EFFORT: ${{ inputs.scorer_effort }}
         run: python src/calibrate.py
