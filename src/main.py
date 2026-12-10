@@ -2791,7 +2791,8 @@ def _body_retry_rows_on() -> bool:
 # the text it goes through every check like any row, and when its attempts end it
 # must pass the checks a title and a place can pass (_by_hand_kept) to reach the
 # list to check by hand; one that does not is dropped with an audit row, as
-# before. The Location filter still drops a row whose place is abroad.
+# before. The Location filter still drops a row whose place it knows is outside
+# the EU (a place elsewhere in Europe waits for the text like any other).
 # JOBHUNTER_ROWS_WAIT_FOR_TEXT=off judges such rows on title and place, as before.
 def _rows_wait_for_text_on() -> bool:
     return (_body_retry_rows_on()
@@ -2964,7 +2965,7 @@ def _text_retry_stats(state: dict) -> dict:
             # attempts ended and the title and place checks failed: dropped (2026-12-10)
             "ended_on_title": len(dropped),
             # without their text, dropped by the checks before the English filter
-            # on title and place alone (since 2026-12-10 the place abroad only,
+            # on title and place alone (since 2026-12-10 a place outside the EU only,
             # JOBHUNTER_ROWS_WAIT_FOR_TEXT): kept as ids only, as before
             "ids_only": len(set(state.get("body_unresolved") or []) - waiting),
             "text_fetch": fetch}

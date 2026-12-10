@@ -1502,7 +1502,7 @@ What the changes cannot do:
   the refusals of 4 to 9 December nearly every employer refused its list in every run, so the
   reader would get about 2 ad texts a read instead of about 52. The other ads wait without
   their text: since 10 December they are kept whole whatever their title and place say (a
-  place abroad still drops them), and the following runs ask their pages through the working
+  place outside the EU still drops them), and the following runs ask their pages through the working
   link, one page at a time on each Workday host, also the runs that leave Workday out; an
   employer that refuses every time has its ads listed by hand after 14 days when their title
   and place pass. None of the 23 new Workday ads judged in those days reached 45. Slowing the

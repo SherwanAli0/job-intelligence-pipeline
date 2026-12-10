@@ -6,7 +6,7 @@
 2. A row without its text waits for it before the Tech-relevance and Focus-area filters, which read the text:
    it is kept whole, asked in the next runs and judged on its text once it has it; when its attempts end it
    reaches the list to check by hand only if its title and place pass, else it is dropped with an audit row.
-   A place abroad is still dropped by the Location filter. JOBHUNTER_ROWS_WAIT_FOR_TEXT=off judges such rows
+   A place outside the EU is still dropped by the Location filter. JOBHUNTER_ROWS_WAIT_FOR_TEXT=off judges such rows
    on title and place, as before.
 3. The later text fetch asks a Workday host, and a host once it has refused, one page at a time.
 
@@ -196,7 +196,7 @@ class TestARowWithoutItsTextWaitsForIt:
         known = {r["id"]: r for r in _audit(world) if r.get("why") == "known by title only"}
         assert known["b1"]["filter"] == "Focus-area filter" and known["b2"]["filter"] == "Tech-relevance filter"
 
-    def test_a_place_abroad_is_still_dropped(self, world):
+    def test_a_place_outside_the_eu_is_still_dropped(self, world):
         row = dict(_row("li1", _li(1)), location="Bangalore, Karnataka, India")
         world.sites.scripts = {_li(1): [429] * 4}
         world([row])
