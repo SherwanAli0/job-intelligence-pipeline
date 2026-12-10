@@ -2782,7 +2782,7 @@ def _body_retry_rows_on() -> bool:
 # (2026-12-10). The Tech-relevance and Focus-area filters read the ad text when
 # there is one; without it they judged a row on its title and place alone and
 # dropped it for good: from 4 to 9 December 1,479 rows without text in 63 runs
-# (median 18 a run, nearly all Workday) went that way, and only 52 reached the
+# (median 18 a run, 94% of the failed pages Workday's) went that way, and only 52 reached the
 # English filter and were kept. Of the 153 jobs scored 45 or more in those days,
 # 58 would have failed these two checks without their text (a remote or hybrid
 # job outside North Rhine-Westphalia whose title does not say so, a data job whose

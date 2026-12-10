@@ -1385,21 +1385,21 @@ the sections of 2 and 4 December above (the sentences that say "since 4 December
 - **Rows without their text wait for it before the checks that read it** ([main.py](src/main.py),
   [scrapers.py](src/scrapers.py)). The Tech-relevance and Focus-area filters read the ad text
   when there is one; without it they judged a row on its title and place and dropped it for
-  good: 1,479 rows in the 63 runs of 4 to 9 December (median 18 a run, at most 61; 96% of the
-  failed pages were Workday's), while only 52 reached the English filter and could be kept.
-  Of the 153 jobs scored 45 or more in those days, 58 would have failed these two checks
-  without their text. A row without its text now passes both, is kept whole and asked again
-  in the next runs; with its text it goes through every check like any row, and when its
-  attempts end it reaches the list to check by hand only if its title and place pass those
-  checks, else it is dropped with an audit row (`text_retry.ended_on_title`). The Location
-  filter still drops a place it knows is outside the EU. The later text fetch asks a Workday
-  host, and any host once it has refused in the run, one page at a time. The added requests:
-  at most about 23 kept rows a run more on the figures of 4 to 9 December, each asked at most
-  once a run until it has its text, three asks fail, or 14 days pass while its site refuses
-  (a refusing host is asked at most four times a run), within the text fetch's limits (300
-  kept rows, 300 pages and 900 seconds a run); the code live before these changes sent about
-  255 requests to Workday hosts in every Workday read (221 single ads, at least 34 page asks,
-  each refused page twice).
+  good: 1,479 rows in the 63 runs of 4 to 9 December (median 18 a run, at most 61; 94% of
+  the failed pages the logs name were Workday's), while only 52 reached the English filter
+  and could be kept. Of the 153 jobs scored 45 or more in those days, 58 would have failed
+  these two checks without their text. A row without its text now passes both, is kept whole
+  and asked again in the next runs; with its text it goes through every check like any row,
+  and when its attempts end it reaches the list to check by hand only if its title and place
+  pass those checks, else it is dropped with an audit row (`text_retry.ended_on_title`). The
+  Location filter still drops a place it knows is outside the EU. The later text fetch asks a
+  Workday host, and any host once it has refused in the run, one page at a time. The added
+  requests: about 23 kept rows a run more on average on the figures of 4 to 9 December (at
+  most 61 in a run), each asked at most once a run until it has its text, three asks fail,
+  or 14 days pass while its site refuses (a host is left alone for the run at its fourth
+  refusal), within the text fetch's limits (300 kept rows, 300 pages and 900 seconds a run); the code
+  live before these changes sent about 255 requests to Workday hosts in every Workday read
+  (221 single ads, at least 34 page asks, each refused page twice).
 - **One failed read of the kept rows loses nothing** ([main.py](src/main.py)). When
   `body_retry_jobs.json` could not be read, the run met none of the kept rows and wrote both
   retry files from what it saw, so every kept row and its count were gone without a word. Now
