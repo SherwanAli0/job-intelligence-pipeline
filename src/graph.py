@@ -47,6 +47,7 @@ class RunState(TypedDict, total=False):
     by_hand: list[dict]          # rows known by title only, listed in the digest without a score
     held_over: list[str]         # ids that wait for a later run (limit of old-dated ads per run)
     text_retry: dict             # rows still without their ad text: kept for the next runs or listed by hand
+    body_rows_unread: bool       # the kept rows without text could not be read: their counts are kept
     web_search: dict             # this run's web-search figures (web_search.REPORT)
     sources_skipped: dict        # sources left out on purpose this run, with why (source_cadence.py)
     source_marks: dict           # when slow sources and web-search groups were read; saved on delivery

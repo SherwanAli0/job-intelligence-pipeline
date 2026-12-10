@@ -2432,8 +2432,17 @@ def _body_retry_plan(unresolved_ids: list[str], state: dict | None = None) -> di
     except Exception:
         attempts = {}
     plan = {"ids": ids, "attempts": attempts, "hold": set(), "known": None, "after": None}
+    # The kept rows could not be read in this run (2026-12-10, _body_retry_rows):
+    # every entry this run did not meet keeps its count, as nothing tells which
+    # of them are kept rows.
+    unread = isinstance(state, dict) and bool(state.get("body_rows_unread"))
     if not isinstance(state, dict) or not _body_retry_keep_count_on():
-        plan["keep"], plan["nxt"], plan["carried"] = _retry_counts(ids, attempts, _BODY_RETRY_MAX)
+        lost = frozenset()
+        if unread:
+            jobs = [j for j in state.get("all_jobs") or [] if isinstance(j, dict)]
+            met_ids = {j.get("id") for j in jobs} | {str(i) for j in jobs for i in (j.get("_merged_ids") or ())}
+            lost = {i for i in attempts if i not in met_ids}
+        plan["keep"], plan["nxt"], plan["carried"] = _retry_counts(ids, attempts, _BODY_RETRY_MAX, carry=lost)
         return plan
     import urllib.parse
     from datetime import date, timedelta
@@ -2495,6 +2504,8 @@ def _body_retry_plan(unresolved_ids: list[str], state: dict | None = None) -> di
 
     hold = {i for i in ids if i in rows and _unasked(rows[i]) and _young(i)}
     carry = {i for i, ctx in known.items() if i not in met and _young(i) and _not_read(ctx)}
+    if unread:
+        carry |= {i for i in attempts if i not in met and _young(i)}
     prior = None
     if merged:
         prior = {}
@@ -2778,19 +2789,27 @@ def _body_row(j: dict) -> dict:
     return row
 
 
-def _body_retry_rows(seen: dict, jobs: list[dict]) -> list[dict]:
+def _body_retry_rows(seen: dict, jobs: list[dict], report: dict | None = None) -> list[dict]:
     """The kept rows of ads still without their own text that no source lists in
     this run (see above), for node_scrape. A row whose attempts have ended and
     that waits for a place in the list to check by hand comes back for that
     list; a source that lists it again without the ad's text sends its fresh
-    row there too."""
+    row there too.
+
+    When the file cannot be read, `report["unread"]` is set (2026-12-10): the
+    run then keeps every count of body_retry.json it does not meet
+    (_body_retry_plan) and never writes the file over without having read it
+    (_body_retry_rows_update), so one failed read loses no kept row."""
     if not _body_retry_rows_on():
         return []
     try:
         raw = storage.read_text(str(_body_retry_rows_file()))
         rows = json.loads(raw) if raw else {}
     except Exception as e:
-        print(f"[Body retry] the kept rows could not be read ({type(e).__name__})")
+        print(f"[Body retry] the kept rows could not be read ({type(e).__name__}): they and their counts "
+              "are kept for the next run")
+        if isinstance(report, dict):
+            report["unread"] = True
         return []
     if not isinstance(rows, dict) or not rows:
         return []
@@ -2848,7 +2867,8 @@ def _text_waiting(new_jobs: list[dict], body_unresolved: list[str], state: dict,
     if not waiting:
         return {}
     plan = _body_retry_plan(body_unresolved, {"all_jobs": all_jobs,
-                                              "sources_skipped": state.get("sources_skipped") or {}})
+                                              "sources_skipped": state.get("sources_skipped") or {},
+                                              "body_rows_unread": bool(state.get("body_rows_unread"))})
     ended = [j["id"] for j in waiting if j["id"] not in plan["keep"]]
     return {"waiting": [j["id"] for j in waiting], "by_hand": ended, "plan": plan}
 
@@ -2869,8 +2889,11 @@ def _body_retry_rows_update(state: dict, keep) -> None:
         old = json.loads(raw) if raw else {}
         old = old if isinstance(old, dict) else {}
     except Exception as e:
-        print(f"  [Body retry] the kept rows could not be read ({type(e).__name__}): this run's are kept")
-        old = {}
+        # Written over unread, the file would lose every row kept before
+        # (2026-12-10): it stays as it is, and this run's rows keep their counts.
+        print(f"  [Body retry] the kept rows could not be read ({type(e).__name__}): the file is left as it "
+              "is; this run's rows without text keep their counts")
+        return
     rows: dict = {}
     for i in text_retry.get("waiting") or []:
         if i in keep and i in by_id and i not in seen:
@@ -4777,16 +4800,26 @@ def node_scrape(state: dict) -> dict:
     # after the source counts, which they must not inflate. The same for the
     # rows still waiting for their ad text (2026-12-09, follow-up).
     all_jobs = all_jobs + _score_retry_rows(seen, all_jobs)
-    all_jobs = all_jobs + _body_retry_rows(seen, all_jobs)
+    body_read: dict = {}
+    all_jobs = all_jobs + _body_retry_rows(seen, all_jobs, body_read)
     all_jobs = _dedup_cross_source(all_jobs)
     after = len(all_jobs)
     print(f"Cross-source dedup: merged {before} jobs, {after} after dedup")
 
-    return {"seen": seen, "all_jobs": all_jobs, "src_counts": src_counts,
-            "health_warnings": health_warnings, "run_notes": run_notes,
-            "scraped": before, "deduped": after,
-            "web_search": dict(_web.REPORT), "sources_skipped": skipped,
-            "source_marks": _cadence.run_marks()}
+    out = {"seen": seen, "all_jobs": all_jobs, "src_counts": src_counts,
+           "health_warnings": health_warnings, "run_notes": run_notes,
+           "scraped": before, "deduped": after,
+           "web_search": dict(_web.REPORT), "sources_skipped": skipped,
+           "source_marks": _cadence.run_marks()}
+    if body_read.get("unread"):
+        # Nothing of them is lost (2026-12-10, _body_retry_rows), but a file
+        # that keeps failing would hold them back: the email says so.
+        line = ("The jobs kept for a later try because their ad text could not be fetched could not be read "
+                "in this run: they and their counts are kept for the next run.")
+        print(f"WARNING: {line}")
+        out["health_warnings"] = list(health_warnings) + [line]
+        out["body_rows_unread"] = True
+    return out
 
 
 # Every job a filter dropped and every job the scorer judged, for this run.
