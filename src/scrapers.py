@@ -793,7 +793,8 @@ def _enrich_jobspy_descriptions(jobs: list[dict], quiet: bool = False,
 # asks that host nothing for 60, 120 and 240 seconds (the LinkedIn lane's waits,
 # _LI_WAITS; a longer Retry-After counts, up to 240), the refused page goes to the
 # end of that host's queue, and the pages of other hosts go on meanwhile. The
-# host's fourth refusal, or the waiting budget used up, leaves it alone for the run,
+# host's fourth refusal, the waiting budget used up, or a Retry-After longer than
+# 240 seconds or than the time left (2026-12-10) leaves it alone for the run,
 # as does a Workday employer that refused the reader in this run (its ads come back
 # with the next list). LinkedIn pages are asked one at a time at the lane's pace: its
 # pace at the end of the lane in this run, slower after a refusal and back down
@@ -816,7 +817,7 @@ def _enrich_jobspy_descriptions(jobs: list[dict], quiet: bool = False,
 # refusal, as on 9 December; JOBHUNTER_TEXT_WAIT_SECONDS and
 # JOBHUNTER_TEXT_FETCH_SECONDS set the two limits.
 _TEXT_LEFT_AFTER = 4          # the refusal in a run that leaves a host alone for the rest of it
-_TEXT_WAIT_MAX = 240          # a longer Retry-After counts, up to this
+_TEXT_WAIT_MAX = 240          # a longer Retry-After counts, up to this; above it the host is left alone
 _TEXT_WAIT_SECONDS = 480      # waiting with nothing else to ask, in one text fetch
 _TEXT_FETCH_SECONDS = 900     # the whole text fetch, LinkedIn's pace and the waits included
 _TEXT_CALLS = 2               # asks of one page in a run: the first, and one more
@@ -870,7 +871,8 @@ def _text_linkedin_pace() -> float:
 
 def _text_wait(refusals: int, retry_after=None) -> float:
     """The pause after a host's n-th refusal: the LinkedIn lane's wait, or a
-    longer Retry-After, never over _TEXT_WAIT_MAX."""
+    longer Retry-After, never over _TEXT_WAIT_MAX (a host that asks for more
+    is left alone for the run, 2026-12-10)."""
     base = float(_LI_WAITS[max(1, min(refusals, len(_LI_WAITS))) - 1])
     try:
         asked = float(retry_after) if retry_after is not None else 0.0
@@ -1013,6 +1015,12 @@ def _text_fetch_waiting(need: list[dict]) -> list[dict]:
             pace[0], clean[0] = min(pace[0] * _LI_SLOWER, max(_LI_PACE, _LI_PACE_MAX)), 0
         if h["refusals"] >= _TEXT_LEFT_AFTER:
             leave(h, f"it refused {h['refusals']} times")
+            return
+        # A host that asks for a longer wait than this run gives (2026-12-10):
+        # asked again after 240 s it would be asked before it said it may be.
+        asked = retry_after if isinstance(retry_after, (int, float)) else None
+        if asked is not None and (asked > _TEXT_WAIT_MAX or now + asked > deadline):
+            leave(h, f"it asked to be left alone for {asked:.0f}s, longer than this run waits")
             return
         wait = _text_wait(h["refusals"], retry_after)
         h["until"] = max(h["until"], now + wait)

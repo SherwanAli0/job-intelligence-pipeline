@@ -4,9 +4,10 @@
    first refusal: after a host's first, second and third refusal (429, 451, 503; LinkedIn
    also 403 and 999) it is asked nothing for 60, 120 and 240 seconds (a longer
    Retry-After counts, up to 240), the refused page goes to the end of its host's queue,
-   and other hosts go on meanwhile. The fourth refusal, the waiting budget or the time
-   limit leaves the host alone for the run; a Workday employer that refused the reader is
-   not asked. LinkedIn pages go one at a time at the lane's pace.
+   and other hosts go on meanwhile. The fourth refusal, the waiting budget, the time
+   limit or a Retry-After longer than 240 seconds or the time left leaves the host alone
+   for the run; a Workday employer that refused the reader is not asked. LinkedIn pages
+   go one at a time at the lane's pace.
 2. No page is asked more often than the fetch of before asked it, and a refused page is
    never asked again at once.
 3. Every other caller of the page fetch asks a refused page no second time at once.
@@ -222,11 +223,34 @@ class TestARefusingHostIsWaitedOut:
         assert BOARD in scrapers.refused_hosts()
         assert f"{BOARD}: nothing more asked of it in this run (it refused 4 times)" in capsys.readouterr().out
 
-    @pytest.mark.parametrize("asked,pause", [("90", 90.0), ("1000", 240.0), ("30", 60.0), ("soon", 60.0)])
+    # 2026-12-10: "1000" no longer gives a pause of 240 s; a host that asks for longer than 240 s is left
+    # alone for the run (the test below). The cap itself is now pinned with "240".
+    @pytest.mark.parametrize("asked,pause", [("90", 90.0), ("240", 240.0), ("30", 60.0), ("soon", 60.0)])
     def test_a_longer_retry_after_counts_up_to_240_seconds(self, monkeypatch, asked, pause):
         sites = Sites(monkeypatch, {_board(0): [503]}, retry_after={_board(0): asked})
         main._fill_missing_bodies([_row("b0", _board(0), "Personio"), _row("b1", _board(1), "Personio")])
         assert sites.times() == [0.0, pause, pause]
+
+    @pytest.mark.parametrize("asked", ["241", "1000", "3600"])
+    def test_a_retry_after_longer_than_240_seconds_leaves_the_host_alone_for_the_run(self, monkeypatch, asked):
+        sites = Sites(monkeypatch, {_board(0): [503]}, retry_after={_board(0): asked})
+        rows = [_row("b0", _board(0), "Personio"), _row("b1", _board(1), "Personio"),
+                _row("o0", _board(0, OTHER), "Personio")]
+        assert main._fill_missing_bodies(rows) == ["b0", "b1"]
+        assert sites.links() == [_board(0), _board(0, OTHER)]             # never asked again in this run
+        assert sites.clock.sleeps == []                                   # nothing waited for
+        assert rows[0]["_text_unasked"] and rows[1]["_text_unasked"]      # their counts are kept
+        assert scrapers.TEXT_FETCH_REPORT["left_alone"] == {
+            BOARD: f"it asked to be left alone for {float(asked):.0f}s, longer than this run waits"}
+        assert BOARD in scrapers.refused_hosts()
+
+    def test_a_retry_after_longer_than_the_time_left_leaves_the_host_alone(self, monkeypatch):
+        monkeypatch.setenv("JOBHUNTER_TEXT_FETCH_SECONDS", "100")
+        sites = Sites(monkeypatch, {_board(0): [429]}, retry_after={_board(0): "150"})
+        rows = [_row("b0", _board(0), "Personio"), _row("b1", _board(1), "Personio")]
+        assert main._fill_missing_bodies(rows) == ["b0", "b1"]
+        assert sites.links() == [_board(0)] and sites.clock.sleeps == []
+        assert "longer than this run waits" in scrapers.TEXT_FETCH_REPORT["left_alone"][BOARD]
 
     def test_a_retry_after_given_as_a_date_counts_too(self, monkeypatch):
         when = format_datetime(datetime.now(UTC) + timedelta(seconds=150), usegmt=True)
