@@ -393,3 +393,34 @@ class TestKeptRowsPassTheAgeRule:
         report = {}
         main._score_retry_rows({}, [], report, {})
         assert report["back"] == ["w1"]
+
+    def _old_and_uncounted(self, world):
+        world([GONE, OTHERS[0]], _leaves_out(GONE["title"]))                  # no score: kept with its row
+        rows = json.loads(world.store["score_retry_jobs.json"])
+        rows["gone-1"]["posted_at"] = _ago(hours=80)
+        world.store["score_retry_jobs.json"] = json.dumps(rows)
+        world.store["score_retry.json"] = json.dumps({})
+
+    def test_with_the_exemption_switched_off_such_a_row_meets_the_age_rule(self, world_1204, monkeypatch):
+        world = world_1204
+        self._old_and_uncounted(world)
+        monkeypatch.setenv("JOBHUNTER_SCORE_RETRY_EXEMPT", "off")
+        second = world([OTHERS[1]], lambda t: 70)
+        assert second["jobs"] == ["o2"]
+
+    def test_one_its_source_lists_again_passes_too(self, world_1204):
+        world = world_1204
+        self._old_and_uncounted(world)
+        again = dict(GONE, posted_at=_ago(hours=80))                          # the same id, listed again
+        second = world([again, OTHERS[1]], lambda t: 70)
+        assert sorted(second["jobs"]) == ["gone-1", "o2"]
+
+    def test_one_merged_into_another_copy_of_the_job_passes_too(self, world_1204):
+        world = world_1204
+        self._old_and_uncounted(world)
+        copy = dict(GONE, id="gone-2", source="stepstone", url="https://jobs.example.net/gone-2",
+                    posted_at=_ago(hours=80))
+        second = world([copy, OTHERS[1]], lambda t: 70)
+        emailed = set(second["jobs"])
+        assert "o2" in emailed and emailed & {"gone-1", "gone-2"}
+        assert {"gone-1", "gone-2"} <= set(world.seen())

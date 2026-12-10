@@ -2873,12 +2873,13 @@ def _score_retry_rows(seen: dict, jobs: list[dict], report: dict | None = None,
     listed: dict = {}
     for j in jobs:
         listed.setdefault(j.get("id"), []).append(j)
-    out, filled, uncounted = [], 0, 0
+    out, filled, uncounted, back = [], 0, 0, []
     for i, r in (rows.items() if isinstance(rows, dict) else ()):
         if not isinstance(r, dict) or i in seen:
             continue
         if attempts is not None and i not in attempts:
             uncounted += 1
+        back.append(i)                                # back as its row or as a source's fresh row
         if i in listed:
             text = r.get("description")
             if (_score_retry_text_on() and isinstance(text, str)
@@ -2900,7 +2901,7 @@ def _score_retry_rows(seen: dict, jobs: list[dict], report: dict | None = None,
         print(f"[Score retry] {uncounted} kept rows had no count in score_retry.json: they come back and are "
               "judged again")
     if isinstance(report, dict):
-        report["back"] = [r["id"] for r in out]       # past the age rule in node_filter (2026-12-10)
+        report["back"] = back                         # past the age rule in node_filter (2026-12-10)
     if out:
         print(f"[Score retry] {len(out)} jobs still waiting for a score are judged again from their kept rows")
     return out
@@ -3031,12 +3032,13 @@ def _body_retry_rows(seen: dict, jobs: list[dict], report: dict | None = None,
     listed: dict = {}
     for j in jobs:
         listed.setdefault(j.get("id"), []).append(j)
-    out, to_hand, uncounted = [], 0, 0
+    out, to_hand, uncounted, back = [], 0, 0, []
     for i, r in rows.items():
         if not isinstance(r, dict) or i in seen:
             continue
         hand = bool(r.get("_text_by_hand"))
         note = str(r.get("_text_note") or _TEXT_BY_HAND_NOTE)
+        back.append(i)                                # back as its row or as a source's fresh row
         if i in listed:
             for j in listed[i] if hand else ():
                 if not j.get("_by_hand") and _without_ad_text(j):
@@ -3057,7 +3059,7 @@ def _body_retry_rows(seen: dict, jobs: list[dict], report: dict | None = None,
         print(f"[Body retry] {uncounted} kept rows had no count in body_retry.json: they come back and are asked "
               "again from a count of 0")
     if isinstance(report, dict):
-        report["back"] = [r["id"] for r in out]       # past the age rule in node_filter (2026-12-10)
+        report["back"] = back                         # past the age rule in node_filter (2026-12-10)
     if out or to_hand:
         print(f"[Body retry] {len(out)} kept rows without their ad text come back"
               + (f"; {to_hand} of them wait for the list to check by hand" if to_hand else "")
@@ -5045,7 +5047,8 @@ def node_scrape(state: dict) -> dict:
            "scraped": before, "deduped": after,
            "web_search": dict(_web.REPORT), "sources_skipped": skipped,
            "source_marks": _cadence.run_marks(), "retry_reads": retry_reads,
-           "retry_rows_back": list(score_read.get("back") or []) + list(body_read.get("back") or [])}
+           "retry_rows_back": {"score": list(score_read.get("back") or []),
+                               "body": list(body_read.get("back") or [])}}
     if body_read.get("unread"):
         # Nothing of them is lost (2026-12-10, _body_retry_rows), but a file
         # that keeps failing would hold them back: the email says so.
@@ -5273,10 +5276,16 @@ def node_filter(state: dict) -> dict:
     # Stale postings never reach the digest; the whole point is applying fast.
     # Ads carried over for a body or score retry were fresh when first found.
     retrying = _body_retry_ids(retry_reads) | _score_retry_ids(retry_reads)
-    # ...and every kept row that came back, also one whose count is missing
-    # (2026-12-10, _score_retry_rows, _body_retry_rows), also when another copy
-    # of the job is kept and the kept row is merged into it (below).
-    retrying |= set(state.get("retry_rows_back") or ())
+    # ...and every kept row that came back, as its row or as a source's fresh
+    # row, also one whose count is missing (2026-12-10, _score_retry_rows,
+    # _body_retry_rows), also when another copy of the job is kept and the kept
+    # row is merged into it (below). The score side follows
+    # JOBHUNTER_SCORE_RETRY_EXEMPT, as _score_retry_ids does.
+    back = state.get("retry_rows_back") or {}
+    if isinstance(back, dict):
+        retrying |= set(back.get("body") or ())
+        if os.environ.get("JOBHUNTER_SCORE_RETRY_EXEMPT", "on").strip().lower() != "off":
+            retrying |= set(back.get("score") or ())
     # ...also when this run keeps another copy of the job and merges the
     # retried one into it (_dedup_cross_source): the retry files hold the id of
     # the copy kept in the earlier run (2026-12-02).
