@@ -3808,8 +3808,8 @@ def _emailed_identity(keys, records):
 # A role emailed for one town blocked the same title of the employer in every
 # other town for good, without a word (the replay check of 4 December 2026:
 # "Werkstudent Data Science - München" emailed blocked "... - Köln" and the
-# same title in Bonn; Deloitte's "Tax Innovation", emailed for Düsseldorf in
-# August, hid the new ad for several sites in November). A job in Köln or Bonn
+# same title in Bonn; a role emailed for Düsseldorf in August hid the
+# employer's new ad for several sites in November). A job in Köln or Bonn
 # is what the owner wants most. Now, when the emailed record and the new ad
 # both name a place and the places differ, the ad goes on and its row says it
 # is the same role at another site, with the earlier town. A record written

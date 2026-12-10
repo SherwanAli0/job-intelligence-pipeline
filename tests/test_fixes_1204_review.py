@@ -1,4 +1,4 @@
-"""Findings of the independent checks of 4 December 2026 on the fixes of 1 and 2 December.
+"""Findings of the checks of 4 December 2026 on the fixes of 1 and 2 December.
 
 1. Two different jobs of one employer whose German and English titles were one
    word apart were merged as language versions, and one of them was marked seen
@@ -972,11 +972,11 @@ class TestTheSameRoleAtAnotherSite:
         assert "b" in drops
 
     def test_a_site_shown_as_also_in_stays_blocked(self, emailed_filter):
-        dus = _job("Werkstudent KI & Datenanalyse Firmenkundengeschäft (all genders) - Düsseldorf",
-                   "Provinzial Konzern", "Düsseldorf, North Rhine-Westphalia, Germany", "linkedin", "dus", DE)
+        dus = _job("Werkstudent KI & Datenanalyse Vertrieb (all genders) - Düsseldorf",
+                   "Beispiel Versicherung AG", "Düsseldorf, North Rhine-Westphalia, Germany", "linkedin", "dus", DE)
         rec = _record(dus, "2026-11-25T09:45:00+00:00", also_places=["Münster"])
-        ms = _job("Werkstudent KI & Datenanalyse Firmenkundengeschäft (all genders) - Münster",
-                  "Provinzial Konzern", "Nordrhein-Westfalen, Münster", "Adzuna", "ms", DE)
+        ms = _job("Werkstudent KI & Datenanalyse Vertrieb (all genders) - Münster",
+                  "Beispiel Versicherung AG", "Nordrhein-Westfalen, Münster", "Adzuna", "ms", DE)
         koeln = dict(ms, id="k", title=ms["title"].replace("Münster", "Köln"), location="Köln, Germany",
                      url="https://example.org/job/k")
         through, drops = emailed_filter([rec], [ms, koeln])
@@ -1019,7 +1019,7 @@ class TestTheSameRoleAtAnotherSite:
         assert row["id"] == "en" and row["_other_site"] == site
 
     def test_the_emailed_record_keeps_the_other_sites(self):
-        j = _scored(_job("Werkstudent KI - Düsseldorf", "Provinzial", "Düsseldorf, Germany", "linkedin", "d"), 70,
+        j = _scored(_job("Werkstudent KI - Düsseldorf", "Beispiel Versicherung", "Düsseldorf, Germany", "linkedin", "d"), 70,
                     _also_places=["Münster"])
         assert main._shown_record(j, "top", "2026-12-04T09:45:00+00:00")["also_places"] == ["Münster"]
 
@@ -1029,11 +1029,11 @@ class TestARecordWithoutAPlaceBlocksWhatMainBlocks:
         through, drops = emailed_filter([_old_record(MUNICH, "2026-10-01T09:45:00+00:00")], ELSEWHERE)
         assert drops == {} and not any(j.get("_other_site") for j in through.values())
 
-    def test_deloitte_tax_innovation_goes_through(self, emailed_filter):
-        old = _job("Werkstudent Tax Innovation - Garage for Tax & Legal (m/w/d) in Düsseldorf", "Deloitte", "",
-                   "linkedin", "d-old", EN)
-        new = _job("Werkstudent Tax Innovation - Garage for Tax & Legal (m/w/d)", "Deloitte", "Deutschland",
-                   "Deloitte", "d-new", EN)
+    def test_a_role_emailed_in_august_for_one_town_lets_its_new_ad_through(self, emailed_filter):
+        old = _job("Werkstudent Data Innovation - Lab for Finance & Audit (m/w/d) in Düsseldorf",
+                   "Beispiel Advisory GmbH", "", "linkedin", "d-old", EN)
+        new = _job("Werkstudent Data Innovation - Lab for Finance & Audit (m/w/d)", "Beispiel Advisory GmbH",
+                   "Deutschland", "Greenhouse", "d-new", EN)
         through, drops = emailed_filter([_old_record(old, "2026-08-26T08:27:45+00:00")], [new])
         assert "d-new" in through and drops == {}
 

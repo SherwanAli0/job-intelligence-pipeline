@@ -1,6 +1,6 @@
 """LinkedIn lane, second round (2026-12-04).
 
-An independent check of the read share of 1 December found: hours a list gave up in a
+A check of the read share of 1 December found: hours a list gave up in a
 LinkedIn-only read appeared in no email; job pages were asked again one or two seconds
 after a refusal and doubled the requests of a read; the 48-hour warning could never
 clear; with fewer refusals the lists kept fewer ads than before; a keyword search that
