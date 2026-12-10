@@ -23,14 +23,17 @@ from test_fixes_1209_workday import ACME, HOST, _posting, _read, _Workday
 from test_fixes_1209_workday import _offline  # noqa: F401  (autouse: no connection out, a fresh run)
 
 
-def _text_fetch(monkeypatch, rows):
+def _text_fetch(monkeypatch, rows, pool=()):
     """The later text fetch over `rows`, every page answering at once with an ad. Returns the pages
-    asked as [(time, host)] and the most pages in flight at once per host (LinkedIn's names together)."""
+    asked as [(time, host)] and the most pages in flight at once per host (LinkedIn's names together).
+    The first two pages of a host in `pool` wait for each other, so that two are in flight at once
+    whenever the code allows it, also on a slow machine."""
     monkeypatch.setattr(scrapers, "SCRAPE_WORKERS", 6)
     clock = Clock()
     monkeypatch.setattr(scrapers, "_TextClock", lambda: clock, raising=False)
     monkeypatch.setattr(scrapers.time, "sleep", clock.sleep)
     lock, busy, peak, log = threading.Lock(), Counter(), Counter(), []
+    meets, entered = {h: threading.Barrier(2, timeout=5) for h in pool}, Counter()
 
     def fetch(url, once=None):
         host = urlsplit(url).netloc
@@ -39,6 +42,13 @@ def _text_fetch(monkeypatch, rows):
             busy[group] += 1
             peak[group] = max(peak[group], busy[group])
             log.append((clock.now(), host))
+            entered[host] += 1
+            meet = meets.get(host) if entered[host] <= 2 else None
+        if meet is not None:
+            try:
+                meet.wait()
+            except threading.BrokenBarrierError:
+                pass
         threading.Event().wait(0.01)
         with lock:
             busy[group] -= 1
@@ -70,7 +80,7 @@ class TestAPauseBetweenWorkdayPages:
 
     def test_other_hosts_keep_their_pool(self, monkeypatch):
         rows = [_row(f"o{i}", f"https://jobs.example.org/job/{i}", "Personio") for i in range(8)]
-        log, peak = _text_fetch(monkeypatch, rows)
+        log, peak = _text_fetch(monkeypatch, rows, pool=("jobs.example.org",))
         assert len(log) == 8 and peak["jobs.example.org"] >= 2
 
 

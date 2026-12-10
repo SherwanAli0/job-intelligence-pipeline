@@ -375,12 +375,22 @@ class TestLinkedInPagesAtTheLanesPace:
         monkeypatch.setattr(scrapers, "_TextClock", lambda: clock, raising=False)
         monkeypatch.setattr(scrapers.time, "sleep", clock.sleep)
         lock, now, peak = threading.Lock(), Counter(), Counter()
+        # The first two pages of the other host wait for each other, so that two are in flight
+        # at once also on a slow machine (a page held for 20 ms did not make that certain).
+        both, entered = threading.Barrier(2, timeout=5), Counter()
 
         def fetch(url):
             host = urlsplit(url).netloc
             with lock:
                 now[host] += 1
                 peak[host] = max(peak[host], now[host])
+                entered[host] += 1
+                meet = host == OTHER and entered[host] <= 2
+            if meet:
+                try:
+                    both.wait()
+                except threading.BrokenBarrierError:
+                    pass
             threading.Event().wait(0.02)
             with lock:
                 now[host] -= 1

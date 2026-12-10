@@ -223,25 +223,35 @@ class TestARowWithoutItsTextWaitsForIt:
 
 # -- 3. one page at a time on a Workday host and on a host that refused ------------------------------------
 class TestOnePageAtATime:
-    def _run(self, monkeypatch, rows, refuse=()):
+    def _run(self, monkeypatch, rows, refuse=(), pool=()):
         monkeypatch.setattr(scrapers, "SCRAPE_WORKERS", 6)
         clock = Clock()
         monkeypatch.setattr(scrapers, "_TextClock", lambda: clock, raising=False)
         monkeypatch.setattr(scrapers.time, "sleep", clock.sleep)
         lock, now, peak, after, asked_after = threading.Lock(), Counter(), Counter(), Counter(), Counter()
         refused = {}                                   # host -> the fake clock's time of its refusal
+        # The first two pages of a host in `pool` wait for each other, so that two are in flight at
+        # once whenever the code allows it, also on a slow machine.
+        meets, entered = {h: threading.Barrier(2, timeout=5) for h in pool}, Counter()
 
         def fetch(url):
             host = urlsplit(url).netloc
             with lock:
                 now[host] += 1
                 peak[host] = max(peak[host], now[host])
+                entered[host] += 1
+                meet = meets.get(host) if entered[host] <= 2 else None
                 # A page started once the text fetch knows of the refusal, i.e. after its first
                 # pause (60 s). Pages the pool started while the refused answer was on its way
                 # are not counted: the fetch could not know of it yet (the test failed at random).
                 if host in refused and clock.now() >= refused[host] + 60:
                     after[host] = max(after[host], now[host])
                     asked_after[host] += 1
+            if meet is not None:
+                try:
+                    meet.wait()
+                except threading.BrokenBarrierError:
+                    pass
             threading.Event().wait(0.02)
             with lock:
                 now[host] -= 1
@@ -258,14 +268,14 @@ class TestOnePageAtATime:
     def test_a_workday_host_one_page_at_a_time_while_another_host_uses_the_pool(self, monkeypatch):
         rows = ([_row(f"w{i}", f"https://{WD_HOST}/Acme/job/x_R{i}", "Workday-CXS") for i in range(6)]
                 + [_row(f"o{i}", _board(i, OTHER), "Personio") for i in range(8)])
-        peak, _, _ = self._run(monkeypatch, rows)
+        peak, _, _ = self._run(monkeypatch, rows, pool=(OTHER,))
         assert peak[WD_HOST] == 1 and peak[OTHER] >= 2
 
     def test_a_host_once_it_has_refused_one_page_at_a_time(self, monkeypatch):
         # 20 rows: with 8, the pool could have started them all before the refused answer came,
         # and the test then passed also on code that gives the full pool after a refusal.
         rows = [_row(f"b{i}", _board(i), "Personio") for i in range(20)]
-        peak, after, asked_after = self._run(monkeypatch, rows, refuse={_board(0)})
+        peak, after, asked_after = self._run(monkeypatch, rows, refuse={_board(0)}, pool=(BOARD,))
         assert peak[BOARD] >= 2                                           # the full pool before
         assert asked_after[BOARD] >= 2 and after[BOARD] == 1              # one at a time after the pause
 
