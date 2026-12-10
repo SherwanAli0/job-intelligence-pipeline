@@ -205,7 +205,7 @@ the repository.
 | [handler.py](src/handler.py) / [storage.py](src/storage.py) | AWS entrypoint, S3 state and the overlap claim guard |
 | [secrets_loader.py](src/secrets_loader.py) / [metrics.py](src/metrics.py) | SSM secrets into the environment; optional CloudWatch metrics |
 | [robots.py](src/robots.py) / [robots_audit.py](src/robots_audit.py) | robots.txt rules every scraper request is checked against, and the audit that lists what they do not allow |
-| [tests/](tests/) | 4,471 offline tests (`pytest --collect-only -q`, 2026-12-10), run on every push to `main` and every pull request |
+| [tests/](tests/) | 4,484 offline tests (`pytest --collect-only -q`, 2026-12-10), run on every push to `main` and every pull request |
 | [data/](data/) | The two state files the rollback workflow commits: a snapshot from July 2026, production state lives in S3 |
 | [examples/](examples/) | Fictional profile file that shows the schema of the private one |
 | [aws/](aws/) | Task, schedule and IAM definitions, and `run-now.ps1` for a manual run |
@@ -1407,21 +1407,32 @@ the sections of 2 and 4 December above (the sentences that say "since 4 December
   file were empty: a failed read at the end of a run lost that run's rows, and a count file
   that could not be read was written over with that run's entries only. Now a run reads each
   of the four retry files (`body_retry.json`, `body_retry_jobs.json`, `score_retry.json`,
-  `score_retry_jobs.json`) once: the start of the run keeps what it could read, the filter
-  step reads the rest, and when a file cannot be read there either, the run stops before
-  anything is scored, sent or written, as it does when `seen_jobs.json` cannot be read; the
-  next run reads them again, and its email names the missed run. No later step reads them
-  again. When the kept rows could not be read at the start, the run keeps every count it does
-  not meet, however long it has been kept, and every row it did not meet (the rows waiting for
-  a place in the list to check by hand and those kept longer than 14 days as well), and the
-  email says that the kept rows could not be read; the same for the jobs the model gave no score.
+  `score_retry_jobs.json`) once. The two count files are read before any site is asked, the
+  two files of kept rows after the scrape, and the filter step reads whatever is still
+  missing; a file that cannot be read in three tries, five seconds apart, stops the run
+  there, before anything more is asked, spent, scored, sent or written, as it does when
+  `seen_jobs.json` cannot be read. The next run reads them again and covers the window; the
+  email names a missed run only when no run delivered for 18 hours
+  (`JOBHUNTER_MISSED_RUN_HOURS`), so a single stopped two-hourly run shows in the task log
+  only. No later step reads them again. When the kept rows could not be read at the start,
+  the run keeps every count it does not meet, however long it has been kept, and every row
+  it did not meet (the rows waiting for a place in the list to check by hand and those kept
+  longer than 14 days as well), and the email says that the kept rows could not be read; the
+  same for the jobs the model gave no score. When the counts cannot be saved at the end of a
+  run, its rows without text stay unseen and kept, instead of being marked seen as before,
+  and a kept row whose count is missing (the count file was replaced or written apart from
+  it) comes back and is tried again instead of being dropped; a row seen meanwhile stays out.
+  `JOBHUNTER_RETRY_READ_ONCE=off` never stops a run for these files: each step reads them
+  itself and goes on as if a file it cannot read were empty, as before.
 - **Pacing details** ([scrapers.py](src/scrapers.py)). The text fetch treats every LinkedIn
   host name as one host (one page at a time at one pace, also for a link on
   `de.linkedin.com`), and leaves 0.3 seconds between two pages of a Workday host instead of
-  asking them back to back. The Workday list stage leaves an employer alone for the run when
-  its Retry-After asks for more than the 60 seconds the reader waits, instead of asking again
-  after 60 seconds, and a 403 on a single ad is a refusal as on the list. These two follow
-  `JOBHUNTER_REFUSALS_LEFT_ALONE` (`off` asks as before).
+  asking them back to back. The Workday list stage leaves an employer alone for the run, in
+  the base pass and in the full-time pass, when its Retry-After (a number of seconds or a
+  date) asks for more than the 60 seconds the reader waits, instead of asking again after 60
+  seconds; the log names these employers and the longest wait asked. A 403 on a single ad is
+  a refusal as on the list. These follow `JOBHUNTER_REFUSALS_LEFT_ALONE` (`off` asks as
+  before).
 - **A Retry-After longer than the run waits leaves the host alone** ([scrapers.py](src/scrapers.py)).
   A host that asked for an hour was asked again after 240 seconds; now a Retry-After above
   240 seconds, or above the time the text fetch has left, leaves the host alone for the run,
@@ -1584,18 +1595,23 @@ lane of two and the ids-only retry run with the new switch that keeps that behav
 `text_retry`. For the repairs of 10 December: [tests/test_fixes_1210_german.py](tests/test_fixes_1210_german.py)
 (66, 36 failed on the code before them) and [tests/test_fixes_1210_text_rows.py](tests/test_fixes_1210_text_rows.py)
 (13, 11 failed), four new tests of the long Retry-After in the text-fetch file (all four
-failed), [tests/test_fixes_1210_unread_rows.py](tests/test_fixes_1210_unread_rows.py) (19,
-16 failed; the other three pin what must not change) and
-[tests/test_fixes_1210_pacing.py](tests/test_fixes_1210_pacing.py) (8, 4 failed; the other four
-pin what must not change); changed on
+failed), [tests/test_fixes_1210_unread_rows.py](tests/test_fixes_1210_unread_rows.py) (26,
+21 failed on the code before their change; the other five pin what must not change) and
+[tests/test_fixes_1210_pacing.py](tests/test_fixes_1210_pacing.py) (14, 8 failed on the code
+before their change; the others pin what must not change); changed on
 purpose: the text-fetch test of a Retry-After of 1000 seconds now pins the cap with 240 (1000
 leaves the host alone, a new test), the ids-only test of a row dropped for its title runs
 with `JOBHUNTER_ROWS_WAIT_FOR_TEXT=off`, two 4 December test files use invented job
 titles and employers, the two tests of a failed read at both ends and at the end of a run now
-expect the run to stop and the rows of the run to be kept whole (they pinned the old reads),
-and the test of one page at a time after a refusal counts only the pages started once the
-text fetch knows of the refusal (it failed at random when the pool had started a page while
-the refused answer was on its way), and eight older test files that replace `_body_retry_ids` give their stand-in the run's reads (its signature only). The full suite: 4,469 passed, 1 skipped, and 2 errors
+expect the run to stop (after one failed read at the start and three in the filter step)
+and the rows of the run to be kept whole (they pinned the old reads), the test of a kept
+score row whose count is missing expects it back (it pinned that it stayed away), the test
+of a score count file no step can read no longer fails the rows file too (the run now stops
+before reading it), the test of one page at a time after a refusal counts only the pages
+started once the text fetch knows of the refusal and uses 20 rows (it failed at random when
+the pool had started a page while the refused answer was on its way, and with 8 rows it
+could pass on code that gave the full pool after a refusal), and eight older test files
+that replace `_body_retry_ids` give their stand-in the run's reads (its signature only). The full suite: 4,482 passed, 1 skipped, and 2 errors
 that happen on Windows only (an environment variable longer than Windows allows); every
 module in [src/](src/) imports in a fresh interpreter. On the saved state of 4 to 9
 December, read again offline: of the 739 jobs the model judged since 4 December 13:30, 12
@@ -1675,7 +1691,7 @@ not been re-measured.
 
 | Figure | Value | Measured | Source |
 |---|---|---|---|
-| Offline tests | 4,471 collected, run in CI on every push | 2026-12-10 | `pytest --collect-only -q`, Python 3.11, `constraints.txt` |
+| Offline tests | 4,484 collected, run in CI on every push | 2026-12-10 | `pytest --collect-only -q`, Python 3.11, `constraints.txt` |
 | Configured company boards | 317 distinct slugs + 43 Workday tenants | 2026-12-02 | [config.py](src/config.py) |
 | Postings scraped per run | 8,589 to 9,019 before dedup, 7,415 to 7,776 after | 2026-07-19 and 07-20 (4 runs) | [run_stats.jsonl](data/run_stats.jsonl) |
 | Posting IDs in seen-state | 26,501 | 2026-07-20 snapshot | [seen_jobs.json](data/seen_jobs.json) |
