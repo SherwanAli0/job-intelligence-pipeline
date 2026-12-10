@@ -1127,7 +1127,8 @@ class TestEveryValueInTheEmailIsEscaped:
 
 class TestTownsThatOnlyTheTitleNames:
     def test_one_role_in_several_towns_says_where_else(self):
-        rows = [_job(f"Event Coordinator - {town}", "Fever", "Remote, Germany", "linkedin", f"f{n}", EN)
+        rows = [_job(f"Event Assistant - {town}", "Beispiel Events GmbH", "Remote, Germany", "linkedin", f"f{n}",
+                     EN)
                 for n, town in enumerate(("Berlin", "Hamburg", "München"))]
         (kept,) = main._dedup_cross_source(rows)
         others = {"Berlin", "Hamburg", "München"} - {kept["title"].split(" - ")[1]}
