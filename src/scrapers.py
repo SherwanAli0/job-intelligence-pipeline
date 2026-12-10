@@ -3393,6 +3393,10 @@ _WD_REFUSED_PASS: set = set()
 _WD_REFUSED_RUN: set = set()
 _WD_LIST_READ: set = set()
 _WD_LIST_CUT: set = set()
+# Employers whose list asked for a longer wait (Retry-After) than the reader gives, and
+# the longest such wait, in this run (2026-12-10): both passes leave them alone.
+_WD_LONG_WAIT_RUN: set = set()
+_WD_LONG_WAIT_MOST: list = [0.0]
 
 
 def _wd_note(stage: str, status, tenant: str) -> None:
@@ -3430,6 +3434,8 @@ def _wd_run_reset() -> None:
         _WD_REFUSED_RUN.clear()
         _WD_LIST_READ.clear()
         _WD_LIST_CUT.clear()
+        _WD_LONG_WAIT_RUN.clear()
+        _WD_LONG_WAIT_MOST[0] = 0.0
 
 
 def workday_lists() -> tuple[set, set]:
@@ -3439,7 +3445,12 @@ def workday_lists() -> tuple[set, set]:
 
 
 def _wd_retry_wait(r) -> float:
-    """Seconds to wait after a 429 or 503: Retry-After when it is a number."""
+    """Seconds to wait after a 429 or 503: Retry-After when it is a number, and since
+    2026-12-10 also when it is a date (_retry_after); with
+    JOBHUNTER_REFUSALS_LEFT_ALONE=off a date counts as no Retry-After, as before."""
+    if refusals_left_alone():
+        asked = _retry_after(r)
+        return 30.0 if asked is None else min(float(_WD_RETRY_CAP), max(1.0, asked))
     try:
         return min(float(_WD_RETRY_CAP), max(1.0, float((getattr(r, "headers", None) or {}).get("Retry-After"))))
     except (TypeError, ValueError):
@@ -3447,16 +3458,38 @@ def _wd_retry_wait(r) -> float:
 
 
 def _wd_asks_longer(r) -> bool:
-    """Does a refused answer ask for a longer wait (Retry-After in seconds) than the
-    reader gives (_WD_RETRY_CAP)? Then the employer is left alone for the run instead
-    of being asked again before it said it may be (2026-12-10). The answer is
-    no with JOBHUNTER_REFUSALS_LEFT_ALONE=off, as before."""
+    """Does a refused answer ask for a longer wait (Retry-After, a number of seconds or
+    a date) than the reader gives (_WD_RETRY_CAP)? Then the employer is left alone for
+    the run, by both passes, instead of being asked again before it said it may be
+    (2026-12-10). The answer is no with JOBHUNTER_REFUSALS_LEFT_ALONE=off, as before."""
     if not refusals_left_alone():
         return False
-    try:
-        return float((getattr(r, "headers", None) or {}).get("Retry-After")) > _WD_RETRY_CAP
-    except (TypeError, ValueError):
-        return False
+    asked = _retry_after(r)
+    return asked is not None and asked > _WD_RETRY_CAP
+
+
+def _wd_long_wait(host: str, asked) -> None:
+    """`host` asked for a longer wait than the reader gives: noted for the run."""
+    with _WD_STATS_LOCK:
+        _WD_LONG_WAIT_RUN.add(host.lower())
+        if isinstance(asked, (int, float)) and asked > _WD_LONG_WAIT_MOST[0]:
+            _WD_LONG_WAIT_MOST[0] = float(asked)
+
+
+def _wd_asked_to_wait(host: str) -> bool:
+    with _WD_STATS_LOCK:
+        return host.lower() in _WD_LONG_WAIT_RUN
+
+
+def _wd_long_wait_line(label: str) -> str:
+    """One log line for the employers left for a longer wait than the reader gives, or ""."""
+    with _WD_STATS_LOCK:
+        who = sorted(h.split(".")[0] for h in _WD_LONG_WAIT_RUN)
+        most = _WD_LONG_WAIT_MOST[0]
+    if not who:
+        return ""
+    return (f"  [{label}] {len(who)} employers asked for a longer wait than {_WD_RETRY_CAP}s (the longest "
+            f"{most:.0f}s): left alone for the run ({', '.join(who[:6])}{', ...' if len(who) > 6 else ''})")
 
 
 def _wd_answers_reset() -> None:
@@ -3620,6 +3653,13 @@ def _workday_cxs_tenant(entry, deadlines=None, mode="all", known=frozenset()) ->
     search_text = entry[3] if len(entry) >= 4 else ""
     host = f"{tenant}.{region}.myworkdayjobs.com"
     list_url = f"https://{host}/wday/cxs/{tenant}/{site}/jobs"
+    if mode == "fulltime" and _wd_asked_to_wait(host):
+        # Its list asked the base pass for a longer wait than the reader gives
+        # (2026-12-10): the full-time pass asks it nothing either; its ads come
+        # with a later run.
+        with _WD_STATS_LOCK:
+            _WD_LIST_CUT.add(host.lower())
+        return out
 
     # Phase 1 - LIST. Collect candidates across every pass before spending a
     # single detail request, so the detail budget can go to the best ones.
@@ -3674,7 +3714,10 @@ def _workday_cxs_tenant(entry, deadlines=None, mode="all", known=frozenset()) ->
                     retried = True
                     _wd_note("list", r.status_code, tenant)
                     wait = _wd_retry_wait(r)
-                    if time.time() + wait < list_stop and not _wd_asks_longer(r):
+                    longer = _wd_asks_longer(r)
+                    if longer:
+                        _wd_long_wait(host, _retry_after(r))
+                    if time.time() + wait < list_stop and not longer:
                         time.sleep(wait)
                         continue            # the same page once more
                     refused = True
@@ -3833,7 +3876,7 @@ def scrape_workday_cxs() -> list[dict]:
     _WD_WARNINGS.clear()
     results = _parallel_collect(_wd_tenants_quick_first(),
                                 lambda e: _workday_cxs_tenant(e, plan["base"], "base"), "WD-CXS")
-    for line in (_wd_answers_line("WD-CXS"), _wd_refused_line("WD-CXS")):
+    for line in (_wd_answers_line("WD-CXS"), _wd_refused_line("WD-CXS"), _wd_long_wait_line("WD-CXS")):
         if line:
             print(line)
     with _WD_STATS_LOCK:

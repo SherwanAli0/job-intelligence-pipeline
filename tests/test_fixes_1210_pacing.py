@@ -121,3 +121,69 @@ class TestA403OnASingleAd:
                       details={HOST["acme"]: [200, 403]})
         _read(monkeypatch, ACME)
         assert wd.count("detail", "acme") == 4
+
+
+# -- the full-time pass, a Retry-After date, the log line, both LinkedIn names refused -----------------
+from datetime import datetime, timedelta, timezone
+from email.utils import format_datetime
+
+from test_fixes_1209_workday import INITECH
+
+
+class TestBothPassesLeaveAnEmployerThatAskedForALongerWait:
+    def test_the_full_time_pass_asks_it_nothing(self, monkeypatch):
+        wd = _AsksToWait(monkeypatch, "120", postings={HOST["initech"]: [_posting("initech", 1)]},
+                         lists={HOST["initech"]: [429]})
+        assert _read(monkeypatch, INITECH, fulltime=True) == []
+        assert wd.count("list", "initech") == 1 and wd.sleeps == []
+        assert HOST["initech"] in scrapers.workday_lists()[1]                 # its list counts as cut short
+
+    def test_with_the_switch_off_both_passes_ask_as_before(self, monkeypatch):
+        monkeypatch.setenv("JOBHUNTER_REFUSALS_LEFT_ALONE", "off")
+        wd = _AsksToWait(monkeypatch, "120", postings={HOST["initech"]: [_posting("initech", 1)]},
+                         lists={HOST["initech"]: [429]})
+        _read(monkeypatch, INITECH, fulltime=True)
+        assert wd.count("list", "initech") > 2 and 60.0 in wd.sleeps
+
+    def test_a_retry_after_given_as_a_date_counts_too(self, monkeypatch):
+        later = format_datetime(datetime.now(timezone.utc) + timedelta(hours=1), usegmt=True)
+        wd = _AsksToWait(monkeypatch, later, postings={HOST["acme"]: [_posting("acme", 1)]},
+                         lists={HOST["acme"]: [429, 200]})
+        assert _read(monkeypatch, ACME) == []
+        assert wd.count("list", "acme") == 1 and wd.sleeps == []
+
+    def test_a_near_date_is_waited_for_its_own_length(self, monkeypatch):
+        soon = format_datetime(datetime.now(timezone.utc) + timedelta(seconds=20), usegmt=True)
+        wd = _AsksToWait(monkeypatch, soon, postings={HOST["acme"]: [_posting("acme", 1)]},
+                         lists={HOST["acme"]: [429, 200]})
+        assert len(_read(monkeypatch, ACME)) == 1
+        assert any(10.0 <= s <= 20.0 for s in wd.sleeps)
+
+    def test_the_log_names_them_and_the_longest_wait(self, monkeypatch, capsys):
+        _AsksToWait(monkeypatch, "120", postings={HOST["acme"]: [_posting("acme", 1)]},
+                    lists={HOST["acme"]: [429]})
+        _read(monkeypatch, ACME)
+        assert ("[WD-CXS] 1 employers asked for a longer wait than 60s (the longest 120s): left alone for the "
+                "run (acme)") in capsys.readouterr().out
+
+
+class TestBothLinkedInNamesRefused:
+    def test_after_four_refusals_every_name_is_left_alone(self, monkeypatch):
+        monkeypatch.setattr(scrapers, "SCRAPE_WORKERS", 6)
+        clock = Clock()
+        monkeypatch.setattr(scrapers, "_TextClock", lambda: clock, raising=False)
+        monkeypatch.setattr(scrapers.time, "sleep", clock.sleep)
+        asked = []
+
+        def fetch(url, once=None):
+            asked.append(url)
+            scrapers._PAGE_ANSWER.refused, scrapers._PAGE_ANSWER.status = True, 429
+            scrapers._PAGE_ANSWER.statuses, scrapers._PAGE_ANSWER.requests = [429], 1
+            return ""
+        monkeypatch.setattr(scrapers, "_fetch_full_description", fetch)
+        rows = [_row(f"li{i}", f"https://{'www' if i % 2 else 'de'}.linkedin.com/jobs/view/{i}") for i in range(6)]
+        assert sorted(main._fill_missing_bodies(rows)) == sorted(r["id"] for r in rows)
+        assert len(asked) == 4                                                # the fourth refusal ends it
+        assert scrapers._text_refused("https://www.linkedin.com/jobs/view/9")
+        assert scrapers._text_refused("https://de.linkedin.com/jobs/view/9")
+        assert all(r.get("_text_unasked") for r in rows)
