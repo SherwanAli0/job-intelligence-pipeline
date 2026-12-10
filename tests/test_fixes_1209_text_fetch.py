@@ -25,6 +25,7 @@ and time passes only by the fake clock.
 import copy
 import json
 import os
+import random
 import re
 import socket
 import threading
@@ -238,7 +239,8 @@ class TestARefusingHostIsWaitedOut:
         first, second = (_li(1), _li(2)) if host == LI else (_board(1), _board(2))
         sites = Sites(monkeypatch, {first: [status]})
         main._fill_missing_bodies([_row("r1", first), _row("r2", second)])
-        assert sites.links() == [first, second, first]
+        # A 451 elsewhere was never asked again by the fetch of before: it waits for the next run.
+        assert sites.links() == ([first, second] if status == 451 else [first, second, first])
         assert sites.times()[1] - sites.times()[0] >= 60
 
     def test_a_403_from_another_site_is_no_refusal(self, monkeypatch):
@@ -252,6 +254,33 @@ class TestARefusingHostIsWaitedOut:
         sites = Sites(monkeypatch, {_board(1): [500, 200]})
         assert main._fill_missing_bodies([_row("r1", _board(1), "Personio")]) == []
         assert sites.count(_board(1)) == 2 and sites.clock.sleeps == [2.0]
+
+    def test_a_linkedin_page_that_answered_500_is_asked_again_at_the_pace(self, monkeypatch):
+        sites = Sites(monkeypatch, {_li(1): [500, 200]})
+        assert main._fill_missing_bodies([_row("li1", _li(1))]) == []
+        assert sites.times() == [3.0, 6.0] and 2.0 not in sites.clock.sleeps
+
+    def test_a_500s_second_ask_is_not_made_once_its_host_has_refused(self, monkeypatch):
+        sites = Sites(monkeypatch, {_board(1): [500, 200]})
+        text, info = scrapers._text_ask(_board(1), 2, quiet=lambda: False)   # another page of the host refused meanwhile
+        assert text == "" and info["statuses"] == [500] and sites.count(_board(1)) == 1
+        text, info = scrapers._text_ask(_board(1), 2, quiet=lambda: True)
+        assert text.startswith("You will build") and sites.count(_board(1)) == 2
+
+    def test_the_employers_page_waits_when_the_board_was_not_asked_as_often_as_before(self, monkeypatch):
+        # Its board is left alone after the page's first refusal; the fetch of before would have
+        # asked the page again two seconds later before going to the employer's own page.
+        sites = Sites(monkeypatch, {_board(i): [429, 429] for i in range(4)})
+        rows = [_row(f"b{i}", _board(i), "Personio") for i in range(3)]
+        row = dict(_row("d", _board(3), "indeed"), apply_url=_board(9, OTHER))
+        assert main._fill_missing_bodies(rows + [row]) == ["b0", "b1", "b2", "d"]
+        assert sites.links() == [_board(0), _board(1), _board(2), _board(3)]   # not the employer's page
+        assert row["_text_unasked"] is True                                    # kept: the next run asks again
+
+    def test_a_second_ask_sends_one_request(self, monkeypatch):
+        sites = Sites(monkeypatch, {XING: [429, "empty", 200]})
+        assert main._fill_missing_bodies([_row("x1", XING)]) == ["x1"]
+        assert sites.links() == [XING, XING]                                   # not the page read as well
 
     def test_the_waiting_budget_used_up_leaves_the_host_alone(self, monkeypatch):
         monkeypatch.setenv("JOBHUNTER_TEXT_WAIT_SECONDS", "150")
@@ -358,15 +387,45 @@ def _scenario():
 
 
 class TestNeverAskedMoreOftenThanBefore:
-    def _asked(self, monkeypatch, old):
+    def _asked(self, monkeypatch, old, scripts=None, rows=None):
         if old:
             monkeypatch.setenv("JOBHUNTER_REFUSALS_LEFT_ALONE", "off")      # the fetch of before (7b552fe)
         else:
             monkeypatch.delenv("JOBHUNTER_REFUSALS_LEFT_ALONE", raising=False)
         _new_run()
-        sites = Sites(monkeypatch, copy.deepcopy(SCRIPTS) | {_board(7): [404], _board(8, OTHER): [429, 429]})
-        main._fill_missing_bodies(_scenario())
+        if scripts is None:
+            scripts = SCRIPTS | {_board(7): [404], _board(8, OTHER): [429, 429]}
+        sites = Sites(monkeypatch, copy.deepcopy(scripts))
+        main._fill_missing_bodies(copy.deepcopy(rows) if rows is not None else _scenario())
         return sites
+
+    def test_no_page_is_asked_more_often_on_random_answers(self, monkeypatch):
+        """Sixty seeded mixes of answers on boards, LinkedIn, XING and employers' own
+        pages: for the same answers no link is asked more often than the old fetch
+        asked it, and none after a refusal within 60 s."""
+        rng = random.Random(1209)
+        answers = [200, 200, 429, 503, 500, 404, "empty", 999, 403, 451]
+        for case in range(60):
+            scripts, rows = {}, []
+            for h, host in enumerate((BOARD, OTHER, LI, "www.xing.com")):
+                for i in range(rng.randint(0, 4)):
+                    url = (_li(f"{case}{h}{i}") if host == LI else f"https://www.xing.com/jobs/data-{case}-{i}"
+                           if host == "www.xing.com" else _board(f"{case}-{i}", host))
+                    scripts[url] = [rng.choice(answers) for _ in range(6)]
+                    row = _row(f"r{case}-{h}-{i}", url)
+                    if rng.random() < 0.3:
+                        row["apply_url"] = f"https://own.example.com/{case}-{h}-{i}"
+                        scripts[row["apply_url"]] = [rng.choice(answers) for _ in range(6)]
+                    rows.append(row)
+            old = Counter(self._asked(monkeypatch, True, scripts, rows).links())
+            sites = self._asked(monkeypatch, False, scripts, rows)
+            new = Counter(sites.links())
+            assert {u: (n, old[u]) for u, n in new.items() if n > old[u]} == {}, case
+            last: dict = {}
+            for t, url, status in sites.asked:
+                if url in last:
+                    assert not last[url][1] or t - last[url][0] >= 60, (case, url)
+                last[url] = (t, scrapers._is_refusal(url, status))
 
     def test_no_page_is_asked_more_often_than_by_the_old_fetch(self, monkeypatch):
         old = Counter(self._asked(monkeypatch, True).links())

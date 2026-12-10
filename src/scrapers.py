@@ -452,7 +452,7 @@ def refused_page_later() -> bool:
 
 def _answer_reset() -> None:
     _PAGE_ANSWER.refused, _PAGE_ANSWER.retry_after, _PAGE_ANSWER.requests = False, None, 0
-    _PAGE_ANSWER.status = None
+    _PAGE_ANSWER.status, _PAGE_ANSWER.statuses = None, []
 
 
 def _ask_take() -> bool:
@@ -466,6 +466,22 @@ def _ask_take() -> bool:
         _TEXT_ASKING.left = left - 1
     _PAGE_ANSWER.requests = (getattr(_PAGE_ANSWER, "requests", 0) or 0) + 1
     return True
+
+
+def _ask_left() -> bool:
+    """Has this page fetch a request left (without taking it)?"""
+    left = getattr(_TEXT_ASKING, "left", None)
+    return left is None or left > 0
+
+
+def _host_quiet() -> bool:
+    """Has the later text fetch's host stayed without a refusal since this ask
+    began? Always yes outside the later text fetch."""
+    quiet = getattr(_TEXT_ASKING, "quiet", None)
+    try:
+        return True if quiet is None else bool(quiet())
+    except Exception:
+        return False
 
 
 def _retry_after(r):
@@ -498,6 +514,15 @@ def _answer_note(url: str, r) -> None:
     _PAGE_ANSWER.status = status
     _PAGE_ANSWER.refused = refused
     _PAGE_ANSWER.retry_after = _retry_after(r) if refused else None
+    _answer_step(status)
+
+
+def _answer_step(outcome) -> None:
+    """One more outcome of this page fetch, in turn: a status, "error" or "robots"."""
+    steps = getattr(_PAGE_ANSWER, "statuses", None)
+    if steps is None:
+        steps = _PAGE_ANSWER.statuses = []
+    steps.append(outcome)
 
 
 # -- Boards that were read as a whole (2026-11-17) -------------------------------
@@ -775,8 +800,12 @@ def _enrich_jobspy_descriptions(jobs: list[dict], quiet: bool = False,
 # after _LI_EASE_AFTER answers, as in the lane, never under _LI_PACE. No page is
 # asked more often than the fetch of before asked it (a refused page again two
 # seconds later, a LinkedIn page again a second after an empty answer): twice at
-# most, with no more requests than that fetch sent for it. The rows still without
-# a text are kept for the next runs (main._body_retry_rows).
+# most, a second ask is one request and so is every LinkedIn ask, a page that
+# fetch never asked again (a 451 outside LinkedIn) is not asked again, a 500's
+# second ask two seconds later is not made once its host has refused meanwhile,
+# and the employer's own page is asked only where that fetch would have gone on
+# to it (_text_old_done). The rows still without a text are kept for the next
+# runs (main._body_retry_rows).
 # The budget: _TEXT_WAIT_SECONDS of waiting with nothing else to ask lets one host
 # wait out all three pauses (60 + 120 + 240 s) and one more host its first, and
 # _TEXT_FETCH_SECONDS holds the whole text fetch, LinkedIn's pace included; pages
@@ -859,19 +888,48 @@ def _text_most(url: str) -> int:
     return 2              # the page and its 2 s second ask
 
 
-def _text_ask(url: str, left: int, again: bool = False) -> tuple[str, dict]:
+_OLD_SECOND_ASK = (429, 500, 502, 503, 504)     # the fetch of before asked these again 2 s later
+
+
+def _text_old_done(url: str, steps: list) -> bool:
+    """Had the fetch of before sent this page every request it would have sent,
+    given these answers in turn (none with a text)? Only then did it go on to
+    the employer's own page; the later text fetch does no sooner, so that page
+    is never asked where the fetch of before would not have asked it."""
+    a = list(steps or ())
+    if "linkedin.com" in _url_host(url):
+        k = 2 if a and a[0] in _OLD_SECOND_ASK else 1       # the page, its 2 s second ask
+        if len(a) < k + 1:
+            return False
+        return len(a) >= k + 1 + (1 if a[k] in _OLD_SECOND_ASK else 0)   # the ask a second later, its 2 s ask
+    if re.search(r"xing\.com/jobs/", url or ""):
+        if len(a) < 2:
+            return False
+        return len(a) >= 2 + (1 if a[1] in _OLD_SECOND_ASK else 0)      # XING's request, the page, its 2 s ask
+    if not a:
+        return False
+    return len(a) >= 1 + (1 if a[0] in _OLD_SECOND_ASK else 0)          # the page, its 2 s ask
+
+
+def _text_ask(url: str, left: int, again: bool = False, quiet=None) -> tuple[str, dict]:
     """One ask of the later text fetch, on the worker's own thread: the text, and
     what the site answered (a refusal, its Retry-After, the requests sent). On a
-    page's second ask a SmartRecruiters API that gave nothing is not asked again."""
+    page's second ask a SmartRecruiters API that gave nothing is not asked again.
+    `quiet()` says whether the page's host has refused since this ask began: a
+    500's second ask two seconds later is not made once it has."""
     _answer_reset()
     _TEXT_ASKING.on, _TEXT_ASKING.left, _TEXT_ASKING.again = "wait", left, again
+    _TEXT_ASKING.quiet = quiet
     try:
         text = _fetch_full_description(url) or ""
     except Exception:
         text = ""
     finally:
         _TEXT_ASKING.on, _TEXT_ASKING.left, _TEXT_ASKING.again = False, None, False
+        _TEXT_ASKING.quiet = None
     return text, {"refused": bool(getattr(_PAGE_ANSWER, "refused", False)),
+                  "status": getattr(_PAGE_ANSWER, "status", None),
+                  "statuses": list(getattr(_PAGE_ANSWER, "statuses", None) or []),
                   "retry_after": getattr(_PAGE_ANSWER, "retry_after", None),
                   "requests": int(getattr(_PAGE_ANSWER, "requests", 0) or 0)}
 
@@ -910,6 +968,15 @@ def _text_fetch_waiting(need: list[dict]) -> list[dict]:
                 h["left"] = report["left_alone"][name] = "it refused the Workday reader in this run"
         return h
 
+    def onward(item: dict) -> None:
+        """On from the page just ended to the employer's own page, but only where
+        the fetch of before would have gone on (_text_old_done); else the row
+        waits for the next run."""
+        url = item["urls"][item["at"]]
+        item["at"] += 1
+        if item["at"] < len(item["urls"]) and not _text_old_done(url, item["steps"].get(url)):
+            item["at"] = len(item["urls"])
+
     def place(item: dict) -> None:
         """Queue the row at the host of its next page; a row with no page left is done."""
         while item["at"] < len(item["urls"]):
@@ -919,7 +986,7 @@ def _text_fetch_waiting(need: list[dict]) -> list[dict]:
                 h["queue"].append(item)
                 return
             _body_note(url, "refused earlier in this run")
-            item["at"] += 1
+            onward(item)
 
     def leave(h: dict, why: str) -> None:
         """Ask the host nothing more in this run; its queued rows go on to their next page."""
@@ -930,7 +997,7 @@ def _text_fetch_waiting(need: list[dict]) -> list[dict]:
         h["queue"].clear()
         for item in queued:
             _body_note(item["urls"][item["at"]], "refused earlier in this run")
-            item["at"] += 1
+            onward(item)
             place(item)
         print(f"  [Body fetch] {h['name']}: nothing more asked of it in this run ({why})")
 
@@ -968,14 +1035,21 @@ def _text_fetch_waiting(need: list[dict]) -> list[dict]:
         item["calls"][url] += 1
         h["busy"] += 1
         h["started"] = now
+        left = _text_most(url) - item["made"][url]
         if h["li"]:
             h["next"] = float("inf")                  # one LinkedIn page at a time
-        return item, url, (_text_most(url) - item["made"][url], item["calls"][url] > 1), h["epoch"]
+        if h["li"] or item["calls"][url] > 1:
+            left = min(left, 1)                       # every LinkedIn request at the pace; a second ask one request
+        return item, url, (left, item["calls"][url] > 1), h["epoch"]
 
     def finish(h: dict, item: dict, url: str, epoch: int, text: str, info: dict) -> None:
         now = clock.now()
         h["busy"] -= 1
         item["made"][url] += max(1, int(info.get("requests") or 0))
+        # What the page was answered, in turn (a page fetch that keeps no record
+        # counts as one answer that is no refusal).
+        item["steps"].setdefault(url, []).extend(
+            info.get("statuses") or ([] if info.get("requests") else ["error"]))
         if h["li"]:
             h["next"] = now + pace[0]
         j = item["job"]
@@ -989,7 +1063,11 @@ def _text_fetch_waiting(need: list[dict]) -> list[dict]:
         if info.get("refused"):
             if epoch == h["epoch"]:                   # not one already on its way when the host last refused
                 refused(h, now, info.get("retry_after"))
-            if not h["left"] and can_ask(item, url):
+            # Asked again only where the fetch of before asked again (a 429 or
+            # 503 two seconds later, a LinkedIn page a second later): a 451
+            # elsewhere waits for the next run.
+            again = h["li"] or info.get("status") in (429, 503)
+            if again and not h["left"] and can_ask(item, url):
                 h["queue"].append(item)               # the end of that host's queue, after the pause
                 return
         else:
@@ -999,7 +1077,7 @@ def _text_fetch_waiting(need: list[dict]) -> list[dict]:
                 if can_ask(item, url):
                     h["queue"].append(item)           # an empty LinkedIn page: once more, at the pace
                     return
-        item["at"] += 1                               # the employer's own page, when there is one
+        onward(item)                                  # the employer's own page, when there is one
         place(item)
 
     items = []
@@ -1009,7 +1087,7 @@ def _text_fetch_waiting(need: list[dict]) -> list[dict]:
         direct = j.get("apply_url") or ""
         if direct.startswith("http") and direct != url:
             urls.append(direct)
-        item = {"job": j, "urls": urls, "at": 0, "calls": Counter(), "made": Counter(),
+        item = {"job": j, "urls": urls, "at": 0, "calls": Counter(), "made": Counter(), "steps": {},
                 "answered": False, "got": False}
         items.append(item)
         place(item)
@@ -1027,11 +1105,12 @@ def _text_fetch_waiting(need: list[dict]) -> list[dict]:
                     break
                 item, url, (left, again), epoch = start(h, now)
                 started = True
+                quiet = (lambda h=h, epoch=epoch: h["epoch"] == epoch)
                 if pool is None:
-                    finish(h, item, url, epoch, *_text_ask(url, left, again))
+                    finish(h, item, url, epoch, *_text_ask(url, left, again, quiet))
                     now = clock.now()
                 else:
-                    on_way[pool.submit(_text_ask, url, left, again)] = (h, item, url, epoch)
+                    on_way[pool.submit(_text_ask, url, left, again, quiet)] = (h, item, url, epoch)
             if on_way:
                 # Until one comes back, or until a waiting host may be asked again
                 # while a worker is free.
@@ -2653,9 +2732,12 @@ def _fetch_full_description(url: str, once: list | None = None) -> str:
     # XING: the generic extractor below returned the "similar jobs" widget
     # instead of the ad; the page's JSON-LD JobPosting is the real text.
     if re.search(r"xing\.com/jobs/", url or "") and _ask_take():
+        steps = len(getattr(_PAGE_ANSWER, "statuses", None) or [])
         text = _xing_fetch_description(url)
         if text:
             return text[:6000]
+        if len(getattr(_PAGE_ANSWER, "statuses", None) or []) == steps:
+            _answer_step("error")              # the request itself failed
         # A refusal of that request is a refusal of this very page: the
         # generic read below would ask it again at once (2026-12-09, follow-up).
         leave = getattr(_TEXT_ASKING, "on", False)
@@ -2666,9 +2748,11 @@ def _fetch_full_description(url: str, once: list | None = None) -> str:
             return ""
     if not _robots_exempt(url) and not _robots.allowed(url):
         _body_note(url, "robots.txt")
+        _answer_step("robots")
         return ""
     if not _ask_take():
         return ""                          # the later text fetch has sent this page's requests
+    steps = len(getattr(_PAGE_ANSWER, "statuses", None) or [])
     try:
         r = _guarded_get(url, headers=HEADERS, timeout=10)
         _answer_note(url, r)
@@ -2679,14 +2763,17 @@ def _fetch_full_description(url: str, once: list | None = None) -> str:
             _text_refuse(url)              # not asked again at once (its host is waited out or left alone)
         elif _is_refusal(url, r.status_code) and refused_page_later():
             pass                           # left for later, not asked again at once (2026-12-09, follow-up)
-        elif r.status_code in (429, 500, 502, 503, 504) and _ask_take():
+        elif r.status_code in (429, 500, 502, 503, 504) and _ask_left():
             # One paced retry: a throttled or briefly failing page is not a
             # verdict on the ad (43 of 101 body fetches failed on 2026-11-11).
+            # Not made when the later text fetch's host has refused meanwhile
+            # (2026-12-09, follow-up).
             time.sleep(2.0)
-            r = _guarded_get(url, headers=HEADERS, timeout=15)
-            _answer_note(url, r)
-            if leave and _is_refusal(url, r.status_code):
-                _text_refuse(url)
+            if _host_quiet() and _ask_take():
+                r = _guarded_get(url, headers=HEADERS, timeout=15)
+                _answer_note(url, r)
+                if leave and _is_refusal(url, r.status_code):
+                    _text_refuse(url)
         if r.status_code != 200:
             _body_note(url, f"HTTP {r.status_code}")
             return ""
@@ -2739,6 +2826,8 @@ def _fetch_full_description(url: str, once: list | None = None) -> str:
         return text
     except Exception as e:
         _body_note(url, type(e).__name__)
+        if len(getattr(_PAGE_ANSWER, "statuses", None) or []) == steps:
+            _answer_step("error")              # no answer at all
         return ""
 
 
