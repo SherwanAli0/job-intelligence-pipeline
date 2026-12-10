@@ -205,7 +205,7 @@ the repository.
 | [handler.py](src/handler.py) / [storage.py](src/storage.py) | AWS entrypoint, S3 state and the overlap claim guard |
 | [secrets_loader.py](src/secrets_loader.py) / [metrics.py](src/metrics.py) | SSM secrets into the environment; optional CloudWatch metrics |
 | [robots.py](src/robots.py) / [robots_audit.py](src/robots_audit.py) | robots.txt rules every scraper request is checked against, and the audit that lists what they do not allow |
-| [tests/](tests/) | 4,355 offline tests (`pytest --collect-only -q`, 2026-12-10), run on every push to `main` and every pull request |
+| [tests/](tests/) | 4,361 offline tests (`pytest --collect-only -q`, 2026-12-10), run on every push to `main` and every pull request |
 | [data/](data/) | The two state files the rollback workflow commits: a snapshot from July 2026, production state lives in S3 |
 | [examples/](examples/) | Fictional profile file that shows the schema of the private one |
 | [aws/](aws/) | Task, schedule and IAM definitions, and `run-now.ps1` for a manual run |
@@ -1309,8 +1309,11 @@ the sections of 2 and 4 December above (the sentences that say "since 4 December
   every run of those days; slower after a refusal, never under 3), where they went two at a
   time half a second apart. No page is asked more often than before: twice at most, and never
   with more requests than the old fetch sent for it (that fetch asked a refused page again two
-  seconds later and a LinkedIn page again a second after an empty answer); a refused page is
-  never asked again at once. Why these limits: the runs of 4 to 9 December took 43 minutes at
+  seconds later and a LinkedIn page again a second after an empty answer). A second ask is one
+  request, and so is every LinkedIn ask; a 451 outside LinkedIn, which the old fetch never
+  asked again, is not asked again; a 500's second ask two seconds later is not made once its
+  host has refused meanwhile; and the employer's own page is asked only where the old fetch
+  would have gone on to it. A refused page is never asked again at once. Why these limits: the runs of 4 to 9 December took 43 minutes at
   most, the LinkedIn lane 40 of them and the filters with the text fetch about two, so even a
   text fetch at its limit ends a run about an hour before the next two-hourly slot; 480
   seconds lets one host wait out all three pauses and one more host its first.
@@ -1471,8 +1474,9 @@ Measured in tests: [tests/test_fixes_1209_score_keys.py](tests/test_fixes_1209_s
 (87, 37), [tests/test_fixes_1209_workday.py](tests/test_fixes_1209_workday.py) (42, 29),
 [tests/test_fixes_1209_combined.py](tests/test_fixes_1209_combined.py) (17, 2 failed on the
 code without the change where the parts meet), [tests/test_fixes_1209_text_fetch.py](tests/test_fixes_1209_text_fetch.py)
-(50, 41 failed on the code before the last part: the waits, the pace, no page asked more often
-than by the old fetch, no quick second ask, and kept rows over several runs through the real
+(56, 46 failed on the code before the last part: the waits, the pace, no link asked more often
+than by the old fetch for the same answers, also over sixty seeded mixes of answers, no quick
+second ask, and kept rows over several runs through the real
 nodes, to their text or to the list by hand, with the state files saved and read through S3),
 and for 4 December
 [tests/test_fixes_1204_haiku_55.py](tests/test_fixes_1204_haiku_55.py) (71; 48 of its first
@@ -1489,7 +1493,7 @@ that model by the switch; a Workday test hands the full-time pass the link with 
 a fake model name in one test; eleven tests of the text fetch, the quick second ask, the slow
 lane of two and the ids-only retry run with the new switch that keeps that behaviour set to
 `off`, every assertion kept; and the expected keys of a run's statistics gained
-`text_retry`. The full suite: 4,353 passed, 1 skipped, and 2 errors
+`text_retry`. The full suite: 4,359 passed, 1 skipped, and 2 errors
 that happen on Windows only (an environment variable longer than Windows allows); every
 module in [src/](src/) imports in a fresh interpreter. On the saved state of 4 to 9
 December, read again offline: of the 739 jobs the model judged since 4 December 13:30, 12
@@ -1565,7 +1569,7 @@ not been re-measured.
 
 | Figure | Value | Measured | Source |
 |---|---|---|---|
-| Offline tests | 4,355 collected, run in CI on every push | 2026-12-10 | `pytest --collect-only -q`, Python 3.11, `constraints.txt` |
+| Offline tests | 4,361 collected, run in CI on every push | 2026-12-10 | `pytest --collect-only -q`, Python 3.11, `constraints.txt` |
 | Configured company boards | 317 distinct slugs + 43 Workday tenants | 2026-12-02 | [config.py](src/config.py) |
 | Postings scraped per run | 8,589 to 9,019 before dedup, 7,415 to 7,776 after | 2026-07-19 and 07-20 (4 runs) | [run_stats.jsonl](data/run_stats.jsonl) |
 | Posting IDs in seen-state | 26,501 | 2026-07-20 snapshot | [seen_jobs.json](data/seen_jobs.json) |
