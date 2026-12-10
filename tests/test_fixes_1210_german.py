@@ -1,4 +1,5 @@
-"""German as a plus under a heading or with a level in between (10 December 2026).
+"""German as a plus under a heading or with a level in between, and the German cap a reason ties to a German
+word that is no language (10 December 2026).
 
 1. A plus heading above a line spares the German demand on it again ("Nice to have:" over "- Fluent German"):
    since 9 December the softener window ends at the hit's sentence, and a line break ends one, so English ads
@@ -7,6 +8,8 @@
 2. German as a plus with its level in between is no demand: "Deutschkenntnisse auf C1-Niveau sind
    wünschenswert", "Bonus: German (at least B2)", "German skills of at least B2 level would be an advantage".
    A plus said of another item or another language behind German's level leaves the demand standing.
+3. The quote rule keeps a German cap only for German as a language: "our German office", "the German market",
+   "Deutschland" and "im deutschen Markt" are none, and in "fluent English" the level is English's.
 
 All offline, no request to the model or to a job site.
 """
@@ -167,3 +170,41 @@ class TestGermanAsAPlusWithALevelBetween:
         assert not scorer._plus_label_before("preferred qualifications: sap - fluent german", 32)
         assert not scorer._plus_label_before("requirements: german (at least b2)", 14)
         assert not scorer._plus_label_before("not optional: german at least b2", 14)
+
+
+# -- 3. the quote rule reads German as a language ------------------------------------------------------------
+def _judge(desc, reason="Capped at 20: requires fluent German", score=20, cap=20, uncapped=80):
+    j = {"title": "Working Student Data Science", "description": desc + " You build pipelines in Python and SQL."}
+    return j, scorer._check_cap(j, score, reason, cap, "german", uncapped)
+
+
+class TestTheQuoteRuleReadsGermanAsALanguage:
+    @pytest.mark.parametrize("desc", [
+        "You will be based in our German office with fluent English as the working language.",
+        "Experience with the German market and fluent English are required.",
+        "Standort Deutschland, fließendes Englisch erforderlich.",
+        "Du betreust Kunden im deutschen Markt, fließendes Englisch ist Pflicht.",
+    ])
+    def test_a_german_word_that_is_no_language_does_not_keep_the_cap(self, desc):
+        j, score = _judge(desc)
+        assert score == 80 and j["cap_refused"] is True
+        assert scorer.SCORE_CHECKS["cap_quote_kept"] == 0
+
+    def test_a_level_the_ad_states_for_german_still_keeps_the_cap(self, monkeypatch):
+        monkeypatch.setenv("JOBHUNTER_GERMAN_SENTENCES", "off")      # the check reads the glued line as a plus
+        desc = "Team player Very good English and German skills (both min. C1) Nice-to-haves First experience"
+        reason = ("Capped at 20: the role requires C1 German ('Very good English and German skills "
+                  "(both min. C1)'); the candidate is B1")
+        j, score = _judge(desc, reason)
+        assert score == 20 and not j.get("cap_refused") and scorer.SCORE_CHECKS["cap_quote_kept"] == 1
+
+    @pytest.mark.parametrize("text,said", [
+        ("based in our German office with fluent English", {}),
+        ("Standort Deutschland, fließendes Englisch", {}),
+        ("Fluent German required", {"fluent": 5}),
+        ("Kenntnisse der deutschen Sprache auf C1-Niveau", {"C1": 5}),
+        ("Sehr gute Deutschkentnisse (C2)", {"C2": 6}),                  # misspelt, still the language
+        ("German C1, English B2", {"C1": 5}),
+    ])
+    def test_which_levels_are_said_for_german(self, text, said):
+        assert scorer._levels_said_for_german(text, 120) == said

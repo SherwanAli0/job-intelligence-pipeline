@@ -2350,7 +2350,29 @@ _QUOTE_LEVELS = (
 )
 _RE_QUOTE_LEVELS = [(name, re.compile(r"(?<![a-z0-9])(?:" + pat + r")(?![a-z0-9])"), rank)
                     for name, pat, rank in _QUOTE_LEVELS]
-_RE_GERMAN_WORD = re.compile(r"(?<![a-z])(?:german|deutsch\w*)(?![a-z])")
+# German as a language only (2026-12-10). The quote rule kept a German cap for
+# "based in our German office with fluent English as the working language",
+# "Experience with the German market and fluent English are required", "Standort
+# Deutschland, fließendes Englisch erforderlich" and "Kunden im deutschen Markt,
+# fließendes Englisch ist Pflicht": "German" there is the office's or the market's,
+# "Deutschland" and "deutschen Markt" are no language, and "fluent" is English's
+# level. "German" now counts only when no such noun follows it, "Deutsch..." as
+# Deutsch, Deutschkenntnisse (also misspelt), Deutschniveau or deutschsprachig,
+# and its adjective only in "deutsche Sprache", never Deutschland, and a level word
+# with another language within 25 characters behind it (before a stop, a bracket or
+# German) is that language's.
+_GERMAN_NOT_LANGUAGE = (
+    r"offices?|markets?|compan(?:y|ies)|firms?|customers?|clients?|teams?|laws?|legal|branch(?:es)?"
+    r"|subsidiar(?:y|ies)|entit(?:y|ies)|headquarters|hq|sites?|locations?|universit(?:y|ies)|citizens?"
+    r"|citizenship|residen(?:t|ts|ce|cy)|work\s+permits?|government|authorit(?:y|ies)|partners?|industr(?:y|ies)"
+    r"|mittelstand|start-?ups?|corporations?|organi[sz]ations?|operations|tax|gaap|labou?r|employment"
+    r"|standards|regulations?|regulatory|economy|automotive|engineering|manufacturing|banks?|banking"
+    r"|insurance|public|federal|cars?|retail|clinics?|hospitals?|plants?|factor(?:y|ies)|sales|accounting")
+_RE_GERMAN_WORD = re.compile(
+    r"(?<![a-z])(?:german(?![a-z])(?![\s-]+(?:" + _GERMAN_NOT_LANGUAGE + r")(?![a-z]))"
+    r"|deutsch(?!land)(?!(?:e|em|en|er|es)(?![a-zäöüß]))[a-zäöüß]*"
+    r"|deutsch(?:e|en|er|es)(?=\s+(?:(?:und|sowie|oder|&)\s+[a-zäöüß]+\s+)?sprach))")
+_RE_LEVEL_TAIL_STOP = re.compile(r"[,.;:!?\n()\[\]|/]")
 _RE_OTHER_LANGUAGE = re.compile(
     r"\b(?:english|englisch\w*|french|franz(?:ö|oe)sisch\w*|spanish|spanisch\w*|italian|italienisch\w*|dutch"
     r"|niederl(?:ä|ae)ndisch\w*|polish|polnisch\w*|chinese|chinesisch\w*|mandarin|cantonese|japanese|japanisch\w*"
@@ -2360,13 +2382,22 @@ _RE_OTHER_LANGUAGE = re.compile(
 
 def _levels_said_for_german(text: str, reach: int) -> dict:
     """{level name: rank} of the levels `text` ties to German: a level word and
-    "German" or "Deutsch..." in one sentence (_RE_SENTENCE_STOP), at most
-    `reach` characters apart, with no other language between them."""
+    "German" or "Deutsch..." as a language in one sentence (_RE_SENTENCE_STOP),
+    at most `reach` characters apart, with no other language between them and,
+    since 2026-12-10, none within 25 characters behind the level word."""
     t = text.lower()
     germans = list(_RE_GERMAN_WORD.finditer(t))
     said = {}
     for name, rx, rank in _RE_QUOTE_LEVELS:
         for lv in rx.finditer(t):
+            # Another language within 25 characters behind the level owns it
+            # ("fluent English as the working language"), see above (2026-12-10).
+            tail = t[lv.end():lv.end() + 25]
+            cut = _RE_LEVEL_TAIL_STOP.search(tail)
+            tail = tail[:cut.start()] if cut else tail
+            first = _RE_GERMAN_WORD.search(tail)
+            if _RE_OTHER_LANGUAGE.search(tail[:first.start()] if first else tail):
+                continue
             for g in germans:
                 lo, hi = min(lv.start(), g.start()), max(lv.end(), g.end())
                 between = t[min(lv.end(), g.end()):max(lv.start(), g.start())]
