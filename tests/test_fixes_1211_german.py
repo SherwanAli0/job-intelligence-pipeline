@@ -14,6 +14,10 @@ lost its German cap the same way, and two English wordings were read by nothing.
 5. The two English wordings, their levels on the level table, and their plus forms.
 6. The German cap of such an ad is kept.
 7. JOBHUNTER_GERMAN_ITEMS=off (and JOBHUNTER_GERMAN_SENTENCES=off) give back the check of 10 December.
+8. The second check of the same day: a plus heading glued into a one-line list behind an adverb, a pronoun or
+   a "no must" ("Außerdem von Vorteil", "Kein Muss, aber von Vorteil"), a lower-case "nice to have" heading and
+   "Sehr gerne" behind a softener read as a plus again, and "business level knowledge of German markets" names
+   no language. Every line of that check counts as no demand; the softener of the item before still spares nothing.
 
 All offline, no request to the model or to a job site. The ad lines are invented around the short phrases quoted.
 """
@@ -322,3 +326,128 @@ class TestTheSwitches:
     def test_off_leaves_the_text_as_the_check_of_10_december_read_it(self, monkeypatch):
         monkeypatch.setenv("JOBHUNTER_GERMAN_ITEMS", "off")
         assert scorer._german_view(FLAT_GOOD_GERMAN.lower(), FLAT_GOOD_GERMAN) == (FLAT_GOOD_GERMAN.lower(), FLAT_GOOD_GERMAN)
+
+
+# -- 8. the second check of 11 December -------------------------------------------------------------------------
+# Every line of that check: with JOBHUNTER_GERMAN_ITEMS on they read as demands, with it off as none.
+GLUED_HEADINGS = [
+    "Analyse von Daten Außerdem von Vorteil Gute Deutschkenntnisse Erfahrung mit SQL",
+    "Analyse von Daten Ebenfalls von Vorteil Sehr gute Deutschkenntnisse Erfahrung mit SQL",
+    "Analyse von Daten Zusätzlich von Vorteil Fließende Deutschkenntnisse Erfahrung mit SQL",
+    "Analyse von Daten Weiterhin von Vorteil Fließende Deutschkenntnisse Erfahrung mit SQL",
+    "Analyse von Daten Besonders von Vorteil Fließende Deutschkenntnisse Erfahrung mit SQL",
+    "Analyse von Daten Was von Vorteil wäre Gute Deutschkenntnisse Erfahrung mit SQL",
+    "Analyse von Daten Folgendes wäre von Vorteil Fließende Deutschkenntnisse Erfahrung mit SQL",
+    "Analyse von Daten Zudem wäre von Vorteil Fließende Deutschkenntnisse Erfahrung mit SQL",
+    "Analyse von Daten Für uns von Vorteil Fließende Deutschkenntnisse Erfahrung mit SQL",
+    "Analyse von Daten Bei uns von Vorteil Fließende Deutschkenntnisse Erfahrung mit SQL",
+    "Analyse von Daten Nicht zwingend, aber von Vorteil Fließende Deutschkenntnisse Erfahrung mit SQL",
+    "Analyse von Daten Kein Muss, aber von Vorteil Fließende Deutschkenntnisse Erfahrung mit SQL",
+    "Analyse von Daten Von Vorteil, aber kein Muss Fließende Deutschkenntnisse Erfahrung mit SQL",
+    "Analyse von Daten nice to have Fließende Deutschkenntnisse Erfahrung mit SQL",
+]
+GERMAN_OF_A_NOUN = [
+    "Our team has business level knowledge of German markets",
+    "Business level knowledge of German engineering standards",
+]
+SECOND_CHECK = GLUED_HEADINGS + GERMAN_OF_A_NOUN
+
+
+class TestTheSecondCheck:
+    @pytest.mark.parametrize("line", SECOND_CHECK)
+    def test_no_demand(self, line):
+        assert not _demands(line) and not _lower(line)
+
+    @pytest.mark.parametrize("line", SECOND_CHECK)
+    def test_no_demand_inside_an_ad_and_the_pre_screen_keeps_it(self, line):
+        assert not _demands(_in_ad(line)) and not _lower(_in_ad(line))
+        assert _prescreen(_in_ad(line))[2] != "german_required"
+
+    @pytest.mark.parametrize("line", SECOND_CHECK)
+    def test_the_check_of_10_december_read_none_either(self, monkeypatch, line):
+        monkeypatch.setenv("JOBHUNTER_GERMAN_ITEMS", "off")
+        assert not _demands(line) and not _demands(_in_ad(line))
+
+    @pytest.mark.parametrize("line", [
+        "Analyse von Daten Auch von Vorteil Gute Deutschkenntnisse Erfahrung mit SQL",
+        "Analyse von Daten Darüber hinaus von Vorteil Gute Deutschkenntnisse Erfahrung mit SQL",
+        "Analyse von Daten Nicht zwingend erforderlich, aber von Vorteil Gute Deutschkenntnisse Erfahrung mit SQL",
+        "Analyse von Daten Also nice to have Fließende Deutschkenntnisse Erfahrung mit SQL",
+        "Analyse von Daten Unsere nice to haves Fließende Deutschkenntnisse Erfahrung mit SQL",
+        "Analyse von Daten Was nice to have ist Fließende Deutschkenntnisse Erfahrung mit SQL",
+        # "Sehr gerne" points to what follows: no level word that opens a new item
+        "Erfahrung mit SQL ist von Vorteil Sehr gerne auch fließende Deutschkenntnisse",
+        "Business level knowledge of German law",
+        "Business level command of German tax regulations and fluent English",
+    ])
+    def test_more_forms_of_the_same_kind(self, line):
+        assert not _demands(line) and not _demands(_in_ad(line))
+
+    @pytest.mark.parametrize("line", [
+        # the softener is said of the item before: the German behind it is still a demand (rule a)
+        "Erfahrung mit SQL ist nice to have Gute Deutschkenntnisse Teamgeist",
+        "Experience with Golang is very nice to have Fließende Deutschkenntnisse Teamgeist",
+        "Erfahrung mit einem CRM-System ist ein nice-to-have Sehr gute Deutschkenntnisse Teamgeist",
+        "Erfahrung mit Tableau von Vorteil, aber kein Muss Gute Deutschkenntnisse Teamgeist",
+        "Erfahrung mit Tableau ist von Vorteil, aber keine Voraussetzung Sehr gute Deutsch-und Englischkenntnisse",
+        "Kenntnisse in SQL sind für uns von Vorteil Gute Deutschkenntnisse Teamgeist",
+        "Kenntnisse in SQL sind von Vorteil Sehr gute Deutschkenntnisse",
+    ])
+    def test_the_softener_of_the_item_before_still_spares_nothing(self, line):
+        assert _demands(line) and _demands(_in_ad(line))
+
+    @pytest.mark.parametrize("line", [
+        "Business level fluency in English and German required",
+        "Business level fluency in English and German is required",
+        "Business level proficiency in German (C1)",
+        "Business level proficiency in German at C1 level",
+        "Business level proficiency in German, written and spoken",
+        "Business level knowledge of German language and grammar",
+        BUSINESS_LEVEL,
+    ])
+    def test_the_business_level_wording_still_reads_german_as_the_language(self, line):
+        assert scorer._sentence_wording_hit(line.lower(), line, 3, scorer._GERMAN_ITEM_WORDINGS)
+        assert scorer._sentence_wording_hit(line.lower(), None, 3, scorer._GERMAN_ITEM_WORDINGS)
+        assert _demands(line) and _lower(line) and _demands(_in_ad(line))
+
+    def test_a_capitalised_word_behind_german_opens_the_next_item_of_a_one_line_list(self):
+        line = "Business level proficiency in English and German Benefits Flexible hours and a team in Bonn"
+        assert scorer._sentence_wording_hit(line.lower(), line, 3, scorer._GERMAN_ITEM_WORDINGS)
+        assert _demands(line)
+        # Without the original spelling the capital cannot be seen and the wording reads "German benefits".
+        assert scorer._sentence_wording_hit(line.lower(), None, 3, scorer._GERMAN_ITEM_WORDINGS) is None
+
+    def test_german_said_of_a_noun(self):
+        low = "business level knowledge of german markets"
+        assert scorer._german_names_a_noun(low, None, low.index("german") + 6)
+        for low in ("in german", "in german, and more", "in german and english", "in german required",
+                    "in german (c1)", "in german c1", "in german\nmarkets", "in german - fluent"):
+            assert not scorer._german_names_a_noun(low, None, low.index("german") + 6), low
+        text = "in German Benefits"
+        assert not scorer._german_names_a_noun(text.lower(), text, 9)
+        text = "in German markets"
+        assert scorer._german_names_a_noun(text.lower(), text, 9)
+
+    @pytest.mark.parametrize("text,soft", [
+        ("Analyse von Daten Außerdem von Vorteil Gute", "von Vorteil"),
+        ("Analyse von Daten Zudem wäre von Vorteil Gute", "von Vorteil"),
+        ("Analyse von Daten Kein Muss, aber von Vorteil Gute", "von Vorteil"),
+        ("Analyse von Daten Von Vorteil, aber kein Muss Gute", "kein Muss"),
+        ("Analyse von Daten Für uns von Vorteil Gute", "von Vorteil"),
+        ("Analyse von Daten nice to have Gute", "nice to have"),
+        ("Data Science Das wäre von Vorteil Gute", "von Vorteil"),
+    ])
+    def test_a_glued_plus_heading(self, text, soft):
+        at = text.index(soft)
+        assert scorer._glued_plus_heading(text, at, at + len(soft))
+
+    @pytest.mark.parametrize("text,soft", [
+        ("Kenntnisse in SQL von Vorteil Gute", "von Vorteil"),
+        ("Kenntnisse in SQL sind für uns von Vorteil Gute", "von Vorteil"),
+        ("Tableau ist von Vorteil, aber keine Voraussetzung Sehr", "keine Voraussetzung"),
+        ("Erfahrung mit dbt ist ein nice-to-have Sehr", "nice-to-have"),
+        ("Erfahrung mit dbt is very nice to have Sehr", "nice to have"),
+    ])
+    def test_no_heading_where_the_softener_ends_the_item_before(self, text, soft):
+        at = text.index(soft)
+        assert not scorer._glued_plus_heading(text, at, at + len(soft))
