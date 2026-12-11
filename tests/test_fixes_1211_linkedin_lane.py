@@ -114,6 +114,15 @@ class TestTheListsAreReadWhenDue:
         assert {c[3] for c in _list_calls(fake)} == {4}           # 110 min rounded up to 2 h, plus 2
         assert scrapers.LINKEDIN_REPORT["lists_skipped"] == 0
 
+    @pytest.mark.parametrize("minutes,asked", [(99.5, False), (100, True)])
+    def test_a_list_is_due_once_its_last_read_is_100_minutes_old(self, lane, tmp_path, minutes, asked):
+        _lists_read(tmp_path, minutes)
+        fake = FakeLinkedIn(default=3)
+        lane(fake=fake, pools=(), nrw_only=LISTS, queries=("Search A",)).run()
+        assert bool(_list_calls(fake)) is asked
+        assert scrapers.LINKEDIN_REPORT["lists_not_due_min"] == ({} if asked else {"nrw|werkstudent": 99,
+                                                                                    "nrw|praktikum": 99})
+
     def test_gap_0_asks_the_lists_in_every_read_as_before(self, lane, tmp_path, monkeypatch):
         monkeypatch.setenv(GAP, "0")
         _lists_read(tmp_path, 50)

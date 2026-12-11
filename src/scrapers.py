@@ -6126,7 +6126,7 @@ def scrape_linkedin(with_inbox: bool = True) -> list[dict]:
                 last = (sweep.resume_from(s["key"])
                         if gap and not owed.get(s["key"]) and s["key"].split("|", 1)[1] not in given_up else None)
                 if last is not None and 0 <= (now - last).total_seconds() < gap * 60:
-                    not_due[s["key"]] = round((now - last).total_seconds() / 60)
+                    not_due[s["key"]] = int((now - last).total_seconds() // 60)    # whole minutes
             else:
                 hours = min(sweep.window_hours(s["key"], base), cap)
         else:
