@@ -3248,6 +3248,12 @@ def _body_retry_rows_update(state: dict, keep) -> None:
             rows[i] = _body_row(by_id[i])
     held = set(state.get("held_over") or [])
     memory = _by_hand_memory_on()
+    # The rows to check by hand kept since 2026-12-11 (those without a text note)
+    # are written after every kind of row kept before, the carried rows of earlier
+    # runs included, so that at the cap below they push none of those out
+    # (2026-12-11, follow-up: in a check, 200 rows waiting for their text and 100
+    # such rows left no place for any of 50 carried rows).
+    plain: dict = {}
     for j in state.get("by_hand") or []:
         i = j.get("id") if isinstance(j, dict) else None
         if not i or i not in held or i in seen:
@@ -3259,16 +3265,17 @@ def _body_retry_rows_update(state: dict, keep) -> None:
             # known by title only or a web-search row was left unseen only, and came back
             # only if its source listed it again (run B of 10 December: 15 of 16 listed,
             # the 16th stored nowhere). It comes back first in the next list (_by_hand_once).
-            rows[i] = dict(_body_row(j), _text_by_hand=True, _hand_held=True)
+            plain[i] = dict(_body_row(j), _text_by_hand=True, _hand_held=True)
             if j.get("_hand_note"):
-                rows[i]["_hand_note"] = str(j["_hand_note"])
+                plain[i]["_hand_note"] = str(j["_hand_note"])
             # ...a row whose page is not the ad with its reason and the text its page
             # gave, which the place checks read when it comes back (_with_page_text).
             for k in ("_page_not_ad", "_page_text"):
                 if isinstance(j.get(k), str) and j[k]:
-                    rows[i][k] = j[k]
+                    plain[i][k] = j[k]
     for i, r in old.items():
-        if i not in rows and i in keep and i not in by_id and i not in seen and isinstance(r, dict):
+        if (i not in rows and i not in plain and i in keep and i not in by_id and i not in seen
+                and isinstance(r, dict)):
             rows[i] = r                  # its count was carried: its source was not read
     if state.get("body_rows_unread"):
         # The file could not be read when this run began, so none of its rows came
@@ -3279,11 +3286,17 @@ def _body_retry_rows_update(state: dict, keep) -> None:
         # the cap below this run's rows are kept first, as in any run.
         met = set(by_id) | {str(k) for j in by_id.values() for k in (j.get("_merged_ids") or ())}
         for i, r in old.items():
-            if i not in rows and isinstance(r, dict) and i not in seen and i not in met:
+            if i not in rows and i not in plain and isinstance(r, dict) and i not in seen and i not in met:
                 rows[i] = r
+    for i, r in plain.items():
+        rows.setdefault(i, r)
     if len(rows) > _BODY_RETRY_ROWS_MAX:
+        # Such a row cut here has no count to keep: it stays unseen, as on 10 December.
+        cut_plain = sum(1 for i in list(rows)[_BODY_RETRY_ROWS_MAX:] if i in plain)
         print(f"  [Body retry] {len(rows) - _BODY_RETRY_ROWS_MAX} rows without text past the "
-              f"{_BODY_RETRY_ROWS_MAX} kept: they keep their count only")
+              f"{_BODY_RETRY_ROWS_MAX} kept: they keep their count only"
+              + (f" ({cut_plain} of them wait for a place in the list to check by hand: they stay unseen and "
+                 "come back when their source lists them again)" if cut_plain else ""))
         rows = dict(list(rows.items())[:_BODY_RETRY_ROWS_MAX])
     if rows == old:                      # nothing to record: do not create the file
         return

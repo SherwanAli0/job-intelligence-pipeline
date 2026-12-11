@@ -14,8 +14,10 @@ the list to check by hand (follow-up of 11 December 2026).
 3. A LinkedIn card without its text whose title names no form waits for the text before the Full-time
    title filter, as rows wait before the Tech-relevance and Focus-area filters since 10 December: a card
    handed over while the lane owed LinkedIn a wait is asked after the wait and judged on its ad.
-4. With the switches off (JOBHUNTER_WEB_AD_CHECK, JOBHUNTER_FORM_WAITS_FOR_TEXT) everything is as on
-   10 December.
+4. At the 300-row cap of body_retry_jobs.json the rows that wait for a place in the list come after the
+   older rows kept for their text.
+5. With the switches off (JOBHUNTER_WEB_AD_CHECK, JOBHUNTER_FORM_WAITS_FOR_TEXT, JOBHUNTER_BY_HAND_MEMORY)
+   everything is as on 10 December.
 
 No test asks the model or a site: the real graph runs over storage in memory (the world of
 test_fixes_1209_text_fetch), the model is a fake, and every page answers from a script. Employers, titles,
@@ -29,10 +31,11 @@ import pytest
 
 import ad_page
 import main
+import notifier
 import scrapers
 import web_search
 from test_fixes_1204_web_search import _posting
-from test_fixes_1209_text_fetch import LI, _Resp, _board, _li, _row, _seed
+from test_fixes_1209_text_fetch import BONN, LI, _Resp, _board, _li, _row, _seed
 from test_fixes_1209_text_fetch import _offline  # noqa: F401  (autouse: no connection out, a fresh run)
 from test_fixes_1209_text_fetch import world  # noqa: F401  (the whole run over storage in memory)
 
@@ -382,3 +385,56 @@ class TestALinkedInCardWaitsForItsText:
         assert world([card], before_scrape=_lane_owes(monkeypatch)) is None
         assert world.sites.asked == [] and _audit(world)["li7"]["filter"] == "Full-time title filter"
 
+
+# -- 4. the 300-row cap of body_retry_jobs.json -------------------------------------------------------------
+@pytest.fixture
+def store(monkeypatch):
+    files = {}
+    monkeypatch.setattr(main.storage, "read_text", lambda name: files.get(str(name).replace("\\", "/").split("/")[-1]))
+    monkeypatch.setattr(main.storage, "write_text",
+                        lambda name, text: files.__setitem__(str(name).replace("\\", "/").split("/")[-1], text))
+    return files
+
+
+def _plain(i, **kw):
+    return dict({"id": i, "title": f"Role {i}", "company": "Beispiel GmbH", "url": f"https://jobs.example.org/{i}",
+                 "location": BONN, "source": "S", "description": ""}, **kw)
+
+
+def _cap(store, waiting, with_note, plain, carried):
+    """_body_retry_rows_update for one run: `waiting` rows of this run wait for their text, `with_note` and
+    `plain` rows to check by hand (the first 15 of them listed), `carried` rows of earlier runs keep their
+    count. Returns the kept file's ids by kind, in the file's order."""
+    old = {f"o{i}": _plain(f"o{i}") for i in range(carried)}
+    raw = json.dumps(old)
+    store.clear()
+    store["body_retry_jobs.json"] = raw
+    rows = [_plain(f"w{i}") for i in range(waiting)]
+    hand = ([_plain(f"t{i}", _by_hand=True, _text_note=main._TEXT_BY_HAND_NOTE) for i in range(with_note)]
+            + [_plain(f"p{i}", _page_not_ad=ad_page.WHY_LIST, _hand_note=LIST_NOTE, _page_text="Page text.")
+               for i in range(plain)])
+    state = {"text_retry": {"waiting": [j["id"] for j in rows]}, "seen": {}, "all_jobs": rows + hand,
+             "held_over": [j["id"] for j in hand[notifier._BY_HAND_MAX:]], "by_hand": hand,
+             "retry_reads": {"body_retry_jobs.json": raw}}
+    main._body_retry_rows_update(state, {j["id"] for j in rows} | set(old))
+    return [i[0] for i in json.loads(store["body_retry_jobs.json"])]
+
+
+class TestTheCapOfTheKeptRows:
+    def test_rows_that_wait_for_a_place_in_the_list_push_no_older_row_out(self, store, capsys):
+        kinds = _cap(store, waiting=200, with_note=0, plain=100, carried=50)
+        assert (kinds.count("w"), kinds.count("o"), kinds.count("p")) == (200, 50, 50)
+        assert ("35 rows without text past the 300 kept: they keep their count only (35 of them wait for a place "
+                "in the list to check by hand: they stay unseen and come back when their source lists them again)"
+                in capsys.readouterr().out)
+
+    def test_they_come_after_the_older_rows_in_the_file(self, store):
+        kinds = _cap(store, waiting=2, with_note=16, plain=2, carried=2)
+        assert "".join(kinds) == "ww" + "t" + "oo" + "pp"          # 18 by hand: the last 1 + 2 of them wait
+        kept = json.loads(store["body_retry_jobs.json"])
+        assert kept["p1"]["_page_not_ad"] == ad_page.WHY_LIST and kept["p1"]["_page_text"] == "Page text."
+
+    def test_with_the_memory_off_as_on_10_december(self, store, monkeypatch):
+        monkeypatch.setenv("JOBHUNTER_BY_HAND_MEMORY", "off")
+        kinds = _cap(store, waiting=200, with_note=0, plain=100, carried=50)
+        assert (kinds.count("w"), kinds.count("o"), kinds.count("p")) == (200, 50, 0)
