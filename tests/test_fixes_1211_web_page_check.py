@@ -482,6 +482,49 @@ class TestAnAdThatCarriesAListOfTitles:
         assert (text, why) == ("", ad_page.WHY_LIST)
 
 
+# Real ads that did not read as an ad (found in the final check of 11 December: 21 of 1,191 saved real ads).
+INSTITUTE_TITLE = "Studentische Hilfskraft Messdatenauswertung (m/w/d)"
+INSTITUTE_AD = _html(
+    f"{INSTITUTE_TITLE} | Beispiel-Institut",
+    f"<main><h1>{INSTITUTE_TITLE}</h1><p>Das Beispiel-Institut für Werkstoffe forscht an Schichten für Werkzeuge "
+    "und Medizintechnik. In unserer Gruppe Prüftechnik verbinden wir Experimente mit Datenanalyse.</p>"
+    "<h3>Hier sorgst Du für Veränderung</h3><ul><li>Auswertung von Messreihen in Python</li>"
+    "<li>Pflege einer kleinen Datenbank für Versuchsergebnisse</li><li>Recherche zu Prüfverfahren</li></ul>"
+    "<h3>Hiermit bringst Du Dich ein</h3><ul><li>Laufendes Studium der Informatik, Physik oder Werkstofftechnik</li>"
+    "<li>Sorgfältige und selbstständige Arbeitsweise</li></ul><h3>Was wir für Dich bereithalten</h3>"
+    "<ul><li>Flexible Arbeitszeiten von 10 bis 19 Stunden pro Woche</li><li>Ein offenes und kollegiales Team</li>"
+    "</ul></main>")
+
+
+class TestMoreShapesOfAnAd:
+    @pytest.mark.parametrize("heading", [
+        "Das erwartet Sie", "Was Sie bei uns tun", "**Das ist die Aufgabe**", "Tasks", "What you’ll bring",
+        "What you'll need", "Über die Rolle", "Welche Voraussetzungen musst du erfüllen?", "Ihr konkretes Arbeitsgebiet",
+        "Hier sorgen Sie für Veränderung", "Hiermit bringst Du Dich ein", "Was wir für Sie bereithalten",
+        "Dafür brauchen wir Sie", "Das zeichnet dich aus", "Das lernst du bei uns"])
+    def test_a_heading_of_these_shapes_marks_an_ad(self, heading):
+        assert ad_page.reads_as_ad(f"Ein Absatz über die Firma und ihre Kunden.\n{heading}\nEin Punkt der Liste.")
+
+    def test_only_on_a_heading_line(self):
+        assert not ad_page.reads_as_ad("Das erwartet Sie bei unserem Sommerfest im Park: Musik, Essen und viele "
+                                       "Gespräche mit den Nachbarn aus dem Viertel.")
+        assert not ad_page.reads_as_ad("Why join the Exempla team?\nUnlocking potential. Shaping the future.")
+
+    def test_you_ll_counts_as_you_will(self):
+        assert ad_page.reads_as_ad("Interns join real projects here.\nYou’ll own one feature from the first week, "
+                                   "with experience gained on the way.")
+        assert not ad_page.reads_as_ad("You'll build pipelines. You will test them.")      # one phrase, twice
+
+    def test_an_application_deadline_is_an_ad_phrase(self):
+        assert ad_page.reads_as_ad("Die Rahmenbedingungen:\nBeginn im Januar, sechs Monate\n"
+                                   "Bewerbungsfrist: 21. Januar 2027\nBitte schicke deine Bewerbung per Post.")
+
+    def test_an_institute_ad_with_these_headings_is_scored(self, monkeypatch):
+        monkeypatch.setattr(scrapers, "_guarded_get", Site({URL_LAB: INSTITUTE_AD}).get)
+        (text, why), facts, page = _judge(URL_LAB, INSTITUTE_TITLE)
+        assert why == "" and text == page and "Hiermit bringst Du Dich ein" in text
+
+
 # -- 2. The pages of 10 and 11 December ------------------------------------------------------------
 class TestThePagesOf10And11December:
     @pytest.mark.parametrize("url,title,why", [

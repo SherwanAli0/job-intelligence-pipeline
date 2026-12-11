@@ -305,12 +305,18 @@ def _title_mark(line: str) -> bool:
 _OWN_SECTIONS = (
     ("tasks", re.compile(
         r"\b(?:aufgaben|aufgabengebiet|tatigkeiten|tasks|responsibilities|duties|what you will do"
-        r"|das erwartet dich|was dich erwartet|deine rolle|ihre rolle|your role|about the role)\b")),
+        r"|das erwartet dich|was dich erwartet|deine rolle|ihre rolle|your role|about the role"
+        r"|(?:deine|ihre|die) aufgabe|das erwartet sie|was sie erwartet|was sie bei uns tun|was du bei uns tust"
+        r"|uber die rolle|das lernst du bei uns|das lernen sie bei uns|hier sorgst du fur veranderung"
+        r"|hier sorgen sie fur veranderung)\b")),
     ("profile", re.compile(
         r"\b(?:profil|profile|was du mitbringst|was sie mitbringen|das bringst du mit|das bringen sie mit"
         r"|anforderungen|qualifikation|qualifikationen|requirements|qualifications|what you bring|who you are"
-        r"|about you|what we are looking for)\b")),
-    ("offer", re.compile(r"\b(?:wir bieten|das bieten wir|we offer|what we offer|benefits)\b")),
+        r"|about you|what we are looking for|what you will bring|hiermit bringst du dich ein"
+        r"|hiermit bringen sie sich ein|dafur brauchen wir (?:dich|sie)|das zeichnet (?:dich|sie) aus"
+        r"|das uberzeugt uns)\b")),
+    ("offer", re.compile(r"\b(?:wir bieten|das bieten wir|we offer|what we offer|benefits"
+                         r"|was wir fur dich bereithalten|was wir fur sie bereithalten)\b")),
 )
 _OWN_SECTION_WORDS = 6          # a heading line of the ad's own sections has at most this many words
 _ACCOUNT_LINE = re.compile(r"(?:mein|meine|my)\b")
@@ -366,14 +372,32 @@ _SECTION_WORD = re.compile(
     r"\b(?:aufgaben|aufgabengebiet|tatigkeiten|anforderungen|qualifikation|qualifikationen|profil"
     r"|responsibilities|requirements|qualifications|duties|benefits|wir bieten|we offer|deine rolle|ihre rolle"
     r"|your role|about you)\b")
+# Headings that mark a section only on a heading line (2026-12-11): 21 of
+# 1,191 saved real ads did not read as an ad, among them headings in the
+# Sie form ("Das erwartet Sie"), "Das ist die Aufgabe", "Tasks", "What
+# you'll bring", "Über die Rolle", "Voraussetzungen" and the headings of the
+# Fraunhofer ads ("Hier sorgst Du für Veränderung", "Hiermit bringst Du Dich
+# ein", "Was wir für Dich bereithalten"). "Why join" stays out: it is the
+# site header of a career portal read on 10 December, not the ad.
+_SECTION_HEADING = re.compile(
+    r"\b(?:tasks|(?:deine|ihre|die) aufgabe|das erwartet sie|was sie erwartet|was sie bei uns tun"
+    r"|was du bei uns tust|what you will bring|what you will need|uber die rolle|voraussetzungen|arbeitsgebiet"
+    r"|das lernst du bei uns|das lernen sie bei uns|hier sorgst du fur veranderung|hier sorgen sie fur veranderung"
+    r"|hiermit bringst du dich ein|hiermit bringen sie sich ein|was wir fur dich bereithalten"
+    r"|was wir fur sie bereithalten|dafur brauchen wir (?:dich|sie)|das zeichnet (?:dich|sie) aus"
+    r"|das uberzeugt uns)\b")
 _AD_PHRASE = re.compile(
     r"\b(wir suchen|we are looking for|you will|du wirst|sie werden|bewirb dich|jetzt bewerben|apply now|apply"
     r"|bewerbung|kenntnisse|experience|erfahrung|studium|student|enrolled|eingeschrieben|skills|you have|du hast"
-    r"|sie haben)\b")
+    r"|sie haben|bewerbungsfrist|bewerbungsschluss)\b")
+# "you'll" and "we're" are read as "you will" and "we are" (2026-12-11):
+# the apostrophe became a space, and "you ll" was no ad phrase.
+_CONTRACTED = re.compile(r"\b(you|we|they) (ll|re)\b")
 
 
 def _plain(text: str) -> str:
-    return " ".join(re.sub(r"[^a-z0-9]+", " ", text).split())
+    plain = " ".join(re.sub(r"[^a-z0-9]+", " ", text).split())
+    return _CONTRACTED.sub(lambda m: m.group(1) + (" will" if m.group(2) == "ll" else " are"), plain)
 
 
 def reads_as_ad(text: str) -> bool:
@@ -385,7 +409,8 @@ def reads_as_ad(text: str) -> bool:
         return True
     for line in folded.split("\n"):
         line = _plain(line)
-        if line and (_SECTION_WORD.match(line) or (len(line) <= HEADING_LINE and _SECTION_WORD.search(line))):
+        if line and (_SECTION_WORD.match(line) or (len(line) <= HEADING_LINE and (
+                _SECTION_WORD.search(line) or _SECTION_HEADING.search(line)))):
             return True
     return len({m.group(1) for m in _AD_PHRASE.finditer(flat)}) >= 2
 
