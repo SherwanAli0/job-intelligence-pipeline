@@ -102,6 +102,19 @@ _PAIRS = {
     ("working", "student"): "werkstudent", ("working", "students"): "werkstudent",
     ("student", "assistant"): "werkstudent", ("student", "job"): "werkstudent",
     ("entry", "level"): "junior",
+    # 2026-12-11: "Werkstudent BI" and "Working Student Business Intelligence",
+    # "Working Student QA" and "Quality Assurance" missed each other.
+    ("business", "intelligence"): "bi", ("quality", "assurance"): "qa",
+}
+# German compounds read as their two words (2026-12-11): "Werkstudent
+# Datenanalyse" missed "Working Student Data Analysis", "Softwareentwicklung"
+# missed "Software Development".
+_COMPOUNDS = {
+    "datenanalyse": ("daten", "analyse"), "datenanalysen": ("daten", "analyse"),
+    "datenanalyst": ("daten", "analyst"), "datenanalytik": ("daten", "analytik"),
+    "softwareentwicklung": ("software", "entwicklung"), "softwareentwickler": ("software", "entwickler"),
+    "softwareentwicklerin": ("software", "entwickler"),
+    "webentwicklung": ("web", "entwicklung"), "webentwickler": ("web", "entwickler"),
 }
 # A short list of words that stand for each other.
 _SYNONYMS = {
@@ -110,8 +123,19 @@ _SYNONYMS = {
     "analyse": ("analyse", "analytics", "analysis"), "analytics": ("analytics", "analyse", "analysis"),
     "analysis": ("analysis", "analyse", "analytics"),
     "statistik": ("statistik", "statistics"), "statistics": ("statistics", "statistik"),
+    # 2026-12-11: "Praktikant*in KI-Entwicklung" missed "Intern AI Development",
+    # "Werkstudent Qualitätssicherung" missed "Working Student QA".
+    "entwicklung": ("entwicklung", "development", "engineering"), "development": ("development", "entwicklung"),
+    "engineering": ("engineering", "entwicklung"),
+    "entwickler": ("entwickler", "developer", "engineer"), "developer": ("developer", "entwickler"),
+    "engineer": ("engineer", "entwickler"),
+    "qa": ("qa", "qualitatssicherung"), "qualitatssicherung": ("qualitatssicherung", "qa"),
 }
 # Role words are reduced to their kind; titles of different kinds never match.
+# A senior title (senior, lead, head, principal) is its own kind and meets
+# only another senior title, never a junior, student or plain one
+# (2026-12-11: "Junior Data Analyst" met "Senior Data Analyst").
+SENIOR = "senior"
 _KINDS = {}
 for _w in ("werkstudent werkstudentin werkstudenten werkstudierende werkstudierender studentische studentischer "
            "studentin student students studierende hilfskraft hilfskrafte shk whk hiwi studentenjob").split():
@@ -125,6 +149,8 @@ for _w in ("thesis abschlussarbeit abschlussarbeiten masterarbeit bachelorarbeit
 for _w in ("junior trainee graduate einsteiger berufseinsteiger berufseinsteigerin absolvent absolventin absolventen "
            "berufseinstieg direkteinstieg").split():
     _KINDS[_w] = "junior"
+for _w in ("senior", "sr", "lead", "head", "principal"):
+    _KINDS[_w] = SENIOR
 _STOP = set("""
 in im am an auf aus bei beim fur mit von vom zu zum zur und oder der die das den dem des ein eine einer eines einem
 einen als ab sofort nach uber unter sowie bzw the of for at on to with by from as de la le et en or and
@@ -155,8 +181,9 @@ def _unmarked(text: str, codes: bool) -> str:
 
 def _tokens(text: str, codes: bool = True) -> list[str]:
     """The folded words of a text, gender marks dropped (and code brackets,
-    with `codes`), word pairs joined."""
-    raw = re.findall(r"[a-z0-9]+", _fold(_unmarked(text, codes)))
+    with `codes`), known compounds split, word pairs joined."""
+    raw = [part for word in re.findall(r"[a-z0-9]+", _fold(_unmarked(text, codes)))
+           for part in _COMPOUNDS.get(word, (word,))]
     out, i = [], 0
     while i < len(raw):
         joined = _PAIRS.get(tuple(raw[i:i + 2]))
@@ -168,7 +195,8 @@ def _tokens(text: str, codes: bool = True) -> list[str]:
 def title_tokens(title: str) -> tuple[list[str], set]:
     """(content words, role kinds) of a job title: folded, umlauts met both
     ways, gender marks and code brackets dropped, role words reduced to their
-    kind (student job, internship, thesis, junior), stop words left out."""
+    kind (student job, internship, thesis, junior, senior), stop words left
+    out."""
     words, kinds = [], set()
     for t in _tokens(title, codes=True):
         kind = _KINDS.get(t)
@@ -204,12 +232,19 @@ def _found(word: str, bag: set) -> bool:
 
 def _matches(words: list, kinds: set, candidate: str, text: bool = False) -> bool:
     tokens = _tokens(candidate, codes=not text)
+    other = {_KINDS[t] for t in tokens if t in _KINDS}
     if not text:
-        other = {_KINDS[t] for t in tokens if t in _KINDS}
-        if kinds and other and not kinds & other:
+        if (SENIOR in kinds) != (SENIOR in other):
+            return False                                   # a senior job is no junior, student or plain job
+        role, role_other = kinds - {SENIOR}, other - {SENIOR}
+        if role and role_other and not role & role_other:
             return False                                   # a student job is no internship
     if not words:
-        return True
+        # A title of role words only ("Werkstudent (m/w/d)") names a page
+        # only where its role is named too: before 2026-12-11 it met any
+        # heading ("Karriere bei uns", "Offene Stellen"), and a title of no
+        # words at all met everything.
+        return bool(kinds & other)
     bag = set(tokens)
     found = sum(1 for w in words if _found(w, bag))
     need = len(words) if len(words) <= 2 else -(-2 * len(words) // 3)
@@ -220,8 +255,9 @@ def title_matches(reported: str, candidate: str, text: bool = False) -> bool:
     """Does `candidate` (a heading, a JobPosting's title, a line, or with
     `text` running text) name the job of the title `reported`? All its
     content words when it has one or two, else at least two thirds, in any
-    order. Titles of different role kinds never match; running text is not
-    asked for a kind."""
+    order; a title of role words only needs its role named. Titles of
+    different role kinds never match, nor a senior title and one that is
+    not; running text is not asked for a kind."""
     words, kinds = title_tokens(reported)
     return _matches(words, kinds, candidate, text)
 

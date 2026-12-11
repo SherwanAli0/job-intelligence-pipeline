@@ -340,6 +340,39 @@ class TestTheTitle:
         text = "Als Praktikant unterstützt du unser Team bei Data Science Projekten."
         assert ad_page.title_matches("Werkstudent Data Science", text, text=True)
 
+    # Edge cases found in the final check of 11 December.
+    def test_a_title_of_role_words_only_needs_its_role_named(self):
+        assert ad_page.title_matches("Werkstudent (m/w/d)", "Werkstudent Einkauf (m/w/d)")
+        assert not ad_page.title_matches("Werkstudent (m/w/d)", "Karriere bei uns")
+        assert not ad_page.title_matches("Werkstudent (m/w/d)", "Offene Stellen")
+        assert not ad_page.title_matches("Praktikum", "Jobs & Karriere")
+        assert not ad_page.title_matches("Intern", "Internal Audit Manager")
+        assert not ad_page.title_matches("", "Irgendeine Überschrift")
+        assert not ad_page.title_matches("Werkstudent (m/w/d)", "Startseite Kontakt Impressum", text=True)
+        assert ad_page.title_matches("Werkstudent (m/w/d)", "Als Werkstudent unterstützt du das Team.", text=True)
+
+    def test_a_senior_title_meets_only_a_senior_title(self):
+        assert not ad_page.title_matches("Junior Data Analyst", "Senior Data Analyst")
+        assert not ad_page.title_matches("Data Analyst", "Senior Data Analyst (m/w/d)")
+        assert not ad_page.title_matches("Werkstudent Data Engineering", "Lead Data Engineer (m/w/d)")
+        assert not ad_page.title_matches("Senior Data Engineer", "Werkstudent Data Engineering")
+        assert ad_page.title_matches("Senior Data Engineer (m/w/d)", "Data Engineer - Senior")
+        assert ad_page.title_matches("Junior Data Analyst", "Data Analyst (Junior)")
+        assert ad_page.title_matches("Data Analyst", "Du arbeitest mit Senior Data Analysts zusammen.", text=True)
+
+    def test_abbreviations_compounds_and_their_translations(self):
+        assert ad_page.title_matches("Werkstudent BI", "Werkstudent Business Intelligence (m/w/d)")
+        assert ad_page.title_matches("Working Student Business Intelligence", "Werkstudent BI")
+        assert ad_page.title_matches("Working Student QA", "Werkstudent Qualitätssicherung")
+        assert ad_page.title_matches("Werkstudent Quality Assurance", "Working Student QA")
+        assert ad_page.title_matches("Praktikant*in KI-Entwicklung", "Intern AI Development")
+        assert ad_page.title_matches("Werkstudent Datenanalyse", "Working Student Data Analysis")
+        assert ad_page.title_matches("Werkstudent Datenanalyse", "Working Student Data Analytics (f/m/d)")
+        assert ad_page.title_matches("Werkstudent Softwareentwicklung", "Working Student Software Development")
+        assert ad_page.title_matches("Working Student Software Engineering", "Werkstudent:in Softwareentwicklung")
+        assert not ad_page.title_matches("Werkstudent Datenanalyse", "Werkstudent Datenschutz")
+        assert not ad_page.title_matches("Werkstudent Softwareentwicklung", "Werkstudent Hardware Development")
+
 
 class TestListsAndAds:
     def test_a_real_ad_in_gender_fair_language_is_no_list(self):
@@ -347,6 +380,13 @@ class TestListsAndAds:
                           "Austausch mit unseren Kund:innen", "Mitarbeiterrabatte und Jobticket",
                           "Unsere Entwicklerteams arbeiten agil", "Deine Aufgaben"])
         assert not ad_page.reads_as_list(text, "Werkstudent Data Science (m/w/d)")
+
+    def test_the_stricter_titles_count_more_list_lines(self):
+        # A title of role words only met every line before 11 December, and a plain title met senior ones.
+        others = "\n".join(["Sachbearbeiter Einkauf (m/w/d)", "Lagerist (m/w/d)", "Fahrer im Nahverkehr (m/w/d)"])
+        assert ad_page.reads_as_list(others, "Werkstudent (m/w/d)")
+        seniors = "\n".join(["Senior Data Analyst (m/w/d)", "Lead Data Analyst (m/w/d)", "Head of Data Analytics (m/w/d)"])
+        assert ad_page.reads_as_list(seniors, "Data Analyst")
 
     def test_a_section_word_inside_a_sentence_is_no_section(self):
         assert not ad_page.reads_as_ad("Praxisnahe KI-Lösungen für konkrete Aufgaben und digitale Anwendungen.")
