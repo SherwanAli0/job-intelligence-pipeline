@@ -2346,9 +2346,13 @@ def _fill_missing_bodies_inner(jobs: list[dict]) -> list[str]:
     def _words(j):
         return len(re.findall(r"[a-zäöüß]+", (j.get("description") or "").lower()))
 
+    # A web-search or Brave row whose page is not the ad keeps its snippet: its
+    # page was read minutes before and is not asked again, in this run or a later
+    # one (2026-12-11, follow-up: _page_not_ad).
     need = [j for j in jobs
             if (j.get("_stub") or _words(j) < _BODY_MIN_WORDS)
-            and (j.get("url") or "").startswith("http")]
+            and (j.get("url") or "").startswith("http")
+            and not _page_not_ad(j)]
     # A catch-up day re-reads weeks of employer boards at once; the normal
     # cap would leave most of that backlog unread.
     from config import is_catchup
@@ -3936,18 +3940,59 @@ def _web_text_too_short(j: dict) -> bool:
             and len((j.get("description") or "").strip()) < limit)
 
 
+# A web-search or Brave row whose page is not the ad (2026-12-11, follow-up). The
+# page check (ad_page.verdict) gives it no ad text: its page is a list of jobs, a
+# menu or home page, another job's page or too little text, or (web search) it was
+# not read in the run's time. Such a row was marked as known by title only
+# (_by_hand) where it was made, so it skipped every filter that reads the text: a
+# German snippet demanding "verhandlungssichere Deutschkenntnisse", a Senior Data
+# Engineer and a row demanding five years would all have been listed by hand (in
+# nine runs of 30 November to 4 December the English filter dropped 44 Brave rows
+# and the experience filter 5, against 19 scored). Now the row carries the reason
+# (_page_not_ad) and its note (_hand_note) and takes every check on its snippet or
+# summary, with two differences: no step asks its page again
+# (_fill_missing_bodies_inner leaves it out, so no later run retries it either),
+# and the English filter keeps a snippet too short to judge but drops one that
+# demands German above the candidate's level, as these rows never meet the
+# scorer's German check (_page_not_ad_english). The rows that pass every check go
+# to the list to check by hand below, after all of them, whatever the length of
+# their text, as short web-search rows did on 10 December: a summary is never
+# scored as the ad. JOBHUNTER_WEB_AD_CHECK=off switches the page check off; no row
+# has the mark then.
+def _page_check_on() -> bool:
+    import ad_page
+    return ad_page.check_on()
+
+
+def _page_not_ad(j: dict) -> bool:
+    """A web-search or Brave row whose page is not the ad (see above)."""
+    return bool(j.get("_page_not_ad")) and _page_check_on()
+
+
 def _web_rows_by_hand(jobs: list[dict], by_hand: list[dict]) -> tuple[list[dict], list[dict]]:
     """Move the web-search rows with too little text to judge from `jobs` to
-    the end of `by_hand`. Returns (jobs, by_hand)."""
-    short = [j for j in jobs if _web_text_too_short(j)]
-    if not short:
+    the end of `by_hand`, and since 2026-12-11 every web-search or Brave row
+    whose page is not the ad (_page_not_ad, see above), whatever the length of
+    its text. Returns (jobs, by_hand)."""
+    not_ad = [j for j in jobs if _page_not_ad(j)]
+    short = [j for j in jobs if not _page_not_ad(j) and _web_text_too_short(j)]
+    if not not_ad and not short:
         return jobs, by_hand
-    print(f"[By hand] {len(short)} web-search rows have under {_web_min_chars()} characters of text: "
-          "listed by title, not scored")
-    for j in short[:5]:
-        print(f"  - {j.get('title', '')[:90]} ({len((j.get('description') or '').strip())} characters)")
-    moved = {id(j) for j in short}
-    return [j for j in jobs if id(j) not in moved], list(by_hand) + short
+    if not_ad:
+        from collections import Counter
+        whys = Counter(str(j.get("_page_not_ad")) for j in not_ad)
+        print(f"[By hand] {len(not_ad)} web-search or Brave rows whose page is not the ad passed every check on "
+              "their snippet: listed by title with the reason, not scored ("
+              + ", ".join(f"{n} {why}" for why, n in whys.most_common()) + ")")
+        for j in not_ad[:5]:
+            print(f"  - {j.get('title', '')[:90]} @ {j.get('company', '')} ({j.get('_page_not_ad')})")
+    if short:
+        print(f"[By hand] {len(short)} web-search rows have under {_web_min_chars()} characters of text: "
+              "listed by title, not scored")
+        for j in short[:5]:
+            print(f"  - {j.get('title', '')[:90]} ({len((j.get('description') or '').strip())} characters)")
+    moved = {id(j) for j in not_ad + short}
+    return [j for j in jobs if id(j) not in moved], list(by_hand) + [j for j in jobs if id(j) in moved]
 
 
 def _job_form(j: dict) -> str:
@@ -5493,6 +5538,24 @@ def _write_audit() -> None:
         print(f"  [Audit] could not write the audit file: {type(e).__name__}")
 
 
+def _page_not_ad_english(j: dict) -> bool:
+    """The English filter for a row whose page is not the ad (see _web_rows_by_hand):
+    its snippet or summary is judged as any text, except that one demanding German
+    above the candidate's level is dropped (the scorer's German check, which these
+    rows never meet) and one too short to judge is kept for the list to check by hand."""
+    body = j.get("description") or ""
+    if _requires_fluent_german(body.lower(), body):
+        try:
+            demand = _german_demand_words(body.lower())
+        except Exception:
+            demand = ""
+        j["_drop_note"] = f"{demand or 'German above the candidate level demanded'} (snippet; its page is not the ad)"
+        return False
+    if len(re.findall(r"[a-zäöüß]+", body.lower())) < _BODY_MIN_WORDS:
+        return True
+    return _is_english_friendly(j)
+
+
 def _by_hand_kept(rows: list[dict]) -> list[dict]:
     """The checks a title and a place can pass, for rows known by nothing
     else: tech work in the title, a place in Germany, and inside the focus
@@ -5709,6 +5772,9 @@ def node_filter(state: dict) -> dict:
     # again is what the site refused, and every check after this one reads
     # the ad text. They go to the digest as a list to check by hand, without
     # a score, once they have passed what a title and a place can pass.
+    # A web-search or Brave row whose page is not the ad stays (2026-12-11,
+    # _page_not_ad): it takes the checks below on its snippet, and the text
+    # fetch leaves it out.
     by_hand = [j for j in new_jobs if j.get("_by_hand")]
     new_jobs = [j for j in new_jobs if not j.get("_by_hand")]
     body_unresolved = _fill_missing_bodies(new_jobs)
@@ -5776,13 +5842,17 @@ def node_filter(state: dict) -> dict:
         print(f"[Body retry] {len(text_retry['waiting']) - ended_now} rows without their ad text "
               + ("wait for it: " if waits else "passed every check before the English filter: ")
               + "kept for the next runs")
-    new_jobs = _apply_filter(new_jobs, _is_english_friendly,
+    # A row whose page is not the ad: its snippet, except that one too short to judge
+    # stays and one demanding German above the candidate's level goes (2026-12-11,
+    # _page_not_ad_english).
+    new_jobs = _apply_filter(new_jobs, lambda j: _page_not_ad_english(j) if _page_not_ad(j) else _is_english_friendly(j),
                              "English filter (ad must read as English)")
     new_jobs = _apply_filter(new_jobs, _no_experience_overload, "ExperienceFilter (>=2 years)")
     new_jobs = _apply_filter(new_jobs, _not_fulltime_senior, "Senior-title filter")
     new_jobs = _apply_filter(new_jobs, _no_masters_required, "MastersFilter")
     # Web-search rows with too little text to judge are listed by hand after
-    # every check, not scored (2026-12-01, _web_rows_by_hand).
+    # every check, not scored (2026-12-01, _web_rows_by_hand), and since
+    # 2026-12-11 every web-search or Brave row whose page is not the ad.
     new_jobs, by_hand = _web_rows_by_hand(new_jobs, by_hand)
     if memory:
         # The rows that waited for this email first, then those whose ad text could

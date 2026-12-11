@@ -1,0 +1,215 @@
+"""Rows whose page is not the ad, LinkedIn cards without their text, and the rows that wait for a place in
+the list to check by hand (follow-up of 11 December 2026).
+
+1. A web-search or Brave row whose page is not the ad (a list of jobs, a menu or home page, another job's
+   page, too little text, or not read in the run's time) carries its reason (`_page_not_ad`) and its note,
+   not the mark of a row known by title only (`_by_hand`). It takes every check on its snippet or summary
+   (the English, experience, senior-title and master's filters and the rest), no step asks its page again,
+   and the rows that pass go to the list to check by hand after every check, with their note, as short
+   web-search rows did on 10 December. A snippet too short to judge is not dropped for that; one that
+   demands German above the candidate's level is, as these rows never meet the scorer's German check.
+2. With the switch off (JOBHUNTER_WEB_AD_CHECK) everything is as on 10 December.
+
+No test asks the model or a site: the real graph runs over storage in memory (the world of
+test_fixes_1209_text_fetch), the model is a fake, and every page answers from a script. Employers, titles,
+pages and addresses are invented.
+"""
+import json
+import time
+from datetime import datetime, timezone
+
+import pytest
+
+import ad_page
+import main
+import scrapers
+import web_search
+from test_fixes_1204_web_search import _posting
+from test_fixes_1209_text_fetch import _Resp
+from test_fixes_1209_text_fetch import _offline  # noqa: F401  (autouse: no connection out, a fresh run)
+from test_fixes_1209_text_fetch import world  # noqa: F401  (the whole run over storage in memory)
+
+SWITCHES = ("JOBHUNTER_WEB_AD_CHECK", "JOBHUNTER_PAGE_CHARSET", "JOBHUNTER_FORM_WAITS_FOR_TEXT",
+            "JOBHUNTER_BY_HAND_MEMORY", "JOBHUNTER_LINKEDIN_HANDOVER", "JOBHUNTER_PLACE_REMARK")
+BRAVE_API = "https://api.search.brave.com/res/v1/web/search"
+LIST_NOTE = ad_page.hand_note(ad_page.WHY_LIST)
+
+
+@pytest.fixture(autouse=True)
+def _defaults(monkeypatch, tmp_path):
+    """Every switch at its default; the retry files in a temporary folder."""
+    for name in SWITCHES:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(main, "_BODY_RETRY_FILE", tmp_path / "body_retry.json")
+    monkeypatch.setattr(main, "_SCORE_RETRY_FILE", tmp_path / "score_retry.json")
+
+
+# -- pages and rows -----------------------------------------------------------------------------------------
+# A real ad that ends with a block of similar jobs inside its <main>: the page check of 11 December reads it
+# as a list of jobs. The ad says the work is remote within Germany; the search snippet names Berlin only.
+WS_TITLE = "Working Student Data Science (m/f/d)"
+WS_URL = "https://karriere.beispiel-daten.de/jobs/working-student-data-science"
+_SIMILAR = ["Working Student Marketing", "Working Student Sales", "Intern Controlling", "Working Student HR"]
+WS_PAGE = (f"<html><head><title>{WS_TITLE} | Beispiel Daten GmbH</title></head><body><main><h1>{WS_TITLE}</h1>"
+           "<h2>Your tasks</h2><ul><li>You support our data team with analyses in Python and SQL</li>"
+           "<li>You build dashboards for our product teams and prepare data sets for experiments</li></ul>"
+           "<h2>Your profile</h2><ul><li>You are enrolled in computer science, statistics or a similar programme</li>"
+           "<li>You have first experience with Python and pandas; English is our working language</li></ul>"
+           "<h2>What we offer</h2><p>This position is 100% remote within Germany. Flexible hours, 16 to 20 hours a "
+           "week, and a friendly team that works together online every day.</p>"
+           "<section><h3>Similar jobs</h3>"
+           + "".join(f'<a href="/jobs/{i}"><p>{t} (m/f/d)</p></a>' for i, t in enumerate(_SIMILAR))
+           + "</section></main></body></html>")
+WS_SNIPPET = "Beispiel Daten GmbH is looking for a Working Student Data Science in Berlin. Python, SQL and dashboards."
+
+# A plain list of jobs: forty short lines with a gender mark and no part of an ad.
+LIST_PAGE = ("<html><head><title>Karriere | Beispiel</title></head><body><main>"
+             + "".join(f"<p>Sachbearbeiter Abteilung {i} (m/w/d)</p>" for i in range(40)) + "</main></body></html>")
+
+
+def _result(url, title, snippet):
+    return {"url": url, "title": title, "description": snippet}
+
+
+def _brave(monkeypatch, results, pages):
+    """The rows scrape_brave_search makes of `results`, each link answered with its page from `pages`;
+    the world's own pages are put back afterwards. Returns (rows by link, links asked)."""
+    asked = []
+
+    def get(url, **kw):
+        asked.append(url)
+        if url.startswith(BRAVE_API):
+            return _Resp(200, "{}", data={"web": {"results": list(results)}})
+        return _Resp(200, pages[url]) if url in pages else _Resp(404, "")
+    before = scrapers._guarded_get
+    monkeypatch.setenv("BRAVE_API_KEY", "test-key")
+    monkeypatch.setattr(scrapers, "_brave_query_slice", lambda: ["werkstudent data"])
+    monkeypatch.setattr(scrapers, "_guarded_get", get)
+    try:
+        rows = scrapers.scrape_brave_search()
+    finally:
+        monkeypatch.setattr(scrapers, "_guarded_get", before)
+    return {r["url"]: r for r in rows}, asked
+
+
+def _web_row(monkeypatch, posting, page):
+    """The row web_search._row makes of one reported posting whose page is `page`."""
+    def get(url, **kw):
+        return _Resp(200, page) if url == posting["url"] else _Resp(404, "")
+    before = scrapers._guarded_get
+    monkeypatch.setattr(scrapers, "_guarded_get", get)
+    try:
+        shared = web_search._Shared([])
+        links = {web_search._norm_url(posting["url"]): posting["url"]}
+        return web_search._row(dict(posting), links, shared, datetime.now(timezone.utc), time.monotonic())
+    finally:
+        monkeypatch.setattr(scrapers, "_guarded_get", before)
+
+
+def _read_as_a_list(monkeypatch):
+    """The page check reads every page as a list of jobs, as it read the ad above on 11 December; the
+    text the page reader gave is kept all the same."""
+    monkeypatch.setattr(ad_page, "verdict", lambda reported, page, facts, min_chars=500: ("", ad_page.WHY_LIST))
+
+
+def _audit(world) -> dict:
+    return {r["id"]: r for name, text in sorted(world.store.items()) if name.startswith("audit_")
+            for r in map(json.loads, text.splitlines()) if r.get("stage") == "filter"}
+
+
+# Five results whose links all lead to the list page above: one wanted row and four that the filters
+# reading the text drop on their snippets.
+WANTED = _result("https://karriere.beispiel-energie.de/jobs/werkstudent-data-analytics",
+                 "Working Student Data Analytics (m/f/d) - Beispiel Energie",
+                 "Working student in data analytics in Bonn: Python, SQL and dashboards for our grid team, "
+                 "15 to 20 hours a week, English-speaking team.")
+GERMAN = _result("https://karriere.beispiel-werke.de/jobs/werkstudent-datenanalyse",
+                 "Werkstudent Datenanalyse (m/w/d) - Beispiel Werke Köln",
+                 "Für unser Team in Köln suchen wir einen Werkstudenten für die Datenanalyse. Sie verfügen über "
+                 "verhandlungssichere Deutschkenntnisse in Wort und Schrift und sind eingeschriebener Student der "
+                 "Informatik oder Statistik.")
+SENIOR = _result("https://karriere.beispiel-logistik.de/jobs/senior-data-engineer",
+                 "Senior Data Engineer (m/w/d) Köln - Beispiel Logistik",
+                 "Senior Data Engineer in Köln for our data platform team, Spark and Python.")
+YEARS = _result("https://karriere.beispiel-ai.de/jobs/machine-learning-engineer",
+                "Machine Learning Engineer (m/f/d) - Beispiel AI",
+                "Python, PyTorch and MLOps for our forecasting platform in Bonn. You bring 5+ years of professional "
+                "experience as a machine learning engineer. Professional working proficiency in English.")
+GERMAN_DEMANDED = _result("https://karriere.beispiel-bank.de/jobs/working-student-data",
+                          "Working Student Data Analytics (m/f/d) - Beispiel Bank",
+                          "Working student in data analytics in Bonn. Fluent German (C1) and English are required.")
+FIVE = [WANTED, GERMAN, SENIOR, YEARS, GERMAN_DEMANDED]
+
+
+# -- 1. a row whose page is not the ad ------------------------------------------------------------------------
+class TestARowWhosePageIsNotTheAd:
+    def test_the_brave_row_carries_its_reason_and_note_not_the_mark_of_a_row_known_by_title(
+            self, world, monkeypatch):
+        rows, asked = _brave(monkeypatch, [WANTED], {WANTED["url"]: LIST_PAGE})
+        row = rows[WANTED["url"]]
+        assert "_by_hand" not in row
+        assert row["_page_not_ad"] in (ad_page.WHY_LIST, ad_page.WHY_MENU)
+        assert row["_hand_note"] == ad_page.hand_note(row["_page_not_ad"])
+        assert row["description"] == WANTED["description"]                # the snippet, never the page
+        assert asked == [BRAVE_API, WANTED["url"]]
+
+    def test_it_takes_every_check_on_its_snippet_and_only_a_row_that_passes_is_listed_by_hand(
+            self, world, monkeypatch):
+        rows, _ = _brave(monkeypatch, FIVE, {r["url"]: LIST_PAGE for r in FIVE})
+        mail = world(list(rows.values()))
+        wanted = rows[WANTED["url"]]
+        assert mail["by_hand"] == [wanted["id"]] and mail["jobs"] == []
+        assert world.model.calls == []                                     # a snippet is never scored
+        audit = _audit(world)
+        assert audit[rows[GERMAN["url"]]["id"]]["filter"] == "English filter"
+        assert audit[rows[SENIOR["url"]]["id"]]["filter"] == "Senior-title filter"
+        assert audit[rows[YEARS["url"]]["id"]]["filter"] == "ExperienceFilter"
+        demanded = audit[rows[GERMAN_DEMANDED["url"]]["id"]]
+        assert demanded["filter"] == "English filter" and "German" in demanded["why"]
+        assert ad_page.hand_note(wanted["_page_not_ad"]) in mail["html"]
+
+    def test_no_step_asks_its_page_again_and_no_later_run_retries_it(self, world, monkeypatch):
+        short = _result("https://karriere.beispiel-netz.de/jobs/werkstudent-it", "Werkstudent IT (m/w/d) - Beispiel Netz",
+                        "Werkstudent IT in Bonn.")                          # under 25 words: the body fetch's size
+        rows, _ = _brave(monkeypatch, [WANTED, short], {WANTED["url"]: LIST_PAGE, short["url"]: LIST_PAGE})
+        mail = world(list(rows.values()))
+        assert sorted(mail["by_hand"]) == sorted(r["id"] for r in rows.values())
+        assert world.sites.asked == []                                     # neither the text fetch nor anything
+        assert world.file("body_retry.json") == {} and world.file("body_retry_jobs.json") == {}
+        assert {r["id"] for r in rows.values()} <= set(world.seen())       # listed, so done with
+
+    def test_a_snippet_too_short_to_judge_is_not_dropped_for_that(self, world, monkeypatch):
+        short = _result("https://karriere.beispiel-netz.de/jobs/werkstudent-data", "Werkstudent Data (m/w/d) - Beispiel",
+                        "Werkstudent Data Analytics in Bonn, Python.")
+        rows, _ = _brave(monkeypatch, [short], {short["url"]: LIST_PAGE})
+        mail = world(list(rows.values()))
+        assert mail["by_hand"] == [rows[short["url"]]["id"]]
+        assert "English filter" not in {r["filter"] for r in _audit(world).values()}
+
+    def test_a_web_search_summary_of_500_characters_is_still_not_scored(self, world, monkeypatch):
+        summary = ("Working student in data science at Beispiel Mobilität in Bonn. The team builds forecasting models "
+                   "for passenger numbers with Python, SQL and dashboards, and the student helps with data "
+                   "preparation, model evaluation and reports for the product teams. ") * 3
+        posting = _posting("https://karriere.beispiel-mobil.de/jobs/ws-data-science", title=WS_TITLE,
+                           company="Beispiel Mobilität", location="Bonn", summary=summary)
+        row = _web_row(monkeypatch, posting, LIST_PAGE)
+        assert len(row["description"]) >= 500 and "_by_hand" not in row and row["_page_not_ad"]
+        mail = world([row])
+        assert mail["by_hand"] == [row["id"]] and mail["jobs"] == [] and world.model.calls == []
+
+    def test_a_web_search_row_past_the_time_limit_carries_its_reason(self, monkeypatch):
+        posting = _posting("https://karriere.beispiel-mobil.de/jobs/ws-data", title=WS_TITLE, location="Bonn")
+        shared = web_search._Shared([])
+        links = {web_search._norm_url(posting["url"]): posting["url"]}
+        started = time.monotonic() - web_search.TIME_LIMIT_SECONDS - 5
+        row = web_search._row(dict(posting), links, shared, datetime.now(timezone.utc), started)
+        assert row["_page_not_ad"] == web_search.NOT_READ and row["_hand_note"] == web_search.NOT_READ_NOTE
+        assert "_by_hand" not in row and "_page_text" not in row
+
+    def test_with_the_check_off_brave_keeps_the_longer_text_as_on_10_december(self, world, monkeypatch):
+        monkeypatch.setenv("JOBHUNTER_WEB_AD_CHECK", "off")
+        rows, _ = _brave(monkeypatch, [WANTED], {WANTED["url"]: LIST_PAGE})
+        row = rows[WANTED["url"]]
+        assert not {"_by_hand", "_page_not_ad", "_page_text", "_hand_note"} & set(row)
+        assert row["description"].startswith("Sachbearbeiter Abteilung 0")
+

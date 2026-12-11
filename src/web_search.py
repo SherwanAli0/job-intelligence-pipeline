@@ -28,8 +28,11 @@ model's summary of a search result is never scored as if it were the ad.
 Since 11 December a page gives ad text only when it is the ad (ad_page.verdict:
 not a list of jobs, a search page, a home page or a site's header, and the
 reported title on it); a row listed by hand says why in one sentence
-(_hand_note), and the run counts the reasons (REPORT["by_hand_why"]). The
-rows then take the pipeline's own web-search checks (main._WEB_SEARCH_SOURCES).
+(_hand_note), and the run counts the reasons (REPORT["by_hand_why"]). Such a
+row carries its reason (_page_not_ad), not the mark of a row known by title
+only: it takes every check on its summary and goes to the list at the end
+(main._web_rows_by_hand). The rows then take the pipeline's own web-search
+checks (main._WEB_SEARCH_SOURCES).
 
 Money: a daily cap in US dollars (JOBHUNTER_WEB_SEARCH_DAILY_USD, default 7),
 kept per Berlin date in web_search_budget.json in the state bucket and spread
@@ -963,10 +966,13 @@ def run(now: datetime | None = None) -> list[dict]:
         rows = list(shared.rows)
         REPORT["rows_dropped"] = dict(shared.dropped)
         REPORT["by_hand_why"] = dict(shared.hand_why)
+    # Rows without ad text: a page that is not the ad (_page_not_ad, 2026-12-11) or,
+    # with JOBHUNTER_WEB_AD_CHECK=off, a page under MIN_PAGE_CHARS (_by_hand).
     REPORT.update(searchers=[dict(s) for s in stats], searchers_started=sum(1 for s in stats if s["asked"]),
                   groups=[g for s in stats for g in s["groups"]],
                   stopped="; ".join(odd) if odd else (_SHARE_USED if reasons else ""),
-                  rows_kept=len(rows), rows_by_hand=sum(1 for r in rows if r.get("_by_hand")))
+                  rows_kept=len(rows),
+                  rows_by_hand=sum(1 for r in rows if r.get("_by_hand") or r.get("_page_not_ad")))
     print(f"{tag} {REPORT['searchers_started']} searchers, {REPORT['requests']} requests, {REPORT['searches']} "
           f"searches, {len(rows)} rows kept ({REPORT['rows_by_hand']} by hand{_why_counts(REPORT['by_hand_why'])}), "
           f"dropped: {REPORT['rows_dropped'] or 'none'}; ${REPORT['cost_run_usd']:.2f} this run, "
@@ -1039,11 +1045,17 @@ def _row(posting, links: dict, shared: _Shared, now: datetime, started: float):
     row = scrapers.job(title=title, company=_clip(posting["company"], 120) or _company_from_host(url),
                        location=location, url=url, source=SOURCE, description=text,
                        posted_at=_posted(posting["posted"], now))
-    if by_hand:
-        row["_by_hand"] = True
-        if why:
-            row["_hand_note"] = NOT_READ_NOTE if why == NOT_READ else ad_page.hand_note(why)
-            shared.by_hand(why)
+    if by_hand and why:
+        # 2026-12-11 (follow-up): a row whose page is not the ad is no row
+        # known by title only. It carries the reason (_page_not_ad) and its
+        # note, takes the pipeline's checks on its summary, and goes to the
+        # list to check by hand after all of them (main._web_rows_by_hand); its
+        # page is not asked again.
+        row["_page_not_ad"] = why
+        row["_hand_note"] = NOT_READ_NOTE if why == NOT_READ else ad_page.hand_note(why)
+        shared.by_hand(why)
+    elif by_hand:
+        row["_by_hand"] = True                  # JOBHUNTER_WEB_AD_CHECK=off: the 500-character rule
     return row
 
 

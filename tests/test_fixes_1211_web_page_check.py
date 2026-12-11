@@ -569,12 +569,16 @@ AD_POSTING = _posting(URL_LAB, title=LAB_TITLE, company="Beispiel Versicherung",
 
 
 class TestWebSearchRows:
+    # Follow-up of 11 December: a row whose page is not the ad carries its reason (_page_not_ad), not _by_hand,
+    # which took it past the English, experience, senior-title and master's filters; main judges it on its
+    # summary and lists it by hand at the end (tests/test_fixes_1211_rows_not_ad.py). These tests pinned
+    # _by_hand and now pin the new mark.
     def test_the_list_goes_by_hand_with_its_note_and_the_ad_is_scored(self, web, capsys):
         listed, scored = web(LIST_POSTING, AD_POSTING)
-        assert listed["_by_hand"] is True
+        assert listed["_page_not_ad"] == ad_page.WHY_LIST and "_by_hand" not in listed
         assert listed["_hand_note"] == "Its page is a list of jobs, not the ad, so it has no score."
         assert listed["description"] == LIST_POSTING["summary"]
-        assert not scored.get("_by_hand") and "_hand_note" not in scored
+        assert not scored.get("_by_hand") and not {"_hand_note", "_page_not_ad", "_page_text"} & set(scored)
         assert "Was du mitbringst" in scored["description"]
         assert web_search.REPORT["rows_by_hand"] == 1
         assert web_search.REPORT["by_hand_why"] == {ad_page.WHY_LIST: 1}
@@ -586,7 +590,7 @@ class TestWebSearchRows:
                     _posting(URL_CONSULTING, title="Data Science Werkstudent:in"),
                     _posting("https://jobs.beispiel-portal.me/gone", title=LAB_TITLE)]
         rows = web(*postings)
-        assert all(r["_by_hand"] for r in rows)
+        assert all(r["_page_not_ad"] and "_by_hand" not in r for r in rows)
         assert web_search.REPORT["by_hand_why"] == {ad_page.WHY_MENU: 3, ad_page.WHY_LIST: 1, ad_page.WHY_SHORT: 1}
         assert ("(5 by hand: 3 a menu or home page, 1 a list of jobs, 1 too little text)"
                 in capsys.readouterr().out)
@@ -597,15 +601,22 @@ class TestWebSearchRows:
         started = time.monotonic() - web_search.TIME_LIMIT_SECONDS - 5
         row = web_search._row(dict(AD_POSTING), links, shared, _utc(5, 13, 10), started)
         assert site.asked == []
-        assert row["_by_hand"] is True and row["_hand_note"] == web_search.NOT_READ_NOTE
+        assert row["_page_not_ad"] == web_search.NOT_READ and row["_hand_note"] == web_search.NOT_READ_NOTE
+        assert "_by_hand" not in row and "_page_text" not in row
         assert shared.hand_why == {web_search.NOT_READ: 1}
 
     def test_switched_off_the_500_character_rule_holds(self, web, monkeypatch):
         monkeypatch.setenv("JOBHUNTER_WEB_AD_CHECK", "off")
         listed, scored = web(LIST_POSTING, AD_POSTING)
-        assert not listed.get("_by_hand") and "_hand_note" not in listed
+        assert not listed.get("_by_hand") and not {"_hand_note", "_page_not_ad", "_page_text"} & set(listed)
         assert listed["description"].startswith("Stellenangebote")       # the list was scored, as before
         assert web_search.REPORT["by_hand_why"] == {}
+
+    def test_switched_off_a_short_page_is_known_by_title_only_as_before(self, web, monkeypatch):
+        monkeypatch.setenv("JOBHUNTER_WEB_AD_CHECK", "off")
+        (row,) = web(_posting("https://jobs.beispiel-portal.me/gone", title=LAB_TITLE))
+        assert row["_by_hand"] is True and "_page_not_ad" not in row       # the 500-character rule of 10 December
+        assert web_search.REPORT["rows_by_hand"] == 1
 
     def test_switched_off_the_reader_is_asked_as_before(self, web, monkeypatch):
         monkeypatch.setenv("JOBHUNTER_WEB_AD_CHECK", "off")
@@ -633,17 +644,20 @@ def brave(monkeypatch, site):
 
 
 class TestBraveRows:
+    # Follow-up of 11 December: the row whose page is not the ad carries _page_not_ad, not _by_hand (see
+    # TestWebSearchRows); this test pinned _by_hand and now pins the new mark.
     def test_brave_rows_get_the_same_check(self, brave, site):
         rows = brave()
         listed, scored = rows[URL_STAFFING], rows[URL_LAB]
-        assert listed["_by_hand"] is True
+        assert listed["_page_not_ad"] == ad_page.WHY_LIST and "_by_hand" not in listed
         assert listed["_hand_note"] == ad_page.hand_note(ad_page.WHY_LIST)
         assert listed["description"] == "Werkstudent AI Engineering in Köln, 20 Stunden die Woche."
         assert not scored.get("_by_hand") and "Was du mitbringst" in scored["description"]
+        assert not {"_page_not_ad", "_page_text", "_hand_note"} & set(scored)
         assert site.asked == [BRAVE_API, URL_STAFFING, URL_LAB]         # each page once, nothing more
 
     def test_switched_off_brave_keeps_the_longer_text(self, brave, monkeypatch):
         monkeypatch.setenv("JOBHUNTER_WEB_AD_CHECK", "off")
         rows = brave()
-        assert not any(r.get("_by_hand") for r in rows.values())
+        assert not any({"_by_hand", "_page_not_ad", "_page_text"} & set(r) for r in rows.values())
         assert rows[URL_STAFFING]["description"].startswith("Stellenangebote")
