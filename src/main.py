@@ -3319,6 +3319,15 @@ def _text_retry_stats(state: dict) -> dict:
 #   _BY_HAND_LISTED_DAYS days) is not listed by hand again; an audit row says when it
 #   was. A row of the role that has its ad text is judged as usual: the file only stops
 #   a second listing by hand, never a score or the email.
+# Follow-up (2026-12-11): the key named the employer by its first words and dropped every
+# bracket group with a slash, and no place was compared, so a different role was left out
+# for 60 days and marked seen: two Bundesamt employers, two Max Planck institutes, DLR in
+# Köln and DZNE in Bonn ("deutsches zentrum"), one employer's role in Köln and in Bonn,
+# "IT (Python/SQL)" and "IT (Java/Spring)". Now the key holds the employer's whole name
+# (_hand_employer) and cuts only bracket groups that hold a digit; the file keeps the towns
+# of each row (_hand_places), and a row of the same key is left out only when the towns
+# overlap or one side names none, as the emailed memory decides (_site_verdict). The same
+# link is the same role wherever it is.
 # Nothing is asked of any site for this. JOBHUNTER_BY_HAND_MEMORY=off lists by hand as before.
 _BY_HAND_LISTED_FILE = "by_hand_listed.jsonl"
 _BY_HAND_LISTED_DAYS = 60
@@ -3333,27 +3342,78 @@ def _by_hand_listed_file() -> Path:
     return Path(_BODY_RETRY_FILE).with_name(_BY_HAND_LISTED_FILE)
 
 
-# Bracket groups holding a digit or a slash: vacancy codes ("(R12345)", "(26/Intern-03)"),
-# also one cut off at the end of a title ("... Service Unit (26/Inte").
-_RE_HAND_CODE = re.compile(r"\([^()]*[\d/][^()]*(?:\)|$)")
+# Bracket groups holding a digit: vacancy codes ("(R12345)", "(26/Intern-03)"), also one
+# cut off at the end of a title ("... Service Unit (26/Inte"). Since 2026-12-11 (follow-up)
+# a group holding only a slash stays: "IT (Python/SQL)" and "IT (Java/Spring)" are two roles.
+_RE_HAND_CODE = re.compile(r"\([^()]*\d[^()]*(?:\)|$)")
+# What the gender-mark patterns leave of a longer mark, and marks they do not know: "( /x)" of
+# "(m/w/d/x)", "( /k.a.)", "(m/f/diverse)", "(f/h/nb)", "(m|w|d)", "(m/" at the cut-off end of
+# a title. The slash rule cut them with the codes until 2026-12-11 (follow-up); a bracket
+# group made of nothing but such parts between slashes or bars still goes, as a gender mark.
+_RE_HAND_GROUP = re.compile(r"\([^()]*(?:\)|$)")
+_HAND_MARK_PARTS = frozenset({"", "m", "w", "f", "d", "x", "h", "i", "o", "nb", "ka", "og", "div", "divers",
+                              "diverse", "inter", "-", "*"})
+
+
+def _hand_cut_marks(t: str) -> str:
+    """The title without bracket groups that are only a gender mark (see above)."""
+    def cut(m):
+        parts = re.split(r"[/|]", m.group(0).strip("()"))
+        if len(parts) > 1 and all(re.sub(r"[\s.]", "", p) in _HAND_MARK_PARTS for p in parts):
+            return " "
+        return m.group(0)
+    return _RE_HAND_GROUP.sub(cut, t)
+
+
 # Gender endings left in a word: "Entwickler*in", "Berater:innen", "Analyst(in)",
 # "Studentische:r", "MitarbeiterInnen".
 _RE_HAND_GENDER_END = re.compile(r"(?<=[a-zäöüß])(?:[:*_/]in(?:nen)?|[:*_]r|\(in(?:nen)?\))(?![a-zäöüß])")
 _RE_HAND_INNEN = re.compile(r"(?<=[a-zäöüß])Innen\b")
+# Words at the end of an employer's name that do not make it another employer (2026-12-11,
+# follow-up): a legal form, a group or secretariat, a country. "UNFCCC", "UNFCCC secretariat"
+# and "UNFCCC secretariat (UN Climate Change)" are one employer, as are "BMW" and "BMW Group",
+# and a name with or without "GmbH & Co. KG" or "Deutschland" (forms of the saved rows of 10
+# and 11 December).
+_HAND_EMPLOYER_TAIL = frozenset({
+    "gmbh", "mbh", "ggmbh", "ag", "se", "kg", "kgaa", "ohg", "ug", "eg", "ev", "e", "v", "co", "amp",
+    "aoer", "vvag", "aktiengesellschaft", "inc", "incorporated", "ltd", "limited", "llc", "plc", "corp",
+    "corporation", "sa", "bv", "nv", "group", "gruppe", "konzern", "holding", "secretariat", "sekretariat",
+    "deutschland", "germany", "de", "europe", "europa", "dach", "international", "and", "und", "in", "of",
+})
+
+
+def _hand_employer(company: str) -> str:
+    """The employer of a hand key (2026-12-11, follow-up): its whole name, lower case
+    and folded, without its bracket groups (a second name: "German Aerospace Center
+    (DLR)") and without the words at its end that name a legal form, a group or a
+    country (_HAND_EMPLOYER_TAIL). A bracket stays when the name says nothing without
+    it ("Fraunhofer (IAIS)"). Two employers with the same first words stay two:
+    "Bundesamt für Sicherheit in der Informationstechnik" and "Bundesamt für
+    Naturschutz", where the loose key named both "bundesamt"."""
+    name = _normalize_company(company)
+    words = re.findall(r"[a-z0-9äöüß]+", _RE_HAND_GROUP.sub(" ", name))
+    if len(words) < 2 and all(w in _GENERIC_FIRST_WORD for w in words):
+        words = re.findall(r"[a-z0-9äöüß]+", name)
+    words = [_fold_de(w) for w in words]
+    while len(words) > 1 and words[-1] in _HAND_EMPLOYER_TAIL:
+        words.pop()
+    return " ".join(words)
 
 
 def _hand_key(j: dict) -> str:
-    """One role however its title is spelled: the employer as the loose key names
-    it, and the set of the title's words without gender marks, bracket groups holding
-    a digit or a slash, punctuation and filler words, each role word said as its
-    kind (Werkstudent = Working Student, Praktikum = Intern). The three spellings of
-    the UNFCCC internship give one key; two roles of one employer share it only when
-    they share every word. "" for a row without an employer, or whose title names no
-    work besides the role word: only its link counts then."""
-    company = _loose_company(str(j.get("company") or ""))
+    """One role however its title is spelled: the employer's whole name
+    (_hand_employer; until 2026-12-11, follow-up, its first words as the loose key
+    names it), and the set of the title's words without gender marks, bracket groups
+    holding a digit, punctuation and filler words, each role word said as its kind
+    (Werkstudent = Working Student, Praktikum = Intern). The three spellings of the
+    UNFCCC internship give one key; two roles of one employer share it only when
+    they share every word. The key holds no place: the towns are compared beside it
+    (_hand_places). "" for a row without an employer, or whose title names no work
+    besides the role word: only its link counts then."""
+    company = _hand_employer(str(j.get("company") or ""))
     title = _RE_HAND_INNEN.sub("", str(j.get("title") or ""))
     t = _MORE_GENDER_MARKER.sub(" ", _ANY_GENDER_MARKER.sub(" ", _normalize(title)))
-    t = _RE_HAND_GENDER_END.sub("", _RE_HAND_CODE.sub(" ", t))
+    t = _RE_HAND_GENDER_END.sub("", _RE_HAND_CODE.sub(" ", _hand_cut_marks(t)))
     kinds = set()
     for canon, rx in _ROLE_WORDS:
         t, n = rx.subn(" ", t)
@@ -3365,12 +3425,54 @@ def _hand_key(j: dict) -> str:
     return f"{company}::" + " ".join(sorted(words) + sorted(f"@{k}" for k in kinds))
 
 
+# Parts of a place that say how the work is done, or that no town is stated, not where
+# (2026-12-11, follow-up): web-search rows write "Bonn, Germany (on-site)", "(flexible:
+# partly on-site, partly remote)" or "Germany (site not stated in result)", and _place_keys
+# keeps such a part as a place, so two sites of one role would share "on-site".
+_RE_HAND_NOT_A_TOWN = re.compile(
+    r"site|remote|hybrid|flexib|partly|\bort\b|home|office|stated|listed|location|confirmed|aggregator|"
+    r"\bother|several|cities|country|anywhere|various|multiple|working|\barea\b|metropolitan|region|greater")
+
+
+def _hand_places(j: dict) -> frozenset:
+    """The towns a row to check by hand names (2026-12-11, follow-up), read as the
+    emailed memory reads a place: in its place, at the end of its title and after
+    "bei" (_named_places, _near_towns). A part that says how the work is done or that
+    no town is stated counts only for a known town in it ("Munich office" -> München,
+    "on-site" -> none). Empty when the row names no town."""
+    loc = str(j.get("location") or "")
+    _, towns = _place_lists()
+    known = towns | frozenset(_PLACE_ALIAS.values())
+    out = set()
+    for key in _named_places(str(j.get("title") or ""), loc) | _near_towns(loc):
+        if key in known or not _RE_HAND_NOT_A_TOWN.search(key):
+            out.add(key)
+            continue
+        for word in re.findall(r"[a-z]+", key):
+            word = _PLACE_ALIAS.get(word, word)
+            if word in known:
+                out.add(word)
+    return frozenset(out)
+
+
+def _hand_same_site(earlier: frozenset, here: frozenset) -> bool:
+    """True when an earlier row of the same hand key stands for this one: one of
+    the two names no town, or they share one, as _site_verdict decides for the
+    emailed memory (2026-12-11, follow-up). Rows that name different towns are
+    two roles: the same title of one employer in Köln and in Bonn."""
+    return not earlier or not here or bool(earlier & here)
+
+
 def _by_hand_listed() -> dict:
     """The roles listed by hand in the last _BY_HAND_LISTED_DAYS days, read
-    beside the emailed memory (node_filter): {"keys": {hand key: day}, "urls":
-    {link hash: day}}, the first day each was listed. A file that cannot be read
-    gives none and the run says so: a role may then be listed by hand again,
-    which costs less than a run that stops."""
+    beside the emailed memory (node_filter): {"keys": {hand key: [(towns,
+    day)]}, "urls": {link hash: day}}, every listing of a key with the towns of
+    its row (2026-12-11, follow-up) and the first day each link was listed. A line
+    written before the follow-up names no town and holds the key of the employer's
+    first words: it counts under that key and under the key its saved title and
+    employer give now, wherever the new row is. A file that cannot be read gives
+    none and the run says so: a role may then be listed by hand again, which costs
+    less than a run that stops."""
     from datetime import date, timedelta
     out: dict = {"keys": {}, "urls": {}}
     try:
@@ -3380,6 +3482,7 @@ def _by_hand_listed() -> dict:
               "before may be listed again in this run")
         return out
     oldest = (date.today() - timedelta(days=_BY_HAND_LISTED_DAYS)).isoformat()
+    roles = 0
     for line in (raw or "").splitlines():
         try:
             rec = json.loads(line)
@@ -3390,13 +3493,20 @@ def _by_hand_listed() -> dict:
         day = str(rec.get("listed_at") or "")[:10]
         if day < oldest:
             continue
-        for field, into in (("hand_key", out["keys"]), ("url_hash", out["urls"])):
-            value = rec.get(field)
-            if isinstance(value, str) and value:
-                into.setdefault(value, day)
-    if out["keys"] or out["urls"]:
-        print(f"[By hand] {len(out['keys'])} roles listed by hand in the last {_BY_HAND_LISTED_DAYS} days are "
-              "not listed by hand again")
+        url, places, title, company = rec.get("url_hash"), rec.get("places"), rec.get("title"), rec.get("company")
+        keys = [rec.get("hand_key")]
+        if not isinstance(places, list) and isinstance(title, str) and isinstance(company, str):
+            keys.append(_hand_key({"title": title, "company": company}))       # a line without towns
+        keys = {k for k in keys if isinstance(k, str) and k}
+        towns = frozenset(p for p in places if isinstance(p, str) and p) if isinstance(places, list) else frozenset()
+        for key in keys:
+            out["keys"].setdefault(key, []).append((towns, day))
+        if isinstance(url, str) and url:
+            out["urls"].setdefault(url, day)
+        roles += bool(keys or (isinstance(url, str) and url))
+    if roles:
+        print(f"[By hand] {roles} roles listed by hand in the last {_BY_HAND_LISTED_DAYS} days are not listed by "
+              "hand again (the same title of the employer in another town is)")
     return out
 
 
@@ -3404,24 +3514,28 @@ def _by_hand_once(by_hand: list[dict], listed: dict) -> list[dict]:
     """The list to check by hand in its order (node_filter, 2026-12-11): the rows
     that waited for this email first, then the rows whose ad text could not be
     fetched, then the rest. A role listed by hand in an earlier email (`listed`,
-    _by_hand_listed) is left out, and so is a second row of a role in this email
-    (the same hand key or the same link): the first row is kept, so a row that
-    waited wins. Each row left out gets an audit row and is marked seen like any
-    row the run is done with: its role was listed."""
+    _by_hand_listed) is left out, and so is a second row of a role in this email:
+    the same link, or the same hand key where the towns overlap or one of the rows
+    names none (since 2026-12-11, follow-up: another town is another role,
+    _hand_same_site). The first row is kept, so a row that waited wins. Each row
+    left out gets an audit row and is marked seen like any row the run is done
+    with: its role was listed."""
     ordered = ([j for j in by_hand if j.get("_hand_held")]
                + [j for j in by_hand if not j.get("_hand_held") and j.get("_text_note")]
                + [j for j in by_hand if not j.get("_hand_held") and not j.get("_text_note")])
     keys, urls = listed.get("keys") or {}, listed.get("urls") or {}
-    out, have = [], {}
+    out, have_keys, have_urls = [], {}, {}
     before = again = 0
     for j in ordered:
-        key, url = _hand_key(j), _url_hash(j)
-        day = (key and keys.get(key)) or (url and urls.get(url))
+        key, url, here = _hand_key(j), _url_hash(j), _hand_places(j)
+        day = ((key and next((d for towns, d in keys.get(key) or () if _hand_same_site(towns, here)), ""))
+               or (url and urls.get(url)))
         if day:
             _RUN_AUDIT.append(_audit_row(j, "filter", filter="By-hand memory", why=f"listed by hand on {day}"))
             before += 1
             continue
-        first = (key and have.get(("key", key))) or (url and have.get(("url", url)))
+        first = ((key and next((f for towns, f in have_keys.get(key) or () if _hand_same_site(towns, here)), None))
+                 or (url and have_urls.get(url)))
         if first:
             _RUN_AUDIT.append(_audit_row(j, "filter", filter="By-hand memory",
                                          why=f"the same role is listed in this email: "
@@ -3429,9 +3543,9 @@ def _by_hand_once(by_hand: list[dict], listed: dict) -> list[dict]:
             again += 1
             continue
         if key:
-            have[("key", key)] = j
+            have_keys.setdefault(key, []).append((here, j))
         if url:
-            have[("url", url)] = j
+            have_urls[url] = j
         out.append(j)
     if before:
         print(f"[By hand] {before} roles were listed by hand in an earlier email: not listed again")
@@ -3442,10 +3556,11 @@ def _by_hand_once(by_hand: list[dict], listed: dict) -> list[dict]:
 
 def _by_hand_listed_save(rows: list[dict]) -> None:
     """Remember the roles a delivered email listed by hand (node_persist,
-    2026-12-11): hand key, link hash, title, company, host, the row's note and
-    when. The file keeps the last _BY_HAND_LISTED_DAYS days. One that cannot be
-    read is not written over: the roles of this email are then not remembered,
-    and the log says so."""
+    2026-12-11): hand key, link hash, the towns of the row (since the follow-up of
+    2026-12-11, _hand_places), title, company, host, the row's note and when. The
+    file keeps the last _BY_HAND_LISTED_DAYS days. One that cannot be read is not
+    written over: the roles of this email are then not remembered, and the log
+    says so."""
     rows = [j for j in rows or [] if isinstance(j, dict)]
     if not rows:
         return
@@ -3469,7 +3584,7 @@ def _by_hand_listed_save(rows: list[dict]) -> None:
         if isinstance(rec, dict) and str(rec.get("listed_at") or "")[:10] >= oldest:
             kept.append(line.strip())
     stamp = now.isoformat(timespec="seconds")
-    new = [json.dumps({"hand_key": _hand_key(j), "url_hash": _url_hash(j),
+    new = [json.dumps({"hand_key": _hand_key(j), "url_hash": _url_hash(j), "places": sorted(_hand_places(j)),
                        "title": str(j.get("title") or "")[:160], "company": str(j.get("company") or "")[:80],
                        "host": urllib.parse.urlsplit(str(j.get("url") or "")).netloc.lower(),
                        "note": str(j.get("_text_note") or j.get("_hand_note") or "")[:200],
