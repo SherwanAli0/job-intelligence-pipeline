@@ -105,7 +105,15 @@ def _isolated(monkeypatch, tmp_path):
                  "JOBHUNTER_WEB_SEARCH_SEARCHERS", "JOBHUNTER_BRAVE_OFF_UNTIL", "JOBHUNTER_SLOW_SOURCE_HOURS"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-test-dummy")
-    monkeypatch.setattr(scrapers, "_fetch_full_description", lambda url: PAGE_TEXT)
+
+    def page(url, once=None, facts=None):
+        # 2026-12-11: the page check (ad_page.verdict) takes this text for the
+        # ad, as it takes an applicant system's own answer; the check itself is
+        # tested in tests/test_fixes_1211_web_page_check.py.
+        if facts is not None:
+            facts["kind"] = "api"
+        return PAGE_TEXT
+    monkeypatch.setattr(scrapers, "_fetch_full_description", page)
 
     def no_real_client():
         raise AssertionError("a test reached the real API client")

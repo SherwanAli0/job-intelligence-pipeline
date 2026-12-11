@@ -2530,21 +2530,40 @@ def scrape_brave_search() -> list[dict]:
                 company = parts[-2].title() if len(parts) >= 2 else domain
 
                 # Fetch full description from the page
-                full_desc = _fetch_full_description(url)
-                description = full_desc if len(full_desc) > len(snippet) else snippet
+                # 2026-12-11: and score it only when the page is the ad
+                # (ad_page.verdict, as for the web search): a list of jobs, a
+                # search page, a home page or a site's header keeps the snippet
+                # and goes to the list to check by hand with a sentence saying
+                # why. _by_hand keeps main's body fetch from asking the page
+                # again. JOBHUNTER_WEB_AD_CHECK=off keeps the longer of page
+                # text and snippet, as before.
+                import ad_page
+                hand_why = ""
+                if ad_page.check_on():
+                    facts: dict = {}
+                    full_desc = _fetch_full_description(url, facts=facts)
+                    ad_text, hand_why = ad_page.verdict(title, full_desc, facts, ad_page.MIN_CHARS)
+                    description = ad_text or snippet
+                else:
+                    full_desc = _fetch_full_description(url)
+                    description = full_desc if len(full_desc) > len(snippet) else snippet
 
                 # Don't blindly tag as "Germany" - extract the actual location
                 # from the description so the location filter can do its job.
                 location_hint = _extract_location_hint(description) or _extract_location_hint(snippet)
 
-                results.append(job(
+                row = job(
                     title=title,
                     company=company,
                     location=location_hint,
                     url=url,
                     source="BraveSearch",
                     description=description,
-                ))
+                )
+                if hand_why:
+                    row["_by_hand"] = True
+                    row["_hand_note"] = ad_page.hand_note(hand_why)
+                results.append(row)
             time.sleep(1.1)
         except Exception as e:
             print(f"  [Brave] query failed: {e}")
@@ -2739,14 +2758,71 @@ def _cut_keeping_language_lines(text: str, limit: int) -> str:
 _RE_PAY_NOTE_CLASS = re.compile(r"compensation|salary|pay-range|payrange", re.IGNORECASE)
 
 
-def _fetch_full_description(url: str, once: list | None = None) -> str:
+# -- What a page says about itself, for the web-search page check (2026-12-11) --
+# _fetch_full_description(url, facts={}) fills `facts` from the same answer it
+# reads the text from, and ad_page.verdict decides with them whether that text
+# is the ad: what kind of text it is ("api" for SmartRecruiters' interface,
+# "xing" for XING's JobPosting, else "page"), the page's headings (<title>,
+# og:title, up to three h1 and three h2), every schema.org JobPosting in it as
+# {title, text} (every JSON-LD block, also inside lists, @graph and ItemList
+# items, and microdata), and where the text came from ("ld", "selector" or
+# "fallback"). They are read before the noise removal, which drops the
+# <header> an h1 often stands in and the JSON-LD scripts. No request is added.
+_FACT_POSTINGS = 30         # JobPostings kept from one page at most
+_FACT_HEAD_CHARS = 300
+
+
+def _page_heads(soup) -> list[str]:
+    """<title>, og:title, up to three h1 and three h2 of a page."""
+    heads = [soup.title.get_text(" ", strip=True) if soup.title else ""]
+    og = soup.find("meta", attrs={"property": "og:title"})
+    heads.append(str(og.get("content") or "") if og else "")
+    for name in ("h1", "h2"):
+        heads += [h.get_text(" ", strip=True) for h in soup.find_all(name, limit=3)]
+    return [" ".join(h.split())[:_FACT_HEAD_CHARS] for h in heads if h and h.strip()]
+
+
+def _posting_text(description) -> str:
+    """A JobPosting's description as the JSON-LD path below reads it."""
+    return _cut_keeping_language_lines(_block_text(BeautifulSoup(str(description or ""), "html.parser")), 5000)
+
+
+def _page_postings(html: str, soup) -> list[dict]:
+    """Every JobPosting of a page as {title, text}: JSON-LD, then microdata."""
+    postings = []
+    for d in _jsonld_jobpostings(html)[:_FACT_POSTINGS]:
+        title = d.get("title") or d.get("name") or ""
+        postings.append({"title": " ".join(_html.unescape(str(title)).split()),
+                         "text": _posting_text(d.get("description"))})
+
+    def prop(name):
+        return re.compile(rf"(?:^|\s){name}(?:\s|$)")
+    for el in soup.find_all(attrs={"itemtype": re.compile(r"schema\.org/JobPosting", re.IGNORECASE)},
+                            limit=_FACT_POSTINGS):
+        if len(postings) >= _FACT_POSTINGS:
+            break
+        t = el.find(attrs={"itemprop": prop("title")})
+        d = el.find(attrs={"itemprop": prop("description")})
+        title = (t.get("content") or t.get_text(" ", strip=True)) if t else ""
+        text = _posting_text(d.get("content") or str(d)) if d else ""   # str(d): the page itself stays as it is
+        postings.append({"title": " ".join(str(title).split()), "text": text})
+    return postings
+
+
+def _fetch_full_description(url: str, once: list | None = None, facts: dict | None = None) -> str:
     """Visit a URL and extract meaningful text from the page. With `once` (a
     list) the page is asked one time, without the retry, and the status of the
     answer is appended: the LinkedIn lane waits out a refusal itself (2026-12-04).
     What the last request was answered is kept for the caller on this thread
     (_PAGE_ANSWER), and a refused page is not asked again at once (2026-12-09,
-    follow-up; "What a page fetch was answered" above)."""
+    follow-up; "What a page fetch was answered" above). With `facts` (a dict)
+    it is filled from the same answer for the web-search page check
+    (2026-12-11, _page_heads above); the text returned is the same with or
+    without it."""
     _answer_reset()
+    if isinstance(facts, dict):
+        facts.clear()
+        facts.update(kind="", heads=[], postings=[], text_from="")
     # SmartRecruiters: the public posting-detail API returns the ad as
     # structured sections, which is both more reliable and lighter than
     # scraping the rendered job page.
@@ -2754,6 +2830,8 @@ def _fetch_full_description(url: str, once: list | None = None) -> str:
     if m and not getattr(_TEXT_ASKING, "again", False) and _ask_take():
         text = _sr_posting_text(m.group(1), m.group(2))
         if text:
+            if isinstance(facts, dict):
+                facts["kind"] = "api"
             return text
     # XING: the generic extractor below returned the "similar jobs" widget
     # instead of the ad; the page's JSON-LD JobPosting is the real text.
@@ -2761,6 +2839,8 @@ def _fetch_full_description(url: str, once: list | None = None) -> str:
         steps = len(getattr(_PAGE_ANSWER, "statuses", None) or [])
         text = _xing_fetch_description(url)
         if text:
+            if isinstance(facts, dict):
+                facts["kind"] = "xing"
             return text[:6000]
         if len(getattr(_PAGE_ANSWER, "statuses", None) or []) == steps:
             _answer_step("error")              # the request itself failed
@@ -2806,18 +2886,36 @@ def _fetch_full_description(url: str, once: list | None = None) -> str:
         if "pdf" in ((getattr(r, "headers", {}) or {}).get("content-type", "") or "").lower():
             _body_note(url, "PDF")             # binary, no page text to extract
             return ""
+        # The page decoded once, by its real character set (2026-12-11,
+        # _response_text): r.text read a UTF-8 page without a charset in its
+        # header as ISO-8859-1.
+        html = _response_text(r) if page_charset_on() else r.text
+        soup = None
+        if isinstance(facts, dict):
+            # What the page says about itself, from this same answer and
+            # before the noise removal (2026-12-11, see _page_heads).
+            facts["kind"] = "page"
+            try:
+                soup = BeautifulSoup(html, "html.parser")
+                facts["heads"] = _page_heads(soup)
+                facts["postings"] = _page_postings(html, soup)
+            except Exception:
+                pass                           # the text below does not depend on them
         # Second path: schema.org JobPosting. Script-rendered career pages
         # ship an empty <main> but still carry the whole ad as JSON-LD.
         try:
-            ld = _parse_jsonld_jobposting(r.text)
+            ld = _parse_jsonld_jobposting(html)
             if ld and ld.get("description"):
                 ld_text = _block_text(BeautifulSoup(str(ld["description"]), "html.parser"))
                 if len(ld_text) > 200:
                     _body_note(url, "ok")
+                    if isinstance(facts, dict):
+                        facts["text_from"] = "ld"
                     return _cut_keeping_language_lines(ld_text, 5000)
         except Exception:
             pass
-        soup = BeautifulSoup(r.text, "html.parser")
+        if soup is None:
+            soup = BeautifulSoup(html, "html.parser")
 
         # Remove noise
         for tag in soup(["script", "style", "nav", "footer", "header", "aside"]):
@@ -2844,11 +2942,15 @@ def _fetch_full_description(url: str, once: list | None = None) -> str:
                 text = _block_text(el)
                 if len(text) > 200:
                     _body_note(url, "ok")
+                    if isinstance(facts, dict):
+                        facts["text_from"] = "selector"
                     return _cut_keeping_language_lines(text, 3000)
 
         # Fallback: full page text
         text = _cut_keeping_language_lines(_block_text(soup), 3000)
         _body_note(url, "ok" if len(text) > 200 else "no text")
+        if isinstance(facts, dict):
+            facts["text_from"] = "fallback"
         return text
     except Exception as e:
         _body_note(url, type(e).__name__)
@@ -4598,12 +4700,116 @@ _XING_COUNTRIES = {"DE": "Germany", "AT": "Austria", "CH": "Switzerland", "LU": 
 def _utf8_text(r) -> str:
     """Response text, decoded as UTF-8 when the server names no charset.
     XING (like Stellenwerk) sends "text/html" without one, so requests falls
-    back to ISO-8859-1 and every umlaut and dash arrives as mojibake."""
+    back to ISO-8859-1 and every umlaut and dash arrives as mojibake.
+    Since 2026-12-11 the page reader's decoding below does this (XING, E.ON
+    and the Personio feeds read the same); JOBHUNTER_PAGE_CHARSET=off keeps
+    the reading of before."""
+    if page_charset_on():
+        return _response_text(r)
     ctype = (getattr(r, "headers", {}) or {}).get("content-type", "") or ""
     if "charset" in ctype.lower():
         return r.text
     content = getattr(r, "content", b"") or b""
     return content.decode("utf-8", "replace") if content else (getattr(r, "text", "") or "")
+
+
+# -- A fetched page read by its real character set (2026-12-11) ---------------
+# requests reads a "text/html" answer that names no charset as ISO-8859-1, the
+# old default of HTTP, and the page reader (_fetch_full_description) took
+# r.text. On 10 and 11 December 41 of the 91 ads judged carried text decoded
+# that way: 34 of 35 Workday-CXS rows, all 5 Workday rows and 2 web-search
+# pages ("weltweit fÃ¼hrend" for "weltweit führend"; "fließend" lost its "ß"
+# to a control character). The German check read no demand above B1 in four
+# Airbus ads and one Fresenius ad that had one once the text was repaired.
+# The bytes received are now decoded once, in this order:
+#   1. a byte order mark;
+#   2. the charset the Content-Type header names; but a Latin-1 name
+#      (iso-8859-1, latin-1, us-ascii, windows-1252) over bytes that are valid
+#      UTF-8 with letters of more than one byte is read as UTF-8: the server's
+#      default header over a UTF-8 page;
+#   3. a <meta charset> or http-equiv charset in the first 4,096 bytes, with
+#      the same exception;
+#   4. strict UTF-8;
+#   5. windows-1252 with replacement characters, or, when a charset outside
+#      the Latin-1 names was named and the bytes do not decode cleanly under
+#      it, that charset with replacement characters, as requests read it (a
+#      UTF-8 page with one broken byte keeps its umlauts).
+# A name Python does not know, or one the bytes do not decode under, moves on
+# to the next step. Only bytes already received through the robots guard are
+# decoded: no request is added, changed or repeated. Rows kept with garbled
+# text stay so until their page is read again. JOBHUNTER_PAGE_CHARSET=off reads
+# r.text, as before.
+_RE_HEADER_CHARSET = re.compile(r"charset\s*=\s*[\"']?\s*([\w.:-]+)", re.IGNORECASE)
+_RE_META_CHARSET = re.compile(rb"<meta\b[^>]*?charset\s*=\s*[\"']?\s*([\w.:-]+)", re.IGNORECASE)
+_META_CHARSET_BYTES = 4096
+_LATIN1_CODECS = ("iso8859-1", "ascii", "cp1252")       # the Latin-1 names, as codecs.lookup gives them
+_BOMS = ((b"\xef\xbb\xbf", "utf-8-sig"), (b"\xff\xfe\x00\x00", "utf-32"), (b"\x00\x00\xfe\xff", "utf-32"),
+         (b"\xff\xfe", "utf-16"), (b"\xfe\xff", "utf-16"))
+
+
+def page_charset_on() -> bool:
+    return os.environ.get("JOBHUNTER_PAGE_CHARSET", "on").strip().lower() != "off"
+
+
+def _codec(name) -> str:
+    """Python's name for the charset `name`, or "" when it knows no text
+    encoding of that name."""
+    import codecs
+    try:
+        codec = codecs.lookup(str(name or "").strip().strip("\"'")).name
+        b"".decode(codec)                                  # "base64" and the like are no charsets
+        return codec
+    except (LookupError, ValueError):
+        return ""
+
+
+def _decode_strict(raw: bytes, codec: str):
+    try:
+        return raw.decode(codec)
+    except (UnicodeDecodeError, LookupError, ValueError):
+        return None
+
+
+def _response_text(r) -> str:
+    """The text of a response, decoded by its real character set (see above).
+    An answer without bytes (a fake, or a body already read) gives r.text."""
+    try:
+        raw = getattr(r, "content", None)
+        if not isinstance(raw, (bytes, bytearray)) or not raw:
+            return getattr(r, "text", "") or ""
+        raw = bytes(raw)
+        for bom, codec in _BOMS:
+            if raw.startswith(bom):
+                text = _decode_strict(raw, codec)
+                if text is not None:
+                    return text
+                break
+        utf8 = _decode_strict(raw, "utf-8")
+        multibyte = utf8 is not None and re.search(rb"[\x80-\xff]", raw) is not None
+        headers = getattr(r, "headers", None) or {}
+        ctype = str(headers.get("content-type") or headers.get("Content-Type") or "")
+        found = _RE_HEADER_CHARSET.search(ctype)
+        named = [found.group(1)] if found else []
+        found = _RE_META_CHARSET.search(raw[:_META_CHARSET_BYTES])
+        if found:
+            named.append(found.group(1).decode("ascii", "ignore"))
+        failed = ""
+        for name in named:
+            codec = _codec(name)
+            if not codec:
+                continue                                   # a name Python does not know
+            if codec in _LATIN1_CODECS and multibyte:
+                return utf8                                # a Latin-1 name over UTF-8 bytes
+            text = _decode_strict(raw, codec)
+            if text is not None:
+                return text
+            failed = failed or codec                       # the bytes do not fit that name
+        if utf8 is not None:
+            return utf8
+        return raw.decode(failed if failed and failed not in _LATIN1_CODECS else "cp1252", "replace")
+    except Exception:
+        return getattr(r, "text", "") or ""
+
 
 def _xing_location(loc) -> str:
     """'City, Germany' from XING's location object. XING only gave the bare
@@ -4795,6 +5001,33 @@ def _parse_jsonld_jobposting(html: str) -> dict | None:
             if isinstance(graph, list):
                 stack.extend(graph)
     return None
+
+
+def _jsonld_jobpostings(html: str) -> list[dict]:
+    """Every schema.org JobPosting of a page, in page order (2026-12-11, the
+    web-search page check): from every JSON-LD block, also inside lists,
+    @graph, the items of an ItemList and a page's mainEntity.
+    _parse_jsonld_jobposting keeps giving the first one, as before."""
+    found = []
+    for m in _JSONLD_RE.finditer(html or ""):
+        try:
+            d = json.loads(m.group(1).strip(), strict=False)
+        except Exception:
+            continue
+        stack, steps = [d], 0
+        while stack and steps < 5000:
+            item = stack.pop(0)
+            steps += 1
+            if isinstance(item, list):
+                stack.extend(item)
+            elif isinstance(item, dict):
+                if _is_jobposting(item):
+                    found.append(item)
+                    continue
+                for key in ("@graph", "itemListElement", "item", "mainEntity"):
+                    if isinstance(item.get(key), (list, dict)):
+                        stack.append(item[key])
+    return found
 
 
 def _jsonld_location(d: dict) -> str:
