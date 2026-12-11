@@ -5,7 +5,10 @@
    email, and the log names it.
 2. One role is listed once: in one email by its hand key and its link, across emails through
    by_hand_listed.jsonl. A later row of the role with its ad text is judged as usual. A failed email or
-   a dry run records nothing.
+   a dry run records nothing. Follow-up of the same day: the key holds the employer's whole name and
+   the words of a bracket with a slash, the file keeps the towns of each row and the same title of
+   one employer in another town is another role, an old line without towns is still read, and the
+   memory counts UTC days when it reads as when it writes.
 3. A town named after "bei" is a place of the ad for the emailed memory: an internship emailed for
    München is not emailed again for "Unterföhring (bei München), Germany", while a real second site
    (Köln) still goes on.
@@ -16,9 +19,10 @@ No test asks the model or a job site: the real graph runs over storage in memory
 test_fixes_1209_text_fetch), the model is a fake and every page answers from a script. Employers,
 titles and addresses are invented.
 """
+import datetime as datetime_module
 import json
 import os
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from urllib.parse import urlsplit
 
 import pytest
@@ -92,6 +96,13 @@ def _held(world, row, note=WEB_NOTE):
 
 def _listed(world) -> list:
     return [json.loads(line) for line in (world.store.get(LISTED) or "").splitlines() if line.strip()]
+
+
+def _utc_today() -> str:
+    """The day the memory of roles listed by hand counts in: the UTC day, for its stamps and for its
+    window (2026-12-11, follow-up). date.today() is the local day, a day ahead on a machine in Germany
+    between midnight and 01:00."""
+    return datetime.now(timezone.utc).date().isoformat()
 
 
 def _audit(world) -> list:
@@ -249,23 +260,26 @@ class TestOneRoleIsListedOnce:
         assert rec["hand_key"] == main._hand_key({"title": SPELLINGS[0][0], "company": SPELLINGS[0][1]})
         assert rec["url_hash"] == main._url_hash({"url": f"https://{OTHER}/vacancies/s0"})
         assert rec["host"] == OTHER and rec["note"] == WEB_NOTE and rec["company"] == "EXCC"
-        assert rec["listed_at"][:10] == date.today().isoformat()
+        # The stamp is the UTC day (it was compared with date.today(), the local day, which fails on a
+        # machine in Germany between midnight and 01:00: 2026-12-11, follow-up). So below.
+        assert rec["listed_at"][:10] == _utc_today()
         same_link = _hand("s9", "Internship Climate Data Reporting", "Muster Klima",
                           url=f"https://{OTHER}/vacancies/s0")
         assert world([_spelling("s1", 1), same_link]) is None               # nothing new to list: no email
         why = {r["id"]: r["why"] for r in _audit(world) if r.get("filter") == "By-hand memory"}
-        assert why == {"s1": f"listed by hand on {date.today().isoformat()}",
-                       "s9": f"listed by hand on {date.today().isoformat()}"}
+        assert why == {"s1": f"listed by hand on {_utc_today()}",
+                       "s9": f"listed by hand on {_utc_today()}"}
         assert {"s1", "s9"} <= set(world.seen()) and len(_listed(world)) == 1
 
     def test_a_listing_older_than_sixty_days_no_longer_counts_and_leaves_the_file(self, world):
-        old = (date.today() - timedelta(days=main._BY_HAND_LISTED_DAYS + 1)).isoformat()
+        # UTC days, as the memory counts them (was date.today(): 2026-12-11, follow-up).
+        old = (date.fromisoformat(_utc_today()) - timedelta(days=main._BY_HAND_LISTED_DAYS + 1)).isoformat()
         key = main._hand_key({"title": SPELLINGS[0][0], "company": SPELLINGS[0][1]})
         world.store[LISTED] = json.dumps({"hand_key": key, "url_hash": "x",
                                           "listed_at": old + "T08:00:00+00:00"}) + "\n"
         mail = world([_spelling("s1", 1)])
         assert mail["by_hand"] == ["s1"]
-        assert [r["listed_at"][:10] for r in _listed(world)] == [date.today().isoformat()]
+        assert [r["listed_at"][:10] for r in _listed(world)] == [_utc_today()]
 
     def test_a_later_row_of_the_role_with_its_ad_text_is_still_judged(self, world):
         world([_spelling("s0", 0)])
@@ -290,7 +304,7 @@ class TestOneRoleIsListedOnce:
 
     def test_a_file_that_cannot_be_read_is_not_written_over(self, world, monkeypatch, capsys):
         world.store[LISTED] = json.dumps({"hand_key": "k", "url_hash": "u",
-                                          "listed_at": date.today().isoformat()}) + "\n"
+                                          "listed_at": _utc_today()}) + "\n"
         before = world.store[LISTED]
         real = main.storage.read_text
 
@@ -305,6 +319,215 @@ class TestOneRoleIsListedOnce:
         out = capsys.readouterr().out
         assert "a role listed by hand before may be listed again in this run" in out
         assert "the 1 roles of this email are not remembered" in out
+
+
+# -- 2b. the follow-up: the employer's whole name, brackets with a slash, the towns, one clock -----------
+# Two employers whose names start alike: the key of their first words joined each pair (invented names
+# in the shapes of public employers near Bonn), the title both rows of a pair had and their places.
+SAME_START = (
+    ("Bundesamt für Beispielsicherheit", "Bundesamt für Musterschutz",
+     "Studentische Hilfskraft (m/w/d) IT-Sicherheit", "Bonn, Germany (on-site)"),
+    ("Max-Planck-Institut für Beispielastronomie", "Max-Planck-Institut für Mustermathematik",
+     "Werkstudent Data Science", "Bonn, Germany (on-site)"),
+    ("Deutsches Zentrum für Beispielfahrt e.V. (DZB)", "Deutsches Zentrum für Musterkrankheiten e.V. (DZM)",
+     "Werkstudent IT", "Köln, Germany"),                                    # against Bonn
+)
+TWO_SITES = ("Werkstudent (m/w/d) Data Engineering", "Beispiel Fernmelde AG")
+
+
+@pytest.fixture
+def memory(monkeypatch):
+    """by_hand_listed.jsonl in a dictionary and an empty audit, for direct calls."""
+    store = {}
+    monkeypatch.setattr(main.storage, "read_text", lambda name: store.get(os.path.basename(str(name))))
+    monkeypatch.setattr(main.storage, "write_text",
+                        lambda name, text: store.__setitem__(os.path.basename(str(name)), text))
+    monkeypatch.setattr(main, "_RUN_AUDIT", [])
+    return store
+
+
+def _ids(rows) -> list:
+    return [j["id"] for j in rows]
+
+
+def _why(row_id) -> list:
+    return [r["why"] for r in main._RUN_AUDIT if r["id"] == row_id]
+
+
+class TestTheKeyAndTheTowns:
+    @pytest.mark.parametrize("first,second,title,place", SAME_START)
+    def test_two_employers_whose_names_start_alike_are_two_roles(self, memory, first, second, title, place):
+        a = _hand("a", title, first, location=place)
+        b = _hand("b", title, second)                                         # Bonn, Germany (on-site)
+        assert "" not in (main._hand_key(a), main._hand_key(b))
+        assert main._hand_key(a) != main._hand_key(b)
+        assert _ids(main._by_hand_once([a, b], {})) == ["a", "b"]           # one email lists both
+        main._by_hand_listed_save([a])
+        assert _ids(main._by_hand_once([dict(b, id="b2")], main._by_hand_listed())) == ["b2"]   # and the next
+
+    def test_the_two_names_start_alike_in_the_loose_key(self):
+        # what joined them: the employer's first words
+        assert {main._loose_company(first) == main._loose_company(second)
+                for first, second, _, _ in SAME_START} == {True}
+
+    def test_a_bracket_with_a_slash_is_part_of_the_role(self, memory):
+        python = _hand("py", "Werkstudent (m/w/d) IT (Python/SQL)", "Beispiel Events GmbH")
+        java = _hand("ja", "Werkstudent (m/w/d) IT (Java/Spring)", "Beispiel Events GmbH")
+        assert main._hand_key(python) != main._hand_key(java)
+        assert _ids(main._by_hand_once([python, java], {})) == ["py", "ja"]
+
+    @pytest.mark.parametrize("title", [
+        "Data Analyst (R-2026-17)", "Data Analyst (26/Inte", "Data Analyst (m/w/d/x)", "Data Analyst (h/f)",
+        "Data Analyst (m|w|d)", "Data Analyst (m/w/d/-)", "Data Analyst (w/m/d/k.A.)", "Data Analyst (m/f/diverse)",
+    ])
+    def test_codes_and_gender_marks_still_go(self, title):
+        key = main._hand_key({"title": "Data Analyst", "company": "Beispiel Events"})
+        assert key and main._hand_key({"title": title, "company": "Beispiel Events"}) == key
+
+    @pytest.mark.parametrize("company", [
+        "Beispiel Werke GmbH", "Beispiel Werke Group", "Beispiel Werke GmbH & Co. KG",
+        "Beispiel Werke Deutschland GmbH", "Beispiel Werke (BW)", "Beispiel Werke e.V.", "beispiel werke secretariat",
+    ])
+    def test_the_spellings_of_one_employer_stay_one(self, company):
+        key = main._hand_key({"title": "Werkstudent Data", "company": "Beispiel Werke"})
+        assert key.startswith("beispiel") and main._hand_key({"title": "Werkstudent Data", "company": company}) == key
+
+    def test_the_key_names_the_employer_whole(self):
+        assert main._hand_key({"title": "Werkstudent Data", "company": "Beispiel Werke Group"}) == (
+            "beispiel werke::data @student")
+
+    def test_a_name_that_says_nothing_without_its_bracket_keeps_it(self):
+        one = main._hand_key({"title": "Werkstudent Data", "company": "Institut (BSP)"})
+        other = main._hand_key({"title": "Werkstudent Data", "company": "Institut (MST)"})
+        assert one != other and one.startswith("institut bsp::")
+
+    @pytest.mark.parametrize("location,towns", [
+        ("Bonn, Germany (on-site)", {"bonn"}),
+        ("Bonn, Germany (flexible: partly on-site, partly remote)", {"bonn"}),
+        ("Germany (site not stated in result)", set()),
+        ("Köln and other German cities", {"koln"}),
+        ("Munich office", {"munchen"}),
+        ("Hürth bei Köln", {"hurth", "koln"}),
+        ("Cologne, North Rhine-Westphalia, Germany", {"koln"}),
+        ("Remote, Germany", set()),
+        ("", set()),
+    ])
+    def test_the_towns_of_a_row(self, location, towns):
+        assert main._hand_places({"title": "Werkstudent Data", "location": location}) == frozenset(towns)
+
+    def test_one_employer_at_two_sites_is_listed_at_each_in_one_email(self, memory):
+        koln = _hand("k1", *TWO_SITES, location="Köln, Germany (on-site)")
+        bonn = _hand("b1", *TWO_SITES, location="Bonn, Germany (on-site)")
+        assert main._hand_key(koln) == main._hand_key(bonn)
+        assert _ids(main._by_hand_once([koln, bonn], {})) == ["k1", "b1"]
+
+    def test_the_same_town_or_a_row_that_names_none_is_the_same_role(self, memory):
+        koln = _hand("k1", *TWO_SITES, location="Köln, Germany (on-site)")
+        rows = [koln, _hand("k2", *TWO_SITES, location="Cologne, North Rhine-Westphalia, Germany"),
+                _hand("k3", *TWO_SITES, location="Hürth bei Köln"),
+                _hand("k4", *TWO_SITES, location="Germany (site not stated in result)")]
+        assert _ids(main._by_hand_once(rows, {})) == ["k1"]
+        assert _why("k4") == [f"the same role is listed in this email: {TWO_SITES[0]}"]
+        # ...and a row that names no town, listed first, stands for every site
+        nowhere = _hand("n1", *TWO_SITES, location="Germany")
+        assert _ids(main._by_hand_once([nowhere, dict(koln, id="k5")], {})) == ["n1"]
+
+    def test_the_file_keeps_the_towns_and_another_town_is_listed_later(self, memory):
+        main._by_hand_listed_save([_hand("k1", *TWO_SITES, location="Köln, Germany (on-site)")])
+        (rec,) = [json.loads(line) for line in memory[LISTED].splitlines()]
+        assert rec["places"] == ["koln"] and rec["hand_key"] == main._hand_key({"title": TWO_SITES[0],
+                                                                                 "company": TWO_SITES[1]})
+        listed = main._by_hand_listed()
+        rows = [_hand("b1", *TWO_SITES), _hand("k2", *TWO_SITES, location="Köln, Germany"),
+                _hand("n1", *TWO_SITES, location="Remote, Germany")]
+        assert _ids(main._by_hand_once(rows, listed)) == ["b1"]
+        assert _why("k2") == _why("n1") == [f"listed by hand on {_utc_today()}"]
+
+    def test_the_same_link_is_the_same_role_in_any_town(self, memory):
+        main._by_hand_listed_save([_hand("k1", *TWO_SITES, url=f"https://{OTHER}/v/5", location="Köln")])
+        moved = _hand("b1", "Praktikum Cloud Reporting", "Muster Logistik", url=f"https://{OTHER}/v/5")
+        assert main._by_hand_once([moved], main._by_hand_listed()) == []
+
+    def test_an_old_line_without_towns_is_still_read(self, memory):
+        # As the code before the follow-up wrote it: the key of the employer's first word, no towns.
+        first, second, title, _ = SAME_START[0]
+        old = {"hand_key": "bundesamt::it sicherheit @student", "url_hash": "u-old", "title": title,
+               "company": first, "host": OTHER, "note": WEB_NOTE, "listed_at": f"{_utc_today()}T08:00:00+00:00"}
+        bare = {"hand_key": main._hand_key({"title": SPELLINGS[0][0], "company": SPELLINGS[0][1]}),
+                "url_hash": "u-bare", "listed_at": f"{_utc_today()}T08:00:00+00:00"}
+        memory[LISTED] = json.dumps(old) + "\n" + json.dumps(bare) + "\n"
+        listed = main._by_hand_listed()
+        rows = [_hand("same", title, first, location="Köln, Germany"),      # its role, in any town
+                _hand("other", title, second),                               # another employer
+                _spelling("excc", 1)]                                        # read by its saved key
+        assert _ids(main._by_hand_once(rows, listed)) == ["other"]
+        assert _why("same") == _why("excc") == [f"listed by hand on {_utc_today()}"]
+
+    def test_with_the_switch_off_nothing_of_it_is_read_or_written(self, world, monkeypatch):
+        monkeypatch.setenv("JOBHUNTER_BY_HAND_MEMORY", "off")
+        world.store[LISTED] = json.dumps({"hand_key": main._hand_key({"title": TWO_SITES[0], "company": TWO_SITES[1]}),
+                                          "url_hash": "u", "places": [], "listed_at": _utc_today()}) + "\n"
+        before = world.store[LISTED]
+        mail = world([_hand("b1", *TWO_SITES)])
+        assert mail["by_hand"] == ["b1"] and world.store[LISTED] == before
+
+
+class TestTwoSitesThroughTheGraph:
+    def test_a_role_listed_in_koln_is_listed_again_in_bonn_but_not_again_in_koln(self, world):
+        first = world([_hand("k1", *TWO_SITES, location="Köln, Germany (on-site)")])
+        assert first["by_hand"] == ["k1"]
+        second = world([_hand("b1", *TWO_SITES)])                            # Bonn, Germany (on-site)
+        assert second["by_hand"] == ["b1"]
+        assert world([_hand("k2", *TWO_SITES, location="Cologne, North Rhine-Westphalia, Germany")]) is None
+        assert [r["why"] for r in _audit(world) if r["id"] == "k2"] == [f"listed by hand on {_utc_today()}"]
+        assert [r["places"] for r in _listed(world)] == [["koln"], ["bonn"]]
+
+
+# A clock at 23:30 UTC on 11 December 2026: on a machine in Germany it is 00:30 on 12 December.
+_LATE = datetime(2026, 12, 11, 23, 30, tzinfo=timezone.utc)
+
+
+class _LateClock(datetime):
+    @classmethod
+    def now(cls, tz=None):
+        return _LATE.astimezone(tz) if tz else _LATE.astimezone(timezone(timedelta(hours=1))).replace(tzinfo=None)
+
+
+class _LocalDay(date):
+    @classmethod
+    def today(cls):
+        return date(2026, 12, 12)
+
+
+class TestOneClock:
+    def _at_half_past_midnight(self, monkeypatch, call):
+        with monkeypatch.context() as m:
+            m.setattr(datetime_module, "datetime", _LateClock)
+            m.setattr(datetime_module, "date", _LocalDay)
+            return call()
+
+    def test_the_memory_counts_utc_days_when_it_reads_as_when_it_writes(self, memory, monkeypatch):
+        key = main._hand_key({"title": TWO_SITES[0], "company": TWO_SITES[1]})
+        # Listed 60 UTC days before 11 December: still inside the window on that UTC day.
+        memory[LISTED] = json.dumps({"hand_key": key, "url_hash": "u0", "places": ["bonn"],
+                                     "listed_at": "2026-10-12T21:00:00+00:00"}) + "\n"
+        listed = self._at_half_past_midnight(monkeypatch, main._by_hand_listed)
+        assert listed["keys"] == {key: [(frozenset({"bonn"}), "2026-10-12")]}
+        assert _ids(main._by_hand_once([_hand("b1", *TWO_SITES)], listed)) == []
+        assert _why("b1") == ["listed by hand on 2026-10-12"]
+        # The writer keeps that line on the same clock, and stamps the UTC day.
+        self._at_half_past_midnight(monkeypatch, lambda: main._by_hand_listed_save([_hand("k1", *TWO_SITES,
+                                                                                           location="Köln")]))
+        lines = [json.loads(line) for line in memory[LISTED].splitlines()]
+        assert [r["listed_at"] for r in lines] == ["2026-10-12T21:00:00+00:00", "2026-12-11T23:30:00+00:00"]
+
+    def test_a_line_older_than_the_window_goes_from_both(self, memory, monkeypatch):
+        memory[LISTED] = json.dumps({"hand_key": "k::x", "url_hash": "u0", "places": [],
+                                     "listed_at": "2026-10-11T23:59:59+00:00"}) + "\n"
+        assert self._at_half_past_midnight(monkeypatch, main._by_hand_listed) == {"keys": {}, "urls": {}}
+        self._at_half_past_midnight(monkeypatch, lambda: main._by_hand_listed_save([_hand("k1", *TWO_SITES)]))
+        assert [json.loads(line)["hand_key"] for line in memory[LISTED].splitlines()] == [
+            main._hand_key({"title": TWO_SITES[0], "company": TWO_SITES[1]})]
 
 
 # -- 3. a town named after "bei" ----------------------------------------------------------------------

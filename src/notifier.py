@@ -4,6 +4,7 @@ notifier.py - delivers scored job results via Gmail (HTML digest) and/or Notion.
 
 import html
 import os
+import re
 import smtplib
 from datetime import date, datetime, timezone
 from email.mime.multipart import MIMEMultipart
@@ -549,6 +550,32 @@ def _recipient_for_log(to) -> str:
     return ", ".join(shown)
 
 
+# A failed send printed the server's answer as it came (2026-12-11, follow-up): a refused
+# recipient named the address in full, a refused sender or message the account, up to three
+# times and again in the "[Email] Failed" line. Every address in such a text is now shown as
+# the recipient is: the sender and each recipient, and any other address the answer holds.
+# JOBHUNTER_LOG_RECIPIENT=full prints the answer as it came.
+_RE_ADDRESS = re.compile(r"[\w.%+\-]+@[\w\-]+(?:\.[\w\-]+)+")
+
+
+def _error_for_log(error, *addresses) -> str:
+    """The text of a failed send for the log, with the sender and the recipients
+    (`addresses`, each one or several separated by commas) and any other address
+    in it shown by first letter and domain (_recipient_for_log). It never raises:
+    it is printed between two attempts to send."""
+    try:
+        text = str(error)
+        if os.environ.get("JOBHUNTER_LOG_RECIPIENT", "masked").strip().lower() == "full":
+            return text
+        known = {a.strip() for value in addresses for a in str(value or "").split(",") if "@" in a}
+        for address in sorted(known, key=len, reverse=True):          # a longer address first
+            shown = _recipient_for_log(address)
+            text = re.sub(re.escape(address), lambda m: shown, text, flags=re.IGNORECASE)
+        return _RE_ADDRESS.sub(lambda m: _recipient_for_log(m.group(0)), text)
+    except Exception:
+        return f"{type(error).__name__} (its text is left out of the log)"
+
+
 def send_email(jobs: list[dict], warnings: list[str] | None = None,
                notes: list[str] | None = None, by_hand: list[dict] | None = None) -> bool:
     """Send the digest. Returns True only on confirmed delivery - main.py uses
@@ -596,20 +623,23 @@ def send_email(jobs: list[dict], warnings: list[str] | None = None,
                 server.sendmail(gmail_user, gmail_to, msg.as_string())
                 sent = True
         except Exception as e:
+            # The server's answer can name the sender and the recipients: shown masked
+            # (2026-12-11, follow-up: _error_for_log).
             if not sent:
                 last_error = e
-                print(f"  [Email] attempt {attempt}/{len(_SMTP_RETRY_WAITS)} failed: {e}")
+                print(f"  [Email] attempt {attempt}/{len(_SMTP_RETRY_WAITS)} failed: "
+                      f"{_error_for_log(e, gmail_user, gmail_to)}")
                 if wait:
                     _time.sleep(wait)
                 continue
             # sendmail() returned, so Gmail accepted the message; only the
             # closing QUIT failed. Retrying here would send the digest twice.
-            print(f"  [Email] delivered; ignoring an error while closing: {e}")
+            print(f"  [Email] delivered; ignoring an error while closing: {_error_for_log(e, gmail_user, gmail_to)}")
         print(f"  [Email] Sent digest with {len(jobs)} jobs ({fresh_count} fresh"
               + (f", {listed} to check by hand" if by_hand else "") + f") to {_recipient_for_log(gmail_to)}"
               + (f" (attempt {attempt})" if attempt > 1 else ""))
         return True
-    print(f"  [Email] Failed: {last_error}")
+    print(f"  [Email] Failed: {_error_for_log(last_error, gmail_user, gmail_to)}")
     return False
 
 
