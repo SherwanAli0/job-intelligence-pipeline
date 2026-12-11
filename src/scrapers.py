@@ -5907,24 +5907,25 @@ LINKEDIN_REPORT: dict = {}
 # main drops many rows on their title alone later: of the 269 LinkedIn rows of
 # those runs in the audit, 72 fell to the Full-time title filter and 17 to the
 # Employment-form filter. Now the lane asks no page for a card main drops on its
-# title alone, by main's own checks (the hooks below, set by main.node_scrape and
-# main.read_linkedin_only like TITLE_IS_TECH): a form that is no job here (a
-# thesis, an Ausbildung, a PhD, freelance work), and a title with no student,
-# internship or part-time word and no tech work that names a non-tech role (the
-# Full-time title filter's words) or a lead, head, manager or consultant one.
-# Such a card counts as skipped on title and goes on without text; main drops it
-# under the same filter, and the later text fetch never asks it, as those filters
-# run before it. The Full-time title filter as a whole is not used: "IT-Service-
-# Mitarbeiter (m/w/d)" and "Research assistant with a bachelor's degree" got
-# their student or part-time form from the ad text alone. Without the hooks (a
-# test without main) every page is asked as before. JOBHUNTER_LINKEDIN_TEXT_GATE=off
+# title whatever its ad says, by main's own check (the hook below, set by
+# main.node_scrape and main.read_linkedin_only like TITLE_IS_TECH): a form that is
+# no job here (a thesis, an Ausbildung, a PhD, freelance work), which main's
+# Employment-form filter reads from the title alone. Such a card counts as skipped
+# on title and goes on without text; main drops it under the same filter, and the
+# later text fetch never asks it, as that filter runs before it. The Full-time
+# title filter is not used: it drops a row only as a full-time one, and main takes
+# the form from the ad text too ("IT-Service-Mitarbeiter (m/w/d)" and "Research
+# assistant with a bachelor's degree" got their student or part-time form from it
+# alone). A first version also skipped a title without a student, part-time or
+# tech word that named a non-tech, lead, manager or consultant role. The check of
+# 2026-12-11 found "IT Support (m/w/d)" and "Junior IT Consultant (m/w/d)" among
+# those, which main keeps once their ad says Werkstudent, so such a card was
+# dropped on its title and lost. Kept to titles that say full-time themselves,
+# which no ad text can change, that part would have spared no page of the 921
+# LinkedIn rows of 10 and 11 December, so it is gone. Without the hook (a test
+# without main) every page is asked as before. JOBHUNTER_LINKEDIN_TEXT_GATE=off
 # asks a page for every unseen card, as before.
 TITLE_FORM_OK = None          # title -> does main's Employment-form filter let it through?
-TITLE_FULLTIME_OUT = None     # title -> does main's Full-time title filter drop it without its ad text? (narrow)
-# The words of a lead, head, manager or consultant role (TITLE_FULLTIME_OUT), as
-# whole words: "Projektmanager" or "Halbleiter" is none of them.
-LI_LEAD_TITLE = re.compile(r"\b(?:lead(?:er)?s?|head|manager(?:in)?|consultant|leiter(?:in)?|berater(?:in)?)\b",
-                           re.IGNORECASE)
 
 
 def linkedin_text_gate_on() -> bool:
@@ -5933,13 +5934,12 @@ def linkedin_text_gate_on() -> bool:
 
 def _li_title_skips(title: str) -> bool:
     """Does the lane leave the job page of a card with this title unasked (the
-    text gate, 2026-12-11)? Only on main's word: a hook that fails asks the page."""
+    text gate, 2026-12-11)? Only on main's word, for a title main drops whatever
+    its ad says: a hook that fails asks the page."""
     if not linkedin_text_gate_on():
         return False
     try:
-        if TITLE_FORM_OK is not None and not TITLE_FORM_OK(title):
-            return True
-        return TITLE_FULLTIME_OUT is not None and bool(TITLE_FULLTIME_OUT(title))
+        return TITLE_FORM_OK is not None and not TITLE_FORM_OK(title)
     except Exception:
         return False
 
