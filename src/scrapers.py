@@ -4772,10 +4772,10 @@ def _decode_strict(raw: bytes, codec: str):
 def _response_text(r) -> str:
     """The text of a response, decoded by its real character set (see above).
     An answer without bytes (a fake, or a body already read) gives r.text."""
-    raw = getattr(r, "content", None)
-    if not isinstance(raw, (bytes, bytearray)) or not raw:
-        return getattr(r, "text", "") or ""
     try:
+        raw = getattr(r, "content", None)
+        if not isinstance(raw, (bytes, bytearray)) or not raw:
+            return getattr(r, "text", "") or ""
         raw = bytes(raw)
         for bom, codec in _BOMS:
             if raw.startswith(bom):
