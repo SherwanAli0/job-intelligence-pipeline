@@ -1659,6 +1659,61 @@ _RE_DEGREE_FINISHED = re.compile(
     re.IGNORECASE,
 )
 
+# ...unless a negation stands before the word (2026-12-11). Four Munich Re
+# internships from LinkedIn were dropped at 01:17 on 11 December, two of them AI
+# engineering, on "the first master's degree may not have been completed
+# before/during the entire internship": the bare word "completed" counted as a
+# finished degree, so the exemption for an internship held by a student was
+# skipped, while the sentence asks for someone still studying. Now, in an
+# internship or student job, a finished-word counts only when it stands in the
+# degree's own clause (the 80 characters around it, cut at the end of a sentence
+# or a semicolon) and no negation ("not", "not yet", "must not", "may not",
+# "nicht", "noch nicht", "kein") stands in the 30 characters before it; without
+# one the degree is the one being studied for, as before. "A completed master's
+# degree is required" still drops. JOBHUNTER_MASTERS_NOT_YET=off reads the 80
+# characters around the degree as before.
+_RE_DEGREE_NEGATION = re.compile(r"\b(?:not|nicht|kein\w*)\b")
+_RE_NEGATION_LIFTED = re.compile(r"\bunless\b|\bes\s+sei\s+denn\b")
+_RE_CLAUSE_END = re.compile(r"[;!?\n•]|\.(?=\s|$)")
+# A dot that ends a short abbreviation ends no sentence: "M.Sc.", "e.g.", "z.B.", "Dr.".
+_RE_ABBREVIATION_END = re.compile(r"(?:^|[\s(./])[a-z]{1,2}$")
+_NEGATION_REACH = 30
+
+
+def _masters_not_yet_on() -> bool:
+    return os.environ.get("JOBHUNTER_MASTERS_NOT_YET", "on").strip().lower() != "off"
+
+
+def _degree_clause(text: str, start: int, end: int, reach: int = 80) -> tuple[int, int]:
+    """Where the clause of the degree named at text[start:end] begins and ends:
+    the `reach` characters around it, cut at the end of a sentence or a semicolon."""
+    lo, hi = max(0, start - reach), min(len(text), end + reach)
+
+    def ends_here(m) -> bool:
+        return m.group() != "." or not _RE_ABBREVIATION_END.search(text[max(0, m.start() - 4):m.start()])
+    a = lo
+    for m in _RE_CLAUSE_END.finditer(text, lo, start):
+        if ends_here(m):
+            a = m.end()
+    b = hi
+    for m in _RE_CLAUSE_END.finditer(text, end, hi):
+        if ends_here(m):
+            b = m.start()
+            break
+    return a, b
+
+
+def _finished_in_clause(text: str, a: int, b: int) -> bool:
+    """A finished-word in text[a:b] without a negation in the 30 characters before
+    it (in the clause). "not ... unless ... completed" lifts the negation."""
+    for f in _RE_DEGREE_FINISHED.finditer(text, a, b):
+        before = text[max(a, f.start() - _NEGATION_REACH):f.start()]
+        negations = list(_RE_DEGREE_NEGATION.finditer(before))
+        if negations and not _RE_NEGATION_LIFTED.search(before[negations[-1].end():]):
+            continue
+        return True
+    return False
+
 # Softening / preference phrases - if any appear in the surrounding window
 # (±80 chars), the degree mention is treated as nice-to-have, not required.
 _MASTERS_SOFTENING = (
@@ -1737,6 +1792,7 @@ def _no_masters_required(j: dict) -> bool:
     # looking for a Master's student", "suited to students considering a
     # future PhD") unless the words next to it say it has to be finished.
     studying = j.get("_form") in ("student", "internship")
+    not_yet = studying and _masters_not_yet_on()
 
     for pat in _MASTERS_TRIGGER_PATTERNS:
         for m in re.finditer(pat, text):
@@ -1744,7 +1800,12 @@ def _no_masters_required(j: dict) -> bool:
             end   = min(len(text), m.end() + 80)
             window = text[start:end]
 
-            if studying and not _RE_DEGREE_FINISHED.search(window):
+            if not_yet:
+                # Finished only by a finished-word of its own clause that no negation
+                # comes before ("may not have been completed"): 2026-12-11, see above.
+                if not _finished_in_clause(text, *_degree_clause(text, m.start(), m.end())):
+                    continue
+            elif studying and not _RE_DEGREE_FINISHED.search(window):
                 continue
 
             # Exclusion context? skip this occurrence.
@@ -2172,6 +2233,36 @@ def _tag_where(j: dict) -> dict:
 _BARE_COUNTRY_LOCATIONS = {"", "germany", "deutschland", "de", "ger", "germany de",
                            "deutschland de", "bundesweit", "nationwide", "nan", "none"}
 
+# A remark in brackets that says the place is not known (2026-12-11). The web
+# search writes a place it did not find with a remark: "Germany (site not stated
+# in result)", "Germany (location not confirmed in snippet)", "Germany (location
+# not stated in the search result)". The bare-country test below compared the
+# whole cleaned place with the set above, so three working-student rows (AI and
+# automation, data and analytics, prompting and AI roll-out; 00:24, 03:52 and
+# 06:26 on 11 December) were dropped as on-site outside North Rhine-Westphalia
+# while a bare "Germany" would have been kept as unknown. A bracket whose words
+# say so (not, unknown, unclear, several, multiple, various, tbd, nicht,
+# unbekannt) is now cut before that test; a bracket that names a place stays,
+# and a named place is judged earlier in the function, as before. A row known by
+# title only then goes to the list to check by hand with its place unknown, a row
+# with its text on to the next filters and the scorer's location pre-screen.
+# JOBHUNTER_PLACE_REMARK=off compares the place as before.
+_PLACE_UNKNOWN_WORDS = frozenset({"not", "unknown", "unclear", "several", "multiple", "various", "tbd",
+                                  "nicht", "unbekannt"})
+_RE_PLACE_REMARK = re.compile(r"\(([^()]*)(?:\)|$)")
+
+
+def _place_remark_on() -> bool:
+    return os.environ.get("JOBHUNTER_PLACE_REMARK", "on").strip().lower() != "off"
+
+
+def _without_place_remark(loc: str) -> str:
+    """The place without a bracketed remark that says it is not known (see above)."""
+    def cut(m):
+        words = set(re.findall(r"[a-zäöüß]+", m.group(1).lower()))
+        return " " if words & _PLACE_UNKNOWN_WORDS else m.group(0)
+    return _RE_PLACE_REMARK.sub(cut, loc or "")
+
 
 def _is_in_focus_area(j: dict) -> bool:
     """Owner's rule (2026-09-07, restated 2026-10-06): remote or hybrid
@@ -2211,6 +2302,9 @@ def _is_in_focus_area(j: dict) -> bool:
     # the 2026-10-06 behaviour.
     if os.environ.get("JOBHUNTER_UNKNOWN_LOCATION", "keep").strip().lower() == "drop":
         return False
+    # "Germany (site not stated in result)" is a bare country too (2026-12-11, see above).
+    if _place_remark_on():
+        loc = _without_place_remark(loc)
     bare = re.sub(r"[^a-zäöüß]+", " ", loc).strip()
     if bare in _BARE_COUNTRY_LOCATIONS:
         j["_where_unknown"] = True
