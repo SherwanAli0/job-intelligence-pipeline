@@ -341,7 +341,7 @@ class TestTheTitle:
         text = "Als Praktikant unterstützt du unser Team bei Data Science Projekten."
         assert ad_page.title_matches("Werkstudent Data Science", text, text=True)
 
-    # Edge cases found in the final check of 11 December.
+    # Edge cases found on 11 December.
     def test_a_title_of_role_words_only_needs_its_role_named(self):
         assert ad_page.title_matches("Werkstudent (m/w/d)", "Werkstudent Einkauf (m/w/d)")
         assert not ad_page.title_matches("Werkstudent (m/w/d)", "Karriere bei uns")
@@ -397,8 +397,8 @@ class TestListsAndAds:
         assert ad_page.reads_as_ad("Wir suchen dich. Erste Erfahrung mit Python.")              # two ad phrases
 
 
-# Real ads that carry a list of titles (found in the final check of 11 December: 4 of 1,191 saved real ads
-# were read as a list of jobs). The pages copy their shapes with invented employers and lines.
+# Real ads that carry a list of titles (found on 11 December: 4 of 1,191 real ads saved from 30 November to
+# 11 December were read as a list of jobs). The pages copy their shapes with invented employers and lines.
 SIMILAR_TITLE = "Werkstudent IT-Beratung Logistik (m/w/d)"
 _SIMILAR_BODY = (
     "<p>Das Beispiel Systemhaus betreut die IT von Kliniken und Verwaltungen in ganz Deutschland. Für unser Team "
@@ -468,6 +468,7 @@ class TestAnAdThatCarriesAListOfTitles:
         assert ad_page.own_sections("Deine Aufgaben\nDu baust Modelle.\nDein Profil\nPython.")
         assert ad_page.own_sections("Ihre Qualifikationen\nNeugier.\nWir bieten\nBetreuung.")
         assert not ad_page.own_sections("Mein Profil\nMeine Bewerbungen\nBenefits\nFilter")
+        assert not ad_page.own_sections("Company profile\nView profile\nBenefits\nOpen roles")
         assert not ad_page.own_sections("Was wir bieten\nObstkorb und Jobticket\nBenefits")
         board = _html("Werkstudent Datenanalyse Jobs | Beispiel Jobbörse", "<main><h1>Werkstudent Datenanalyse</h1>"
                       + "<p>Finde Jobs für Studierende in deiner Nähe. Wir zeigen dir jeden Tag neue Angebote aus der "
@@ -483,7 +484,7 @@ class TestAnAdThatCarriesAListOfTitles:
         assert (text, why) == ("", ad_page.WHY_LIST)
 
 
-# Real ads that did not read as an ad (found in the final check of 11 December: 21 of 1,191 saved real ads).
+# Real ads that did not read as an ad (found on 11 December: 21 of the same 1,191 saved real ads).
 INSTITUTE_TITLE = "Studentische Hilfskraft Messdatenauswertung (m/w/d)"
 INSTITUTE_AD = _html(
     f"{INSTITUTE_TITLE} | Beispiel-Institut",

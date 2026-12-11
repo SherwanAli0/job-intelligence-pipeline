@@ -298,10 +298,11 @@ def _title_mark(line: str) -> bool:
 # with sections of two kinds, one of them its tasks or its profile, and a
 # heading that names the job is the ad, whatever list of titles it carries:
 # 4 of 1,191 saved real ads were read as a list of jobs, a block of similar
-# jobs after the ad (BWI), the trades a school internship can be done in,
-# or sentences with "Praktikant:in". The pages of 10 and 11 December and of
+# jobs after the ad, the trades a school internship can be done in, or
+# sentences with "Praktikant:in". The pages of 10 and 11 December and of
 # 30 November to 4 December that are lists have no such sections. A line of
-# an account menu ("Mein Profil") is no section.
+# an account menu or a link ("Mein Profil", "Company profile") is no
+# section.
 _OWN_SECTIONS = (
     ("tasks", re.compile(
         r"\b(?:aufgaben|aufgabengebiet|tatigkeiten|tasks|responsibilities|duties|what you will do"
@@ -319,7 +320,7 @@ _OWN_SECTIONS = (
                          r"|was wir fur dich bereithalten|was wir fur sie bereithalten)\b")),
 )
 _OWN_SECTION_WORDS = 6          # a heading line of the ad's own sections has at most this many words
-_ACCOUNT_LINE = re.compile(r"(?:mein|meine|my)\b")
+_ACCOUNT_LINE = re.compile(r"(?:mein|meine|my|company|employer|view|edit)\b")
 
 
 def own_sections(text: str) -> bool:

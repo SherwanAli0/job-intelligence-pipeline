@@ -173,10 +173,10 @@ class TestTheOrderOfTheSteps:
         assert scrapers._response_text(_Text()) == "<p>Köln</p>"
 
 
-class TestTheEdgesFoundInTheFinalCheck:
-    """Found in the final check of 11 December: the last step read every page that was not clean UTF-8 as
-    windows-1252, an XML feed's own declaration was not read, and a wrong <meta charset="utf-16"> turned a
-    UTF-8 page into CJK characters."""
+class TestTheEdgesOfTheSteps:
+    """Found on 11 December in answers built the way requests builds them: the last step read every page
+    that was not clean UTF-8 as windows-1252, an XML feed's own declaration was not read, and a wrong
+    <meta charset="utf-16"> turned a UTF-8 page into CJK characters."""
 
     def test_a_utf8_page_with_one_broken_byte_and_no_charset_keeps_its_umlauts(self):
         body = AD.encode("utf-8").replace(b"Englisch", b"Engl\xffisch")
