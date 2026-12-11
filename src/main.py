@@ -4961,36 +4961,46 @@ def _workday_legacy_stats() -> dict:
     stats, 2026-12-11): employers asked and with jobs, how each read ended
     ("read", "refused", "no data centre", "not asked"), the answers by status and
     the employers that refused. Empty when the source did not run, or with
-    JOBHUNTER_WORKDAY_LEGACY_REFUSALS=off."""
+    JOBHUNTER_WORKDAY_LEGACY_REFUSALS=off. Since the follow-up of 2026-12-11 a
+    report of another shape never stops the record: answers that are not a dict
+    of dicts and counts that are no number are left out, and anything else that
+    fails gives an empty entry (node_persist calls this after the email and the
+    seen file, and a raise lost the run's statistics line)."""
     try:
         import scrapers as _scrapers
         report = dict(_scrapers.WORKDAY_LEGACY_REPORT)
     except Exception:
         return {}
-    ends: dict = {}
-    answers: dict = {}
-    refused: list = []
-    with_jobs = 0
-    for name, note in report.items():
-        if not isinstance(note, dict):
-            continue
-        end = str(note.get("end") or "")
-        kind = "not asked" if end.startswith("not asked") else (end or "read")
-        ends[kind] = ends.get(kind, 0) + 1
-        if end == "refused":
-            refused.append(str(name))
-        if note.get("jobs"):
-            with_jobs += 1
-        for per in (note.get("answers") or {}).values():
-            for status, n in (per or {}).items():
-                try:
-                    answers[str(status)] = answers.get(str(status), 0) + int(n)
-                except (TypeError, ValueError):
-                    continue
-    if not ends:
+    try:
+        ends: dict = {}
+        answers: dict = {}
+        refused: list = []
+        with_jobs = 0
+        for name, note in report.items():
+            if not isinstance(note, dict):
+                continue
+            end = str(note.get("end") or "")
+            kind = "not asked" if end.startswith("not asked") else (end or "read")
+            ends[kind] = ends.get(kind, 0) + 1
+            if end == "refused":
+                refused.append(str(name))
+            if note.get("jobs"):
+                with_jobs += 1
+            hosts = note.get("answers")
+            for per in (hosts.values() if isinstance(hosts, dict) else ()):
+                for status, n in (per.items() if isinstance(per, dict) else ()):
+                    try:
+                        answers[str(status)] = answers.get(str(status), 0) + int(n)
+                    except (TypeError, ValueError, OverflowError):
+                        continue
+        if not ends:
+            return {}
+        return {"employers": sum(ends.values()), "with_jobs": with_jobs, "ends": ends,
+                "answers": dict(sorted(answers.items())), "refused": sorted(refused)}
+    except Exception as e:
+        print(f"[Run stats] the older Workday source's report could not be read ({type(e).__name__}): "
+              "recorded as empty")
         return {}
-    return {"employers": sum(ends.values()), "with_jobs": with_jobs, "ends": ends,
-            "answers": dict(sorted(answers.items())), "refused": sorted(refused)}
 
 
 def _detect_platform() -> str:
