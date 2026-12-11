@@ -2313,7 +2313,55 @@ WORKDAY_KEYWORDS = [
     "artificial intelligence", "data engineer", "NLP",
 ]
 
+# -- The older Workday source after a refusal (2026-12-11) ---------------------
+# For each of its six keywords this source asked wd3, wd5 and wd1 in turn and
+# went on after any answer other than 200, without a word in the log and without
+# a wait. It is no slow source, so it runs in every run (about 27 a day), and an
+# employer that refused could get up to 18 requests within seconds. "[Workday]
+# Covestro: 0 (check tenant/site or Cloudflare-blocked)" stood in 8 of the 12
+# runs of 10 to 11 December, with 17 to 20 jobs in the others, and what it was
+# answered was not logged. Now the data centres are asked in order only until
+# one answers 200, and then only that one for the other keywords. A refusal
+# (429, 403, 503, 451) leaves the employer alone for the rest of the run, no
+# other keyword and no other data centre, and goes to the later text fetch
+# (_wd_refuse), which then asks none of its pages. Any other answer (404, 400,
+# 422, ...) moves on to the next data centre while none has answered 200, and
+# with none left the employer ends; a 500, 502 or 504 ends only that keyword. An
+# employer one of whose hosts asked the Workday reader for a longer wait in this
+# run is not asked at all (_wd_asked_to_wait), as in both passes of the reader.
+# What each employer answered is counted per host and status, said in its log
+# line and kept in WORKDAY_LEGACY_REPORT. JOBHUNTER_WORKDAY_LEGACY_REFUSALS=off
+# asks as before; with JOBHUNTER_REFUSALS_LEFT_ALONE=off a refusal counts as any
+# other answer, and _wd_refuse keeps nothing.
+_WD_LEGACY_DCS = ("wd3", "wd5", "wd1")
+_WD_LEGACY_REFUSED = (429, 403, 503, 451)
+_WD_LEGACY_KEYWORD_ONLY = (500, 502, 504)
+WORKDAY_LEGACY_REPORT: dict = {}     # employer -> what it answered in this run, and its jobs
+
+
+def workday_legacy_refusals() -> bool:
+    return os.environ.get("JOBHUNTER_WORKDAY_LEGACY_REFUSALS", "on").strip().lower() != "off"
+
+
+def _wd_legacy_postings(data: dict, tenant: str, site: str, company_name: str, dc: str,
+                        out: list[dict]) -> None:
+    """The postings of one list answer of the older source, as rows appended to `out`."""
+    for item in data.get("jobPostings", []):
+        title = item.get("title", "")
+        location = item.get("locationsText", "Germany")
+        path = item.get("externalPath", "")
+        # externalPath starts with /job/: the link had it twice
+        # ("/{site}/job//job/...") until 2026-12-09 (_wd_job_link).
+        host = f"{tenant}.{dc}.myworkdayjobs.com"
+        job_url = ("" if not path else _wd_job_link(host, site, path) if _wd_site_links()
+                   else f"https://{host}/{site}/job/{path}")
+        if title:
+            out.append(job(title, company_name, location, job_url, "Workday"))
+
+
 def _scrape_workday_tenant(tenant: str, site: str, company_name: str) -> list[dict]:
+    if workday_legacy_refusals():
+        return _wd_legacy_tenant(tenant, site, company_name)
     results = []
     for keyword in WORKDAY_KEYWORDS:
         try:
@@ -2329,30 +2377,96 @@ def _scrape_workday_tenant(tenant: str, site: str, company_name: str) -> list[di
                 if r.status_code != 200:
                     continue
                 data = r.json()
-                for item in data.get("jobPostings", []):
-                    title = item.get("title", "")
-                    location = item.get("locationsText", "Germany")
-                    path = item.get("externalPath", "")
-                    # externalPath starts with /job/: the link had it twice
-                    # ("/{site}/job//job/...") until 2026-12-09 (_wd_job_link).
-                    host = f"{tenant}.{dc}.myworkdayjobs.com"
-                    job_url = ("" if not path else _wd_job_link(host, site, path) if _wd_site_links()
-                               else f"https://{host}/{site}/job/{path}")
-                    if title:
-                        results.append(job(title, company_name, location, job_url, "Workday"))
+                _wd_legacy_postings(data, tenant, site, company_name, dc, results)
                 break  # found working datacenter
         except Exception:
             continue
     return results
 
 
+def _wd_legacy_tenant(tenant: str, site: str, company_name: str) -> list[dict]:
+    """One employer of the older source with refusals left alone (2026-12-11, see
+    above). What it answered goes to WORKDAY_LEGACY_REPORT[company_name]."""
+    results: list[dict] = []
+    answers: dict = {}                       # "tenant.dc" -> {status: count}
+    note = WORKDAY_LEGACY_REPORT[company_name] = {"answers": answers, "end": ""}
+    hosts = {dc: f"{tenant}.{dc}.myworkdayjobs.com" for dc in _WD_LEGACY_DCS}
+    for dc, host in hosts.items():
+        if _wd_asked_to_wait(host):
+            note["end"] = f"not asked: {tenant}.{dc} asked the Workday reader for a longer wait in this run"
+            return results
+
+    def count(dc: str, status) -> None:
+        per = answers.setdefault(f"{tenant}.{dc}", {})
+        per[str(status)] = per.get(str(status), 0) + 1
+
+    left_alone = refusals_left_alone()
+    found = ""                               # the data centre that answered 200
+    gone: set = set()                        # data centres whose answer said the board is not there
+    for keyword in WORKDAY_KEYWORDS:
+        for dc in ((found,) if found else tuple(d for d in _WD_LEGACY_DCS if d not in gone)):
+            payload = {"appliedFacets": {}, "limit": 20, "offset": 0, "searchText": keyword}
+            try:
+                r = _guarded_post(f"https://{hosts[dc]}/wday/cxs/{tenant}/{site}/jobs", json=payload,
+                                  headers=HEADERS, timeout=10)
+            except Exception:
+                count(dc, "error")
+                break                        # a failed request ends only this keyword, as before
+            status = r.status_code
+            count(dc, status)
+            if status == 200:
+                found = dc
+                try:
+                    _wd_legacy_postings(r.json(), tenant, site, company_name, dc, results)
+                except Exception:
+                    pass
+                break
+            if left_alone and status in _WD_LEGACY_REFUSED:
+                _wd_refuse(hosts[dc])        # the later text fetch asks none of its pages
+                note["end"] = "refused"
+                return results
+            if found or status in _WD_LEGACY_KEYWORD_ONLY:
+                break                        # ends only this keyword
+            gone.add(dc)                     # not here: the next data centre
+        if not found and len(gone) == len(_WD_LEGACY_DCS):
+            note["end"] = "no data centre"
+            return results
+    return results
+
+
+def _wd_legacy_line(jobs: list, note: dict) -> str:
+    """'12 jobs (answers: 200 x6)', '0 (answers: 429 x1 on acme.wd3; left alone for
+    the run)': one employer of the older source in the log (2026-12-11)."""
+    end = note.get("end") or ""
+    if end.startswith("not asked"):
+        return f"0 ({end})"
+    by_status: dict = {}
+    for host, per in note.get("answers", {}).items():
+        for status, n in per.items():
+            entry = by_status.setdefault(status, [0, []])
+            entry[0] += n
+            entry[1].append(host)
+    said = ", ".join(f"{status} x{n}" + ("" if status == "200" else " on " + " and ".join(where))
+                     for status, (n, where) in by_status.items()) or "none"
+    tail = {"refused": "; left alone for the run",
+            "no data centre": "; no data centre answers: check tenant/site"}.get(end, "")
+    return f"{f'{len(jobs)} jobs' if jobs else '0'} (answers: {said}{tail})"
+
+
 def scrape_workday() -> list[dict]:
     results = []
+    paced = workday_legacy_refusals()
+    if paced:
+        WORKDAY_LEGACY_REPORT.clear()
     for tenant, site, name in WORKDAY_TENANTS:
         try:
             jobs = _scrape_workday_tenant(tenant, site, name)
             results.extend(jobs)
-            if jobs:
+            note = WORKDAY_LEGACY_REPORT.get(name) if paced else None
+            if note is not None:
+                note["jobs"] = len(jobs)
+                print(f"  [Workday] {name}: {_wd_legacy_line(jobs, note)}")
+            elif jobs:
                 print(f"  [Workday] {name}: {len(jobs)} jobs")
             else:
                 print(f"  [Workday] {name}: 0 (check tenant/site or Cloudflare-blocked)")
@@ -7635,6 +7749,15 @@ def _bund_items(xml: str) -> list[dict]:
     return out
 
 
+# 2026-12-11: every one of the 60 requests of the 12 runs of 10 to 11 December
+# answered HTTP 404 (five searches a run, about 135 requests a day), and the
+# source has given no row since 13 November. The first 404 now ends the source
+# for the run: one request a run until the search address is repaired by hand.
+# JOBHUNTER_BUND_STOP_ON_404=off asks all five searches, as before.
+def bund_stop_on_404() -> bool:
+    return os.environ.get("JOBHUNTER_BUND_STOP_ON_404", "on").strip().lower() != "off"
+
+
 def scrape_bund_rss() -> list[dict]:
     out: list[dict] = []
     seen: set[str] = set()
@@ -7649,6 +7772,10 @@ def scrape_bund_rss() -> list[dict]:
             r = _guarded_get(_BUND_RSS.format(q=q.replace(" ", "+")), headers=HEADERS, timeout=30)
             if r.status_code != 200:
                 print(f"  [service.bund.de] '{q}' HTTP {r.status_code}")
+                if r.status_code == 404 and bund_stop_on_404():
+                    print("  [service.bund.de] search address answers 404; no federal postings since 13 Nov; "
+                          "repair by hand")
+                    break
                 continue
             for it in _bund_items(r.text):
                 if it["link"] in seen:
