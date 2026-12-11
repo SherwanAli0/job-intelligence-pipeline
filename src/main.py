@@ -856,7 +856,16 @@ def _text_judged(j: dict) -> bool:
     marked seen with it, and a stub kept against an ad with text is lost when
     its page cannot be fetched. Such copies stay two rows until the last merge
     in node_rank, after both were read and scored."""
-    return bool(j.get("_by_hand")) or _ad_language(j) != ""
+    return _title_only(j) or _ad_language(j) != ""
+
+
+def _title_only(j: dict) -> bool:
+    """Known by title only: its site refuses the page (_by_hand), or, since
+    2026-12-11 (follow-up), its page is not the ad and it keeps only a snippet
+    (_page_not_ad). Such a copy never wins against a copy with its ad text: an
+    English snippet kept over a German copy with the whole ad listed the job by
+    hand instead of judging it. JOBHUNTER_WEB_AD_CHECK=off reads _by_hand alone."""
+    return bool(j.get("_by_hand")) or _page_not_ad(j)
 
 
 def _copy_note(j: dict) -> dict:
@@ -990,10 +999,11 @@ def _dedup_cross_source(jobs: list[dict]) -> list[dict]:
 
 def _better_copy(j: dict, prior: dict, identity: bool = True) -> bool:
     """Should copy j be kept instead of prior? Decided before any score."""
-    if bool(j.get("_by_hand")) != bool(prior.get("_by_hand")):
-        # One copy is known by title only (its site refuses the page),
-        # the other can be read and scored: the readable one stays.
-        return bool(prior.get("_by_hand"))
+    if _title_only(j) != _title_only(prior):
+        # One copy is known by title only (its site refuses the page, or its
+        # page is not the ad), the other can be read and scored: the readable
+        # one stays.
+        return _title_only(prior)
     cur_focus, prv_focus = _in_focus(j), _in_focus(prior)
     if cur_focus != prv_focus:
         return cur_focus
@@ -4646,17 +4656,45 @@ def _near_towns(location: str) -> frozenset:
     return frozenset(found)
 
 
+# A part of a place that says how the work is done or that no town is stated
+# ("on-site", "flexible: partly on-site", "site not stated in result") is no town
+# for the emailed memory (2026-12-11, follow-up). Web-search rows write their place
+# that way, and _place_keys kept such a part as a place, so an emailed record
+# "Bonn, Germany (on-site)" and a new ad "Köln, Germany (on-site)" shared "on-site"
+# and the Köln role was blocked as emailed before. Only a known town in such a
+# part counts, as for the roles listed by hand (_hand_places). A side left without
+# a town names none, as a record without a place. JOBHUNTER_PLACE_REMARK=off keeps
+# such parts as places, as before.
+def _site_towns(keys) -> frozenset:
+    keys = frozenset(keys or ())
+    if not _place_remark_on():
+        return keys
+    _, towns = _place_lists()
+    known = towns | frozenset(_PLACE_ALIAS.values())
+    out = set()
+    for key in keys:
+        if key in known or not _RE_HAND_NOT_A_TOWN.search(key):
+            out.add(key)
+            continue
+        for word in re.findall(r"[a-z]+", key):
+            word = _PLACE_ALIAS.get(word, word)
+            if word in known:
+                out.add(word)
+    return frozenset(out)
+
+
 def _record_places(rec: dict):
     """The towns an emailed record names (its place, its title, the other
     sites merged into it), or None when it names none: records written
     before 2026-12-01 carry no place at all. Since 2026-12-11 also a town
-    named after "bei" and the like (_near_towns)."""
+    named after "bei" and the like (_near_towns), and no remark such as
+    "on-site" (_site_towns)."""
     if not isinstance(rec.get("location"), str):
         return None
     places = set(_named_places(str(rec.get("title") or ""), rec["location"])) | _near_towns(rec["location"])
     for p in _str_list(rec.get("also_places")):
         places |= _place_keys(p) | _near_towns(p)
-    return frozenset(places) or None
+    return _site_towns(places) or None
 
 
 def _record_site(rec: dict) -> dict:
@@ -5915,7 +5953,8 @@ def node_filter(state: dict) -> dict:
         sites: the same role was emailed for other towns only."""
         key_sites, loose_sites, identity = sites
         # ...with the town after "bei" and the like (2026-12-11, _near_towns).
-        here = _named_places(j.get("title") or "", j.get("location") or "") | _near_towns(j.get("location") or "")
+        here = _site_towns(_named_places(j.get("title") or "", j.get("location") or "")
+                           | _near_towns(j.get("location") or ""))
         found, checks = [], []
         if _digest_key(j) in blocked:
             checks.append((key_sites.get(_digest_key(j)), here, ""))
@@ -5929,7 +5968,8 @@ def node_filter(state: dict) -> dict:
                 j["_drop_note"] = copy_note
                 return None
             key = str(e.get("key") or "")
-            copy_here = _place_keys(str(e.get("location") or "")) | _near_towns(str(e.get("location") or ""))
+            copy_here = _site_towns(_place_keys(str(e.get("location") or ""))
+                                    | _near_towns(str(e.get("location") or "")))
             if key in blocked:
                 checks.append((key_sites.get(key), copy_here, copy_note))
             elif key and _loose_from_key(key) in blocked_loose:
