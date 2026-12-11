@@ -11,7 +11,11 @@ the list to check by hand (follow-up of 11 December 2026).
 2. The text read from such a page is kept on the row (`_page_text`), and the place checks read it after
    the snippet: a real ad with a block of similar jobs, read as a list of jobs, is not dropped for its
    place, also when it waits for a place in the list and comes back in the next run.
-3. With the switch off (JOBHUNTER_WEB_AD_CHECK) everything is as on 10 December.
+3. A LinkedIn card without its text whose title names no form waits for the text before the Full-time
+   title filter, as rows wait before the Tech-relevance and Focus-area filters since 10 December: a card
+   handed over while the lane owed LinkedIn a wait is asked after the wait and judged on its ad.
+4. With the switches off (JOBHUNTER_WEB_AD_CHECK, JOBHUNTER_FORM_WAITS_FOR_TEXT) everything is as on
+   10 December.
 
 No test asks the model or a site: the real graph runs over storage in memory (the world of
 test_fixes_1209_text_fetch), the model is a fake, and every page answers from a script. Employers, titles,
@@ -28,7 +32,7 @@ import main
 import scrapers
 import web_search
 from test_fixes_1204_web_search import _posting
-from test_fixes_1209_text_fetch import _Resp, _board, _row, _seed
+from test_fixes_1209_text_fetch import LI, _Resp, _board, _li, _row, _seed
 from test_fixes_1209_text_fetch import _offline  # noqa: F401  (autouse: no connection out, a fresh run)
 from test_fixes_1209_text_fetch import world  # noqa: F401  (the whole run over storage in memory)
 
@@ -295,4 +299,86 @@ class TestARowThatWaitsKeepsItsPageText:
         assert second["by_hand"] == [row["id"]] and LIST_NOTE in second["html"]
         assert row["id"] in world.seen() and world.file("body_retry_jobs.json") == {}
         assert world.sites.count(WS_URL) == 0
+
+
+# -- 3. a LinkedIn card without its text waits for it before the Full-time title filter ---------------------
+IT_SUPPORT = "IT Support (m/w/d)"
+LI_PAGE = ('<html><head><script type="application/ld+json">'
+           + json.dumps({"@context": "https://schema.org", "@type": "JobPosting", "title": IT_SUPPORT,
+                         "description": "<p>We are looking for a working student for our IT team in Bonn. You support "
+                                        "colleagues with Python scripts, SQL queries and first-level IT support, 16 "
+                                        "to 20 hours per week next to your studies. You are enrolled at a university "
+                                        "in computer science or a related field and you speak English fluently.</p>"})
+           + "</script></head><body></body></html>")
+LI_FULLTIME = LI_PAGE.replace("We are looking for a working student", "We are looking for a full-time colleague")
+
+
+def _serve(monkeypatch, world, pages):
+    """These links answer with their own page whenever the world's script for them says 200."""
+    def get(url, **kw):
+        r = world.sites.get(url, **kw)
+        return _Resp(200, pages[url]) if url in pages and r.status_code == 200 else r
+    monkeypatch.setattr(scrapers, "_guarded_get", get)
+
+
+def _lane_owes(monkeypatch, left=200):
+    """The LinkedIn lane ended on a refusal and owes LinkedIn a wait of which `left` seconds are left."""
+    monkeypatch.setattr(scrapers, "_li_clock", lambda: 1000.0)
+    return lambda: scrapers.LINKEDIN_REPORT.update(
+        pace_end=3.0, wait_owed={"wait_s": 240, "ladder": 3, "gave_up": False, "until_mono": 1000.0 + left})
+
+
+class TestALinkedInCardWaitsForItsText:
+    def test_a_handed_over_it_support_card_is_asked_after_the_owed_wait_and_scored(self, world, monkeypatch):
+        card = _row("li7", _li(7), title=IT_SUPPORT, company="Beispiel Systemhaus GmbH")
+        _serve(monkeypatch, world, {_li(7): LI_PAGE})
+        mail = world([card], before_scrape=_lane_owes(monkeypatch))
+        assert world.sites.times(LI) == [200.0]                             # after the wait the lane owed
+        assert mail["jobs"] == ["li7"] and world.model.asked_for(IT_SUPPORT) == 1
+        assert "li7" in world.seen()
+
+    def test_it_is_asked_after_the_cards_whose_title_passes(self, world, monkeypatch):
+        card = _row("li7", _li(7), title=IT_SUPPORT, company="Beispiel Systemhaus GmbH")
+        data = _row("li8", _li(8), title="Working Student Data Science (m/f/d)", company="Beispiel Daten GmbH")
+        _serve(monkeypatch, world, {_li(7): LI_PAGE})
+        mail = world([card, data])
+        assert [u for _t, u, _s in world.sites.asked] == [_li(8), _li(7)]
+        assert sorted(mail["jobs"]) == ["li7", "li8"]
+
+    def test_its_ad_saying_full_time_drops_it_after_the_text_arrives(self, world, monkeypatch):
+        card = _row("li7", _li(7), title=IT_SUPPORT, company="Beispiel Systemhaus GmbH")
+        _serve(monkeypatch, world, {_li(7): LI_FULLTIME})
+        assert world([card]) is None
+        assert world.sites.count(_li(7)) == 1 and world.model.calls == []
+        assert _audit(world)["li7"]["filter"] == "Full-time title filter"
+
+    def test_a_title_that_says_full_time_is_not_asked(self, world, monkeypatch):
+        card = _row("li8", _li(8), title="IT Support (m/w/d) Vollzeit", company="Beispiel Systemhaus GmbH")
+        _serve(monkeypatch, world, {_li(8): LI_PAGE})
+        assert world([card]) is None
+        assert world.sites.asked == [] and _audit(world)["li8"]["filter"] == "Full-time title filter"
+
+    def test_a_card_whose_page_never_answers_waits_and_is_dropped_on_its_title_when_its_attempts_end(
+            self, world, monkeypatch):
+        card = _row("li9", _li(9), title=IT_SUPPORT, company="Beispiel Systemhaus GmbH")
+        world.sites.scripts = {_li(9): [404] * 20}
+        asks = []
+        assert world([card]) is None
+        asks.append(world.sites.count(_li(9)))
+        assert world.file("body_retry.json") == {"li9": 1}                  # kept whole for its text
+        assert list(world.file("body_retry_jobs.json")) == ["li9"] and "li9" not in world.seen()
+        assert world([]) is None and world.file("body_retry.json") == {"li9": 2}
+        asks.append(world.sites.count(_li(9)))
+        assert world([]) is None                                             # the third attempt fails too
+        asks.append(world.sites.count(_li(9)))
+        assert 0 < asks[0] < asks[1] < asks[2]                              # its page asked in each run
+        assert _audit(world)["li9"]["filter"] == "Full-time title filter"   # not listed by hand
+        assert "li9" in world.seen() and world.file("body_retry_jobs.json") == {}
+
+    def test_switched_off_the_card_is_dropped_on_its_title_and_not_asked(self, world, monkeypatch):
+        monkeypatch.setenv("JOBHUNTER_FORM_WAITS_FOR_TEXT", "off")
+        card = _row("li7", _li(7), title=IT_SUPPORT, company="Beispiel Systemhaus GmbH")
+        _serve(monkeypatch, world, {_li(7): LI_PAGE})
+        assert world([card], before_scrape=_lane_owes(monkeypatch)) is None
+        assert world.sites.asked == [] and _audit(world)["li7"]["filter"] == "Full-time title filter"
 

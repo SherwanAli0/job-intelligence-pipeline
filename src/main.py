@@ -2353,6 +2353,11 @@ def _fill_missing_bodies_inner(jobs: list[dict]) -> list[str]:
             if (j.get("_stub") or _words(j) < _BODY_MIN_WORDS)
             and (j.get("url") or "").startswith("http")
             and not _page_not_ad(j)]
+    # A LinkedIn row whose form waits for its text (2026-12-11, _form_waits_for_text)
+    # is asked after the others: its title does not pass the Full-time title filter, so
+    # it never takes the place of a row whose title does, at the cap below or in the
+    # text fetch's time.
+    need = [j for j in need if not j.get("_form_waits")] + [j for j in need if j.get("_form_waits")]
     # A catch-up day re-reads weeks of employer boards at once; the normal
     # cap would leave most of that backlog unread.
     from config import is_catchup
@@ -5620,15 +5625,50 @@ def _page_not_ad_english(j: dict) -> bool:
     return _is_english_friendly(j)
 
 
+# -- A LinkedIn row waits for its text before the Full-time title filter (2026-12-11) ----
+# A LinkedIn card carries a title and a place; the ad text comes from the job page,
+# asked by the lane or, for a card it handed over without it, by the later text fetch
+# (_fill_missing_bodies). The Full-time title filter ran before that fetch and read the
+# form from the title alone, so a card whose title names no form counted as full-time
+# and was dropped for good when its title names no tech work ("IT Support (m/w/d)"),
+# also when its ad says Werkstudent: "IT-Service-Mitarbeiter (m/w/d)", a working-student
+# ad, was emailed at 60 on 10 December only because the lane had read its page. Since
+# 11 December a lane that ends on a refusal (10 of the 12 runs of 10 and 11 December)
+# hands every card still without text over. Now such a row (from LinkedIn, without ad
+# text, full-time by its title alone, and no full-time word in the title, which no text
+# could overturn) passes the filter untouched; the text fetch asks its page, after the
+# wait LinkedIn is owed, and the filter judges it once the text has come, with its form
+# read again from the text. Still without its text it waits as rows wait before the
+# Tech-relevance and Focus-area filters (_rows_wait_for_text_on), and when its attempts
+# end the filter judges it on its title (_by_hand_kept). JOBHUNTER_FORM_WAITS_FOR_TEXT=off
+# judges it on its title before the fetch, as on 10 December.
+def _form_waits_on() -> bool:
+    return os.environ.get("JOBHUNTER_FORM_WAITS_FOR_TEXT", "on").strip().lower() != "off"
+
+
+def _form_waits_for_text(j: dict) -> bool:
+    """Does the row wait for its text before the Full-time title filter (see
+    above)? Such a row is marked (_form_waits)."""
+    if (j.get("source") == "linkedin" and j.get("_form") == "full-time" and not j.get("_by_hand")
+            and _without_ad_text(j) and not _RE_FULL_TIME.search(j.get("title") or "")):
+        j["_form_waits"] = True
+        return True
+    return False
+
+
 def _by_hand_kept(rows: list[dict]) -> list[dict]:
     """The checks a title and a place can pass, for rows known by nothing
     else: tech work in the title, a place in Germany, and inside the focus
     area. A row without text counts as on-site, so that means North
     Rhine-Westphalia and the Bonn belt. Since 2026-12-11 the place checks also
-    read the text a page gave that is not the ad (_with_page_text)."""
+    read the text a page gave that is not the ad (_with_page_text), and a
+    LinkedIn row that waited for its text before the Full-time title filter
+    (_form_waits) must pass that filter on its title."""
     kept = []
     for j in rows:
-        if not _is_tech_relevant(j):
+        if j.get("_form_waits") and not _fulltime_title_ok(j):
+            why = "Full-time title filter"
+        elif not _is_tech_relevant(j):
             why = "Tech-relevance filter"
         elif not _attendable_with_page(j):
             why = "Location filter"
@@ -5826,7 +5866,10 @@ def node_filter(state: dict) -> dict:
                              "Web-search page filter (search results and job lists)")
     for j in new_jobs:
         j["_form"] = _job_form(j)
-    new_jobs = _apply_filter(new_jobs, _fulltime_title_ok,
+    # A LinkedIn row without its ad text whose title names no form passes until
+    # its text has come or its attempts end (2026-12-11, _form_waits_for_text).
+    form_waits = _form_waits_on()
+    new_jobs = _apply_filter(new_jobs, lambda j: _fulltime_title_ok(j) or (form_waits and _form_waits_for_text(j)),
                              "Full-time title filter (tech work named in the title)")
     # Fetch the full ad for stub bodies BEFORE the tech gate and the language
     # test, so neither judges an English ad on a two-line snippet. Ids whose
@@ -5846,6 +5889,21 @@ def node_filter(state: dict) -> dict:
     # A row still without its text waits for it before the two checks that
     # read the text (2026-12-10, _rows_wait_for_text_on).
     waits = _rows_wait_for_text_on()
+    # The rows that waited for their text before the Full-time title filter
+    # (2026-12-11, _form_waits_for_text): with it, their form is read again and
+    # the filter judges them; still without it they wait as rows wait before the
+    # two checks below (without that waiting the filter judges them on their
+    # title now), and when their attempts end it judges them on their title
+    # (_by_hand_kept).
+    waited = [j for j in new_jobs if j.get("_form_waits")]
+    if waited:
+        for j in waited:
+            if not j.get("_body_unresolved"):
+                j.pop("_form_waits", None)
+                j["_form"] = _job_form(j)
+        judged = {id(j) for j in waited if not (waits and j.get("_form_waits"))}
+        new_jobs = _apply_filter(new_jobs, lambda j: id(j) not in judged or _fulltime_title_ok(j),
+                                 "Full-time title filter (tech work named in the title, after the text fetch)")
     new_jobs = _apply_filter(new_jobs, lambda j: (waits and j.get("_body_unresolved")) or _is_tech_relevant(j),
                              "Tech-relevance filter (CV keywords)")
     # A row whose page is not the ad is judged on its snippet and on the text its
