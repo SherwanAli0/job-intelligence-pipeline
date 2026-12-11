@@ -24,7 +24,11 @@ answer returned (the link is kept as the search returned it), not on a blocked
 site or job board, and not a list of jobs by its title. Each page is then read
 through the robots guard (scrapers._fetch_full_description); a page that
 gives no ad text puts the row on the list to check by hand, because the
-model's summary of a search result is never scored as if it were the ad. The
+model's summary of a search result is never scored as if it were the ad.
+Since 11 December a page gives ad text only when it is the ad (ad_page.verdict:
+not a list of jobs, a search page, a home page or a site's header, and the
+reported title on it); a row listed by hand says why in one sentence
+(_hand_note), and the run counts the reasons (REPORT["by_hand_why"]). The
 rows then take the pipeline's own web-search checks (main._WEB_SEARCH_SOURCES).
 
 Money: a daily cap in US dollars (JOBHUNTER_WEB_SEARCH_DAILY_USD, default 7),
@@ -53,6 +57,7 @@ import time
 import urllib.parse
 from datetime import date, datetime, timedelta
 
+import ad_page
 import scrapers
 import source_cadence
 import storage
@@ -97,6 +102,9 @@ INPUT_ALLOWANCE_TOKENS = 150_000
 SEARCH_USD = 10.0 / 1000            # $10 per 1,000 searches; a failed search is not billed
 MAX_POSTINGS = 25                   # read from one answer at most (the prompt asks for 20)
 MIN_PAGE_CHARS = 500                # less page text than this: listed by hand (main._WEB_MIN_CHARS)
+# A page not read because the time for web search in this run was up (2026-12-11).
+NOT_READ = "not read in this run's time"
+NOT_READ_NOTE = "Its page was not read in this run's time, so it has no score."
 REFUSALS_PER_SEARCHER = 2
 KEEP_DAYS = 14
 # The usual end of a run that sent requests: not a fault, so not in the email line.
@@ -606,9 +614,9 @@ def _groups_in_turn() -> list:
 
 def _fresh_report() -> dict:
     return {"active": False, "model": "", "requests": 0, "searches": 0, "rows_kept": 0, "rows_by_hand": 0,
-            "rows_dropped": {}, "cost_run_usd": 0.0, "cost_assumed_usd": 0.0, "cost_today_usd": 0.0,
-            "daily_cap_usd": 0.0, "run_share_usd": 0.0, "reserve_usd": 0.0, "searchers_started": 0,
-            "searchers": [], "groups": [], "stopped": "", "refusals": 0, "no_report": 0}
+            "rows_dropped": {}, "by_hand_why": {}, "cost_run_usd": 0.0, "cost_assumed_usd": 0.0,
+            "cost_today_usd": 0.0, "daily_cap_usd": 0.0, "run_share_usd": 0.0, "reserve_usd": 0.0,
+            "searchers_started": 0, "searchers": [], "groups": [], "stopped": "", "refusals": 0, "no_report": 0}
 
 
 class _Stop(Exception):
@@ -701,6 +709,7 @@ class _Shared:
         self.rows: list = []
         self.kept_links: set = set()
         self.dropped: dict = {}
+        self.hand_why: dict = {}
 
     def next_group(self):
         with self.lock:
@@ -709,6 +718,11 @@ class _Shared:
     def drop(self, why: str) -> None:
         with self.lock:
             self.dropped[why] = self.dropped.get(why, 0) + 1
+
+    def by_hand(self, why: str) -> None:
+        """A row listed by hand because its page is not the ad (2026-12-11)."""
+        with self.lock:
+            self.hand_why[why] = self.hand_why.get(why, 0) + 1
 
     def claim(self, key: str) -> bool:
         """True the first time a link is kept in this run."""
@@ -948,16 +962,24 @@ def run(now: datetime | None = None) -> list[dict]:
     with shared.lock:
         rows = list(shared.rows)
         REPORT["rows_dropped"] = dict(shared.dropped)
+        REPORT["by_hand_why"] = dict(shared.hand_why)
     REPORT.update(searchers=[dict(s) for s in stats], searchers_started=sum(1 for s in stats if s["asked"]),
                   groups=[g for s in stats for g in s["groups"]],
                   stopped="; ".join(odd) if odd else (_SHARE_USED if reasons else ""),
                   rows_kept=len(rows), rows_by_hand=sum(1 for r in rows if r.get("_by_hand")))
     print(f"{tag} {REPORT['searchers_started']} searchers, {REPORT['requests']} requests, {REPORT['searches']} "
-          f"searches, {len(rows)} rows kept ({REPORT['rows_by_hand']} by hand), dropped: "
-          f"{REPORT['rows_dropped'] or 'none'}; ${REPORT['cost_run_usd']:.2f} this run, "
+          f"searches, {len(rows)} rows kept ({REPORT['rows_by_hand']} by hand{_why_counts(REPORT['by_hand_why'])}), "
+          f"dropped: {REPORT['rows_dropped'] or 'none'}; ${REPORT['cost_run_usd']:.2f} this run, "
           f"${REPORT['cost_today_usd']:.2f} today of ${cap:.2f}"
           + (f"; stopped: {REPORT['stopped']}" if REPORT["stopped"] else ""))
     return rows
+
+
+def _why_counts(whys: dict) -> str:
+    """": 2 a list of jobs, 1 too little text" for the run's summary line ("" when none)."""
+    if not whys:
+        return ""
+    return ": " + ", ".join(f"{n} {why}" for why, n in sorted(whys.items(), key=lambda kv: (-kv[1], kv[0])))
 
 
 def _row(posting, links: dict, shared: _Shared, now: datetime, started: float):
@@ -987,20 +1009,41 @@ def _row(posting, links: dict, shared: _Shared, now: datetime, started: float):
     summary = _clip(posting["summary"], 1200)
     # The ad itself, read through the robots guard. Past the time limit, or
     # when the page gives no ad text, the row is listed by hand.
-    page = ""
+    # 2026-12-11: a page gives ad text only when it is the ad (ad_page.verdict
+    # on what the same answer says about itself): on 10 and 11 December a home
+    # page, two job lists, two search pages and two career-page headers of 500
+    # characters or more were scored. A row listed by hand says why
+    # (_hand_note), and the reason is counted. JOBHUNTER_WEB_AD_CHECK=off keeps
+    # the 500-character rule.
+    check = ad_page.check_on()
+    page, facts, read = "", {}, False
     if time.monotonic() - started <= TIME_LIMIT_SECONDS:
+        read = True
         try:
-            page = scrapers._fetch_full_description(url) or ""
+            if check:
+                page = scrapers._fetch_full_description(url, facts=facts) or ""
+            else:
+                page = scrapers._fetch_full_description(url) or ""
         except Exception:
             page = ""
-    by_hand = len(page.strip()) < MIN_PAGE_CHARS
-    text = summary if by_hand else page
+    why = ""
+    if check:
+        text, why = ad_page.verdict(title, page, facts, MIN_PAGE_CHARS) if read else ("", NOT_READ)
+        by_hand = not text
+    else:
+        by_hand = len(page.strip()) < MIN_PAGE_CHARS
+        text = page
+    if by_hand:
+        text = summary
     location = _clip(posting["location"], 120) or scrapers._extract_location_hint(text)
     row = scrapers.job(title=title, company=_clip(posting["company"], 120) or _company_from_host(url),
                        location=location, url=url, source=SOURCE, description=text,
                        posted_at=_posted(posting["posted"], now))
     if by_hand:
         row["_by_hand"] = True
+        if why:
+            row["_hand_note"] = NOT_READ_NOTE if why == NOT_READ else ad_page.hand_note(why)
+            shared.by_hand(why)
     return row
 
 
