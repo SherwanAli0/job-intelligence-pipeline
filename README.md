@@ -202,10 +202,11 @@ the repository.
 | [calibrate.py](src/calibrate.py) / [golden/](golden/) | Scoring calibration harness + labeled set |
 | [health_check.py](src/health_check.py) | Monthly board-rot detector |
 | [liveness.py](src/liveness.py) | Drops postings an employer's own API reports as closed |
+| [ad_page.py](src/ad_page.py) | Whether a fetched page is the ad a web-search or Brave row names, or a list, a menu or another job's page |
 | [handler.py](src/handler.py) / [storage.py](src/storage.py) | AWS entrypoint, S3 state and the overlap claim guard |
 | [secrets_loader.py](src/secrets_loader.py) / [metrics.py](src/metrics.py) | SSM secrets into the environment; optional CloudWatch metrics |
 | [robots.py](src/robots.py) / [robots_audit.py](src/robots_audit.py) | robots.txt rules every scraper request is checked against, and the audit that lists what they do not allow |
-| [tests/](tests/) | 4,492 offline tests (`pytest --collect-only -q`, 2026-12-10), run on every push to `main` and every pull request |
+| [tests/](tests/) | 4,875 offline tests (`pytest --collect-only -q`, 2026-12-11), run on every push to `main` and every pull request |
 | [data/](data/) | The two state files the rollback workflow commits: a snapshot from July 2026, production state lives in S3 |
 | [examples/](examples/) | Fictional profile file that shows the schema of the private one |
 | [aws/](aws/) | Task, schedule and IAM definitions, and `run-now.ps1` for a manual run |
@@ -333,7 +334,8 @@ are in this release:
   above the send threshold. A reply now counts as German only if it carries a `locationCountry`
   facet, and a place the filters know is foreign is never relabelled. Workday's
   "US - City - ST" form is recognised as foreign.
-- **robots.txt for every non-API source.** Every request `scrapers.py` makes itself goes
+- **robots.txt for every non-API source.** Every request `scrapers.py` makes itself, and
+  since 11 December every request of the liveness check and of the application kit, goes
   through a guard that checks the host's robots.txt (RFC 9309, including rules aimed at script
   clients by name); python-jobspy makes its own requests (the DuckDuckGo search library did too: it sent its searches to bing.com/search, which robots.txt disallows, and is off since 2026-11-19). Documented public job APIs are governed by their own terms and exempt; LinkedIn and
   Indeed are owner-accepted exceptions listed in `robots.OWNER_EXCEPTIONS`. The audit found:
@@ -1644,6 +1646,197 @@ their expected score band, Claude Haiku 4.5 11 of 15, and the pre-screen was rig
 21 in each; the misses were mostly on-site jobs in Berlin or another city out of reach scored
 high, which the place filters drop before the model in a run. Not measured: the web search
 and a production run with these changes.
+
+## Fixes after the first night of back-to-back runs (11 December 2026)
+
+The follow-up of 4 to 10 December (#31) went live on 10 December at 22:46. Since 10 December
+22:00 a run starts every five minutes while no other run holds the run lock (owner's
+decision of 10 December; about 27 runs a day). A check of the 12 runs from 10 December 22:46
+to 11 December 08:52 found that all 12 ended without an error (2,515 to 3,085 seconds each;
+105 of 117 starts skipped by the lock, none stuck). The model judged 65 ads and the
+pre-screen stopped 26 more, and every scoring counter stayed at 0. The runs sent 7 emails
+with 16 jobs and 31 roles to check by hand, and spent $7.57 ($6.80 of it on web search). The
+check also found the faults below. Every change has its own switch, on by default; `off`
+gives the code of 10 December.
+
+**What was wrong, and what changed**
+
+- **Pages without a stated character set** ([scrapers.py](src/scrapers.py)). A page whose
+  answer named no charset was decoded as Latin-1. 41 of the 91 judged ad texts had garbled
+  umlauts (34 of 35 Workday-CXS texts, 5 of 5 Workday, 2 web-search), and a German demand
+  such as "fließend" could not be found in them. The page reader now decodes the bytes once,
+  trying in order: a byte order mark; the charset of the Content-Type header (a Latin-1 name
+  over bytes that are valid UTF-8 with letters of more than one byte is read as UTF-8); a
+  meta charset in the first 4,096 bytes; strict UTF-8; then windows-1252. XING, E.ON and the
+  Personio feeds read their pages the same way. Only bytes already received are decoded, so
+  no request is added. `JOBHUNTER_PAGE_CHARSET`.
+- **Web-search and Brave rows scored on a page that is not the ad**
+  ([web_search.py](src/web_search.py), [ad_page.py](src/ad_page.py),
+  [scrapers.py](src/scrapers.py)). 7 of the 11 judged web-search rows had been scored on a
+  list of jobs, a search page, a home page or a career-site header. 5 of the 16 emailed jobs
+  rested on their title and place alone. One of them, emailed at 50, had been dropped on its
+  real text five hours earlier for German at B2. A row's page now counts as its ad only when
+  two things hold. First, the reported title is on the page: in its headings, its JobPosting
+  data or the start of its text, with words in any order, gender marks and codes left out,
+  and KI read as AI (plus a few other pairs). Second, the text reads as one ad, not as a list
+  or a menu. Otherwise the row goes to the list to check by hand, with one sentence saying
+  why ("Its page is a list of jobs, not the ad, so it has no score."). The run counts the
+  reasons in `web_search.by_hand_why`. The page reader returns the same text as before; it
+  only also reports the page's headings and postings. `JOBHUNTER_WEB_AD_CHECK`; `off` brings
+  back the 500-character rule.
+- **German in a list that arrived as one line** ([scorer.py](src/scorer.py)). In a
+  working-student ad emailed at 55, the "von Vorteil" of the item before spared "Gute
+  Deutschkenntnisse". The same kind of miss was seen in three other ads. In such a line, a
+  capitalised level word ("Gute", "Sehr", "Fließend" ...) behind a softener now opens the
+  next item. A softener behind a German demand no longer spares it when another language
+  stands between them in a clause of its own ("... mit und Englischkenntnisse sind von
+  Vorteil"); a list of languages still shares one softener. Two English wordings count as a
+  demand at C1: business-level fluency, proficiency or skills in German, and professional
+  German (and English) skills. On the saved texts this changes 4 of 265 and 10 of 1,306
+  judged ads, each a real demand above B1. `JOBHUNTER_GERMAN_ITEMS`.
+- **Repeats in the list to check by hand** ([main.py](src/main.py),
+  [notifier.py](src/notifier.py)). Three faults:
+  - one role was listed in three emails under three spellings;
+  - the 16th row of a list that could show 15 was kept nowhere;
+  - an internship was emailed twice, because "Unterföhring (bei München)" counted as
+    another site than München.
+
+  Now:
+  - every row that waits for the next email is kept whole in `body_retry_jobs.json` and
+    comes first in the next list;
+  - an email lists a role once, by a key of employer and title or by its link;
+  - the roles an email listed are remembered for 60 days in `by_hand_listed.jsonl` (a later
+    copy with ad text is still judged);
+  - a town after "bei", "near" and the like is a place of the ad for the emailed memory;
+  - the email shows a row's own note;
+  - the run log names the recipient by its first letter and its domain.
+
+  `JOBHUNTER_BY_HAND_MEMORY`, `JOBHUNTER_PLACE_NEAR`, `JOBHUNTER_LOG_RECIPIENT`.
+- **LinkedIn asked during a wait it was owed** ([scrapers.py](src/scrapers.py)). In 10 of
+  the 12 runs, the later text fetch asked for LinkedIn job pages while the wait the LinkedIn
+  lane owed after a refusal was still running. The lane now hands over what it owes
+  (`linkedin_lane.wait_owed`). The text fetch asks LinkedIn only once that wait is over and
+  asks board pages meanwhile. If the wait would end after the text fetch's time limit,
+  nothing is sent and the rows are kept for the next run. After the lane stops on a refusal,
+  it asks for no more job pages itself. `JOBHUNTER_LINKEDIN_HANDOVER`.
+- **Two request paths outside the robots guard** ([liveness.py](src/liveness.py),
+  [application_kit.py](src/application_kit.py)). Two kinds of request now go through the
+  guard with the scrapers' user agent: the check that an emailed ad is still open, and the
+  application kit's questions. A host that refused in the run is left alone, and its job
+  counts as open. The check asks one address per host at a time. Documented public APIs stay
+  exempt, as before. `JOBHUNTER_GUARD_ALL_REQUESTS`.
+- **Filters that dropped wanted roles** ([main.py](src/main.py)). Four internships were
+  dropped because "the first master's degree may not have been completed" was read as a
+  finished master's. In an internship or student job, a finished-word now counts only in the
+  degree's own clause and only without a negation before it. Three working-student roles
+  were dropped because their place read "Germany (site not stated in result)". Such a remark
+  is now cut before the bare-country test, so the place counts as not known.
+  `JOBHUNTER_MASTERS_NOT_YET`, `JOBHUNTER_PLACE_REMARK`.
+- **The older Workday source and service.bund.de** ([scrapers.py](src/scrapers.py)). The
+  older Workday source asked three data centres for each of six keywords whatever the
+  answer, with no wait and no log line: up to 18 requests in seconds to an employer that
+  refused. It now asks the data centres only until one answers, then only that one. A
+  refusal (429, 403, 503, 451) leaves the employer alone for the run and is passed on to the
+  later text fetch. The answers are counted, logged per employer and kept in the run
+  statistics (`workday_legacy`). service.bund.de answered 404 to all five searches in every
+  run, so the first 404 now ends it for the run. `JOBHUNTER_WORKDAY_LEGACY_REFUSALS`,
+  `JOBHUNTER_BUND_STOP_ON_404`.
+
+**More jobs from the same LinkedIn requests**
+
+Neither change adds a request.
+
+- **The two lists are read only when due** ([scrapers.py](src/scrapers.py)). With runs back
+  to back, the two North Rhine-Westphalia lists used 91 pages for 3 new cards in those 12
+  runs, while the keyword searches used 93 pages for 306. A list read less than 100 minutes
+  ago is now skipped in that read, and the next read covers the hours since the last one.
+  Its requests go to the keyword searches instead. `JOBHUNTER_LINKEDIN_LIST_GAP_MIN` (`0`
+  reads the lists in every read).
+- **No job page for a card its title already rules out** ([scrapers.py](src/scrapers.py),
+  [main.py](src/main.py)). Refused job pages took 45% of the lane's time. A card whose title
+  fails the employment-form or full-time title filter now gets no page request; the filter
+  drops it as before. `JOBHUNTER_LINKEDIN_TEXT_GATE`.
+
+| Switch | What it does | Default |
+|---|---|---|
+| `JOBHUNTER_PAGE_CHARSET` | `off`: the page reader takes the text as `requests` decodes it, and XING, E.ON and Personio read as before | on |
+| `JOBHUNTER_WEB_AD_CHECK` | `off`: a web-search page of 500 characters or more is taken as the ad, and a Brave row keeps the longer of page text and snippet | on |
+| `JOBHUNTER_GERMAN_ITEMS` | `off`: the German check of 10 December (also off with `JOBHUNTER_GERMAN_SENTENCES=off`) | on |
+| `JOBHUNTER_BY_HAND_MEMORY` | `off`: the old order and log lines; rows that wait are not saved whole, and no memory of listed roles is kept or written | on |
+| `JOBHUNTER_PLACE_NEAR` | `off`: a town after "bei" or "near" is not a place of the ad for the emailed memory | on |
+| `JOBHUNTER_LOG_RECIPIENT` | `full`: the run log prints the recipient's whole address, as before | masked |
+| `JOBHUNTER_MASTERS_NOT_YET` | `off`: a finished-word near "master" drops an internship, whatever the clause says | on |
+| `JOBHUNTER_PLACE_REMARK` | `off`: a place with a bracketed remark is compared as it is written | on |
+| `JOBHUNTER_GUARD_ALL_REQUESTS` | `off` or `0`: the liveness check and the application kit ask with `requests.get` as before (six addresses at a time, no refusal record) | on |
+| `JOBHUNTER_LINKEDIN_HANDOVER` | `off`: the text fetch takes over only the lane's pace, not the wait it owes | on |
+| `JOBHUNTER_WORKDAY_LEGACY_REFUSALS` | `off`: the older Workday source asks every data centre for every keyword, as before | on |
+| `JOBHUNTER_BUND_STOP_ON_404` | `off`: service.bund.de is asked for all five searches whatever it answers | on |
+| `JOBHUNTER_LINKEDIN_LIST_GAP_MIN` | minutes after a list's last read before it is due again; `0` asks the lists in every read | 100 |
+| `JOBHUNTER_LINKEDIN_TEXT_GATE` | `off`: a job page for every unseen card the title screen lets through | on |
+
+**The schedule until 15 December.** On 11 December the owner extended the back-to-back runs
+to the end of 15 December. The schedule (`job-hunter-back-to-back`) passes
+`JOBHUNTER_WEB_SEARCH_UNTIL` and `JOBHUNTER_BRAVE_OFF_UNTIL` as 2026-12-15, along with the
+scoring model of these days. It ends on 16 December 00:00, when the usual schedules start
+again: two email runs and three LinkedIn reads a day, Claude Haiku 4.5, no web search, Brave
+on.
+
+What the changes cannot do:
+
+- **More roles to check by hand.** On the first run of 10 December, the list to check by
+  hand would have had 22 roles instead of 16. A real ad goes by hand too when its text has
+  neither a section heading nor two ad phrases. So does one whose headings and first 1,500
+  characters lack two thirds of the title's words. A Brave row whose page failed is listed by
+  hand at once, and the later text fetch does not ask for that page again in the run.
+- **Texts stored before the change** stay garbled until their page is read again. A header
+  that names a wrong single-byte charset other than Latin-1 is still believed.
+- **German.** A softener of the next item still spares a demand ("Sehr gute
+  Deutschkenntnisse Erfahrung mit SQL von Vorteil"). A demand without a phrase hit is still
+  read as a plus by the level reader when another language's plus follows in the same
+  clause. In lower case (the English filter's call) the item rule does not apply.
+- **The key of a role listed by hand** drops brackets that hold a slash. Two roles of one
+  employer that differ only there are listed once within 60 days.
+- **The master's rule is a heuristic.** "Do not apply if you have not completed a master's
+  degree" in an internship ad is read as still studying; the scorer's own checks still
+  apply.
+- **A closed ad can be emailed** when its host was left alone in the check. Each host is now
+  checked one address at a time, so a host that times out costs up to 8 seconds per address.
+  After one refusal from the Greenhouse API, the rest of that email's jobs get no screening
+  kit.
+- **LinkedIn.** After the lane stops on a refusal, the cards still without text wait for the
+  text fetch or the next run (14 days, then by hand). A list that is due and then refused
+  waits one more read. LinkedIn pages read by other sources, such as the web search's page
+  reads, are not held back by the owed wait. A lead, manager or consultant title without a
+  student word, whose ad says Werkstudent, is dropped on its title without a page.
+- **Not addressed here** (the owner's decisions): leaving a Workday employer that refused
+  alone in the full-time pass too, a slower Workday reader, a longer gap between the runs,
+  German full-time junior roles without a demand above B1, Adzuna teasers judged on 500
+  characters, the scoring model after 15 December, and student searches for the older
+  Workday source.
+
+Measured in tests: [tests/test_fixes_1211_charset.py](tests/test_fixes_1211_charset.py) (19,
+15 failed on the code before), [tests/test_fixes_1211_web_page_check.py](tests/test_fixes_1211_web_page_check.py)
+(43; the page check is a new module), [tests/test_fixes_1211_german.py](tests/test_fixes_1211_german.py)
+(123, 53 failed; the others pin what must not change),
+[tests/test_fixes_1211_by_hand_rows.py](tests/test_fixes_1211_by_hand_rows.py) (54, 43 failed),
+[tests/test_fixes_1211_filters.py](tests/test_fixes_1211_filters.py) (39, 25 failed),
+[tests/test_fixes_1211_linkedin_handover.py](tests/test_fixes_1211_linkedin_handover.py) (22, 18
+failed), and four files that cannot run on the code before because it lacks the names they
+set: [tests/test_fixes_1211_guarded_requests.py](tests/test_fixes_1211_guarded_requests.py)
+(31; with the new switch set to `off`, 16 of them fail),
+[tests/test_fixes_1211_linkedin_lane.py](tests/test_fixes_1211_linkedin_lane.py) (23),
+[tests/test_fixes_1211_sources.py](tests/test_fixes_1211_sources.py) (23) and
+[tests/test_fixes_1211_run_record.py](tests/test_fixes_1211_run_record.py) (6). Pages, ad lines
+and employers in these tests are invented, in the shapes of the saved pages of 10 and 11
+December. Existing tests changed on purpose: the page-reader fakes of
+[tests/test_brave.py](tests/test_brave.py) and
+[tests/test_fixes_1204_web_search.py](tests/test_fixes_1204_web_search.py) take the new
+`facts` argument (the second one reports its text as an applicant system's own answer, so
+the page check takes it for the ad; no assertion changed), and the expected keys of a run's
+statistics gained `workday_legacy`. The full suite: 4,873 passed, 1 skipped, and 2 errors that happen on Windows only (an environment variable longer than Windows allows); every module in [src/](src/) imports in a fresh interpreter. On the saved state of 10 and 11
+December, read again offline: all 7 web-search pages that were not the ad go to the list to
+check by hand (4 lists of jobs, 3 menus or home pages), and all 4 real ads are scored. Not
+measured: a production run with these changes.
 
 ## Evidence retrieval (RAG)
 
