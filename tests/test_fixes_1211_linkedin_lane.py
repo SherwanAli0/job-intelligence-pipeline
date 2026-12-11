@@ -7,6 +7,13 @@
    and a list with hours owed or given up are asked as before. A list that is not due keeps
    its marks and owes nothing, and its next read covers the hours since its last read.
    0 asks the lists in every read, as before.
+2. No job page for a card whose title main drops anyway: the Employment-form filter (a
+   thesis, an Ausbildung, a PhD, freelance work) and a title with no student, internship or
+   part-time word and no tech work that names a non-tech role or a lead, head, manager or
+   consultant one. Such a card counts as skipped on title and goes on without text; main
+   drops it under the same filter name. Titles whose form can come from the ad text alone
+   are asked. JOBHUNTER_LINKEDIN_TEXT_GATE=off asks every page the title screen lets
+   through, as before.
 
 No test asks LinkedIn: the lane reads a fake LinkedIn, connections are refused, and time
 passes only by the fake clock.
@@ -18,20 +25,28 @@ import pytest
 
 import config
 import li_inbox
+import main
 import scrapers
 import sweep
+from test_fixes_1204_linkedin import Pipeline, Timed
+from test_fixes_1209_text_fetch import _li, _row
 from test_fixes_1209_text_fetch import _offline  # noqa: F401  (autouse: no connection out, a fresh run)
+from test_fixes_1209_text_fetch import world  # noqa: F401  (the whole run over storage in memory)
 from test_full_daily_sweep import NOW, NRW, FakeLinkedIn
 from test_full_daily_sweep import lane  # noqa: F401  (the lane with a small plan and a fake LinkedIn)
 
 LISTS = ("Werkstudent", "Praktikum")
 GAP = "JOBHUNTER_LINKEDIN_LIST_GAP_MIN"
+GATE = "JOBHUNTER_LINKEDIN_TEXT_GATE"
 
 
 @pytest.fixture(autouse=True)
 def _switches(monkeypatch):
-    for name in (GAP, "JOBHUNTER_LINKEDIN_SHARE", "JOBHUNTER_LINKEDIN_HANDOVER", "JOBHUNTER_LINKEDIN_TEXT_GATE"):
+    for name in (GAP, GATE, "JOBHUNTER_LINKEDIN_SHARE", "JOBHUNTER_LINKEDIN_HANDOVER"):
         monkeypatch.delenv(name, raising=False)
+    # main sets the hooks for a run; each test gets them back as they were
+    monkeypatch.setattr(scrapers, "TITLE_FORM_OK", None)
+    monkeypatch.setattr(scrapers, "TITLE_FULLTIME_OUT", None)
 
 
 @pytest.fixture
@@ -199,3 +214,120 @@ class TestTheListsAreReadWhenDue:
         lane(fake=fake, pools=(), nrw_only=LISTS, queries=("Search A",)).run()
         assert [c[0] for c in fake.calls] == ["Werkstudent", "Praktikum", "Search A"]
         assert "lists_skipped" not in scrapers.LINKEDIN_REPORT
+
+
+# -- 2. no job page for a card main drops on its title ---------------------------------------------------
+GATED = ("Freelance Go Developer", "PhD Candidate (m/f/d)", "Ausbildung zum Elektroniker",
+         "Head of Finance / FP&A (m/w/d)")
+ASKED = ("IT-Service-Mitarbeiter (m/w/d)", "Research assistant with a bachelor's degree", "Werkstudent Controlling")
+# The title screen of before (filters.title_is_worth_fetching) skipped these two already.
+SCREENED = ("Ausbildung zum Elektroniker", "Head of Finance / FP&A (m/w/d)")
+
+
+@pytest.fixture
+def main_hooks(monkeypatch, tmp_path, marks):
+    """The text gate's hooks as main sets them: read from main.read_linkedin_only, just
+    before it starts the lane."""
+    got = {}
+
+    def lane_starts(with_inbox=True):
+        got["hooks"] = (scrapers.TITLE_FORM_OK, scrapers.TITLE_FULLTIME_OUT)
+        return []
+    with monkeypatch.context() as m:
+        m.setattr(main, "_LINKEDIN_READS_FILE", str(tmp_path / "linkedin_reads.jsonl"))
+        m.setattr(main, "load_seen", lambda: {})
+        m.setattr(scrapers, "scrape_linkedin", lane_starts)
+        main.read_linkedin_only(dry_run=True)
+    form_ok, fulltime_out = got["hooks"]
+    assert form_ok is not None and fulltime_out is not None
+    return form_ok, fulltime_out
+
+
+def _cards(lane, monkeypatch, tmp_path, titles, **plan):
+    """A list in NRW whose cards carry `titles`, in that order; job pages answer with an ad."""
+    timed = Timed()
+    timed.add("Werkstudent", NRW, len(titles), NOW - timedelta(hours=20), NOW - timedelta(hours=1),
+              rank=lambda i: -i, title=lambda rng, i: titles[i])
+    p = Pipeline(lane, monkeypatch, tmp_path, timed, pools=(), nrw_only=("Werkstudent",), **plan)
+    return p, timed
+
+
+def _pages(timed):
+    return sum(1 for e in timed.log if e[1] == "page")
+
+
+@pytest.mark.usefixtures("marks")
+class TestTheTextGate:
+    def test_the_hooks_say_what_main_drops_on_the_title(self, main_hooks):
+        form_ok, fulltime_out = main_hooks
+        assert [form_ok(t) for t in GATED] == [False, False, False, True]
+        assert fulltime_out("Head of Finance / FP&A (m/w/d)")
+        assert not any(fulltime_out(t) for t in ASKED) and all(form_ok(t) for t in ASKED)
+        for title in ("Vertriebsmitarbeiter Innendienst (m/w/d)", "Controller (m/w/d)", "Sales Manager (m/w/d)"):
+            assert fulltime_out(title), title
+        # kept narrow: a student, internship or part-time word, tech work, or no such role word
+        for title in ("Werkstudent Vertrieb", "Praktikum Sales", "Teilzeit Buchhalter (m/w/d)", "Data Engineer Lead",
+                      "Software Sales Executive", "Projektmanager Bau (m/w/d)", "Halbleiter Ingenieur (m/w/d)",
+                      "Trainee IT Consultant"):
+            assert not fulltime_out(title), title
+
+    def test_cards_main_drops_on_their_title_send_no_page_request(self, lane, monkeypatch, tmp_path, main_hooks,
+                                                                   capsys):
+        p, timed = _cards(lane, monkeypatch, tmp_path, GATED + ASKED)
+        jobs = p.l.run()
+        assert _pages(timed) == 3
+        assert {j["title"] for j in jobs if j["description"]} == set(ASKED)
+        assert sorted(j["title"] for j in jobs if not j["description"]) == sorted(GATED)   # handed over, no text
+        assert scrapers.LINKEDIN_REPORT["title_gate"] == 4
+        assert "descriptions: 3/3 fetched, 4 skipped on title" in capsys.readouterr().out
+
+    def test_the_lanes_pace_is_kept_for_the_pages_it_asks(self, lane, monkeypatch, tmp_path, main_hooks):
+        p, timed = _cards(lane, monkeypatch, tmp_path, GATED + ASKED)
+        p.l.run()
+        times = [e[0] for e in timed.log if e[1] == "page"]
+        assert all(b - a >= scrapers._LI_PACE for a, b in zip(times, times[1:]))
+
+    @pytest.mark.parametrize("how", ["gate off", "no hooks"])
+    def test_otherwise_every_card_the_title_screen_lets_through_is_asked(self, lane, monkeypatch, tmp_path,
+                                                                        main_hooks, capsys, how):
+        if how == "gate off":
+            monkeypatch.setenv(GATE, "off")
+        else:
+            monkeypatch.setattr(scrapers, "TITLE_FORM_OK", None)
+            monkeypatch.setattr(scrapers, "TITLE_FULLTIME_OUT", None)
+        p, timed = _cards(lane, monkeypatch, tmp_path, GATED + ASKED)
+        jobs = p.l.run()
+        assert _pages(timed) == 5
+        assert {j["title"] for j in jobs if j["description"]} == set(GATED + ASKED) - set(SCREENED)
+        assert "descriptions: 5/5 fetched, 2 skipped on title" in capsys.readouterr().out
+        assert scrapers.LINKEDIN_REPORT.get("title_gate", 0) == 0
+
+    def test_a_hook_that_fails_asks_the_page(self, lane, monkeypatch, tmp_path):
+        def broken(title):
+            raise ValueError("no verdict")
+        monkeypatch.setattr(scrapers, "TITLE_FORM_OK", broken)
+        monkeypatch.setattr(scrapers, "TITLE_FULLTIME_OUT", broken)
+        p, timed = _cards(lane, monkeypatch, tmp_path, ("Freelance Go Developer", "PhD Candidate (m/f/d)"))
+        p.l.run()
+        assert _pages(timed) == 2
+
+    def test_the_lane_of_before_1_december_has_no_gate(self, lane, monkeypatch, tmp_path, main_hooks):
+        monkeypatch.setenv("JOBHUNTER_LINKEDIN_SHARE", "off")
+        p, timed = _cards(lane, monkeypatch, tmp_path, GATED + ASKED)
+        p.l.run()
+        assert _pages(timed) == 5 and "title_gate" not in scrapers.LINKEDIN_REPORT
+
+
+class TestMainDropsTheSkippedRows:
+    def test_under_the_same_filter_names_and_never_asks_their_pages(self, world, monkeypatch):
+        rows = [_row(f"g{i}", _li(900 + i), title=t) for i, t in enumerate(GATED)]
+        assert world(rows) is None
+        assert world.sites.asked == []                            # dropped before the text fetch
+        filters = {a["title"]: a.get("filter") for a in main._RUN_AUDIT if a.get("stage") == "filter"}
+        assert filters == {"Freelance Go Developer": "Employment-form filter",
+                           "PhD Candidate (m/f/d)": "Employment-form filter",
+                           "Ausbildung zum Elektroniker": "Employment-form filter",
+                           "Head of Finance / FP&A (m/w/d)": "Full-time title filter"}
+        # node_scrape set the hooks for the lane: they give the same verdicts
+        assert [scrapers.TITLE_FORM_OK(t) for t in GATED] == [False, False, False, True]
+        assert scrapers.TITLE_FULLTIME_OUT("Head of Finance / FP&A (m/w/d)")

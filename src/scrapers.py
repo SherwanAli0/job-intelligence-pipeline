@@ -5660,6 +5660,51 @@ TITLE_IS_TECH = None
 LINKEDIN_REPORT: dict = {}
 
 
+# -- The lane's text gate (2026-12-11) -------------------------------------------
+# Job pages were 223 of the lane's 502 requests in the 12 runs of 10 to 11
+# December. LinkedIn refused 78 of them, and the waits after those refusals took
+# 12,660 s, 45% of the lane's time. The lane asked a page for every unseen card
+# but ineligible or hard-senior titles (filters.title_is_worth_fetching), while
+# main drops many rows on their title alone later: of the 269 LinkedIn rows of
+# those runs in the audit, 72 fell to the Full-time title filter and 17 to the
+# Employment-form filter. Now the lane asks no page for a card main drops on its
+# title alone, by main's own checks (the hooks below, set by main.node_scrape and
+# main.read_linkedin_only like TITLE_IS_TECH): a form that is no job here (a
+# thesis, an Ausbildung, a PhD, freelance work), and a title with no student,
+# internship or part-time word and no tech work that names a non-tech role (the
+# Full-time title filter's words) or a lead, head, manager or consultant one.
+# Such a card counts as skipped on title and goes on without text; main drops it
+# under the same filter, and the later text fetch never asks it, as those filters
+# run before it. The Full-time title filter as a whole is not used: "IT-Service-
+# Mitarbeiter (m/w/d)" and "Research assistant with a bachelor's degree" got
+# their student or part-time form from the ad text alone. Without the hooks (a
+# test without main) every page is asked as before. JOBHUNTER_LINKEDIN_TEXT_GATE=off
+# asks a page for every unseen card, as before.
+TITLE_FORM_OK = None          # title -> does main's Employment-form filter let it through?
+TITLE_FULLTIME_OUT = None     # title -> does main's Full-time title filter drop it without its ad text? (narrow)
+# The words of a lead, head, manager or consultant role (TITLE_FULLTIME_OUT), as
+# whole words: "Projektmanager" or "Halbleiter" is none of them.
+LI_LEAD_TITLE = re.compile(r"\b(?:lead(?:er)?s?|head|manager(?:in)?|consultant|leiter(?:in)?|berater(?:in)?)\b",
+                           re.IGNORECASE)
+
+
+def linkedin_text_gate_on() -> bool:
+    return os.environ.get("JOBHUNTER_LINKEDIN_TEXT_GATE", "on").strip().lower() != "off"
+
+
+def _li_title_skips(title: str) -> bool:
+    """Does the lane leave the job page of a card with this title unasked (the
+    text gate, 2026-12-11)? Only on main's word: a hook that fails asks the page."""
+    if not linkedin_text_gate_on():
+        return False
+    try:
+        if TITLE_FORM_OK is not None and not TITLE_FORM_OK(title):
+            return True
+        return TITLE_FULLTIME_OUT is not None and bool(TITLE_FULLTIME_OUT(title))
+    except Exception:
+        return False
+
+
 # -- The wait the lane still owes LinkedIn, taken over by the text fetch (2026-12-11) --
 # In 10 of the 12 runs of 10 to 11 December the lane ended on a refusal whose next
 # wait (60, 120 or 240 s) no longer fitted its time. That refusal went unlogged and
@@ -6200,6 +6245,10 @@ def scrape_linkedin(with_inbox: bool = True) -> list[dict]:
                 return False
             answer: list = []
             fetched, needed = tally[0], tally[1]
+            if _li_title_skips(j.get("title") or ""):
+                tally[2] += 1                       # main drops it on its title: no request (2026-12-11)
+                counts["title_gate"] += 1
+                return True
             _enrich_jobspy_descriptions([j], quiet=True, stats=tally, linkedin_workers=1,
                                         linkedin_pause=pause, once=answer)
             if tally[1] == needed:
@@ -6511,6 +6560,8 @@ def scrape_linkedin(with_inbox: bool = True) -> list[dict]:
         # The lists left out of this read, not due yet (2026-12-11).
         LINKEDIN_REPORT.update(lists_skipped=len(not_due), lists_not_due_min={
             key.split("|", 1)[1]: minutes for key, minutes in not_due.items()})
+    if on and linkedin_text_gate_on():
+        LINKEDIN_REPORT["title_gate"] = counts["title_gate"]     # job pages main's title checks spared (2026-12-11)
 
     why = ", ".join(f"{_LI_WHY.get(reason, reason)}: {n}" for reason, n in reasons.most_common())
     print(f"  [LinkedIn] {len(plan)} searches: {len(plan) - len(cut)} read as far as planned"
