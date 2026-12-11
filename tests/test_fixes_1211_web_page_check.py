@@ -396,6 +396,92 @@ class TestListsAndAds:
         assert ad_page.reads_as_ad("Wir suchen dich. Erste Erfahrung mit Python.")              # two ad phrases
 
 
+# Real ads that carry a list of titles (found in the final check of 11 December: 4 of 1,191 saved real ads
+# were read as a list of jobs). The pages copy their shapes with invented employers and lines.
+SIMILAR_TITLE = "Werkstudent IT-Beratung Logistik (m/w/d)"
+_SIMILAR_BODY = (
+    "<p>Das Beispiel Systemhaus betreut die IT von Kliniken und Verwaltungen in ganz Deutschland. Für unser Team "
+    "in Bonn suchen wir Unterstützung bei der Beratung rund um Lager- und Transportsysteme.</p>"
+    "<h2>Deine Aufgaben</h2><ul><li>Du bereitest Workshops mit unseren Kundinnen und Kunden vor</li>"
+    "<li>Du pflegst Anforderungslisten und Auswertungen in Excel und SQL</li></ul>"
+    "<h2>Dein Profil</h2><ul><li>Eingeschriebenes Studium der Wirtschaftsinformatik oder ähnlich</li>"
+    "<li>Gute Englischkenntnisse, Deutsch auf B1 genügt</li></ul>"
+    "<h2>Wir bieten</h2><ul><li>Bis zu 20 Stunden pro Woche, frei planbar</li><li>Mobiles Arbeiten</li></ul>"
+    "<h3>Ähnliche Stellen</h3>"
+    + "".join(f"<div><a href='/stellen/{n}'>Werkstudent {area} (m/w/d)</a></div><div>Bonn</div>"
+              for n, area in enumerate(("Wissensdatenbank", "Social Media", "Eventplanung", "Einkauf",
+                                         "Projektportfolio", "Kundenservice", "Visual Design"))))
+SIMILAR_AD = _html(f"{SIMILAR_TITLE} | Beispiel Systemhaus", f"<main><h1>{SIMILAR_TITLE}</h1>{_SIMILAR_BODY}</main>")
+TRADES_TITLE = "Praktikum Technik und Verwaltung (m/w/d)"
+TRADES_AD = _html(
+    f"{TRADES_TITLE} | Beispiel Anlagenbau",
+    f"<main><h1>{TRADES_TITLE}</h1><p>Kennziffer: PR-2027</p><h3>Ein Praktikum ist in diesen Berufen möglich:</h3><ul>"
+    + "".join(f"<li>{trade} (m/w/d)</li>" for trade in (
+        "Fachinformatiker für Daten- und Prozessanalyse", "Elektroniker für Geräte", "Mechatroniker",
+        "Technischer Systemplaner", "Industriekaufmann", "Fachkraft für Lagerlogistik"))
+    + "</ul><p>Wir bieten auch Vorpraktika für ein Studium der Elektrotechnik oder der Informatik an.</p>"
+    "<h2>Ihre Qualifikationen</h2><p>Sie sind neugierig auf Technik, arbeiten gern im Team und haben Freude daran, "
+    "Neues auszuprobieren. Ein Praktikum dauert bei uns zwei bis sechs Wochen.</p>"
+    "<h2>Wir bieten</h2><ul><li>Betreuung durch erfahrene Kolleginnen und Kollegen</li>"
+    "<li>Einblicke in alle Abteilungen eines mittelständischen Betriebs</li></ul></main>")
+
+
+class TestAnAdThatCarriesAListOfTitles:
+    def test_an_ad_with_a_block_of_similar_jobs_is_scored(self, monkeypatch):
+        monkeypatch.setattr(scrapers, "_guarded_get", Site({URL_LAB: SIMILAR_AD}).get)
+        (text, why), facts, page = _judge(URL_LAB, SIMILAR_TITLE)
+        assert "Werkstudent Visual Design (m/w/d)" in page                  # the block is in the text read
+        assert why == "" and text == page
+
+    def test_without_a_heading_that_names_the_job_the_block_still_reads_as_a_list(self, monkeypatch):
+        page = _html("Stellen | Beispiel Systemhaus", "<main><h1>Karriere</h1><p>Werkstudent IT-Beratung Logistik "
+                                                      "gesucht.</p>" + _SIMILAR_BODY + "</main>")
+        monkeypatch.setattr(scrapers, "_guarded_get", Site({URL_LAB: page}).get)
+        (text, why), facts, raw = _judge(URL_LAB, SIMILAR_TITLE)
+        assert ad_page.title_matches(SIMILAR_TITLE, raw[:ad_page.HEAD_CHARS], text=True)
+        assert (text, why) == ("", ad_page.WHY_LIST)
+
+    def test_an_internship_that_lists_the_trades_it_can_be_done_in_is_scored(self, monkeypatch):
+        monkeypatch.setattr(scrapers, "_guarded_get", Site({URL_LAB: TRADES_AD}).get)
+        (text, why), facts, page = _judge(URL_LAB, TRADES_TITLE)
+        assert "Mechatroniker (m/w/d)" in page
+        assert why == "" and text == page
+
+    def test_sentences_with_a_role_ending_are_no_title_lines(self):
+        text = "\n".join([
+            "Praktikant:in Personalanalytik (m/w/d)",
+            "Als Praktikant:in bist du ab April für sechs Monate Teil unseres Teams.",
+            "Du bist eingeschriebene:r Student:in der Informatik, Psychologie oder Wirtschaft.",
+            "Unsere Praktikant:innen und Werkstudent:innen übernehmen wir gern nach dem Studium.",
+            "Austausch im Netzwerk für Student:innen mit Vorträgen und Treffen in der ganzen Republik",
+            "Du wertest Umfragen mit Python aus und bereitest die Ergebnisse für das Team auf.",
+            "Wir freuen uns auf deine Bewerbung."])
+        assert not ad_page.reads_as_list(text, "Praktikant:in Personalanalytik (m/w/d)")
+        assert ad_page.verdict("Praktikant:in Personalanalytik (m/w/d)", text * 2, {})[1] == ""
+
+    def test_a_role_ending_title_line_still_counts(self):
+        assert ad_page.reads_as_list("Werkstudent:in Marketing\nPraktikant:in Vertrieb\nStudent:in Controlling",
+                                     "Werkstudent:in Datenanalyse")
+
+    def test_an_account_menu_or_benefits_alone_are_not_the_ads_own_sections(self, monkeypatch):
+        assert ad_page.own_sections("Deine Aufgaben\nDu baust Modelle.\nDein Profil\nPython.")
+        assert ad_page.own_sections("Ihre Qualifikationen\nNeugier.\nWir bieten\nBetreuung.")
+        assert not ad_page.own_sections("Mein Profil\nMeine Bewerbungen\nBenefits\nFilter")
+        assert not ad_page.own_sections("Was wir bieten\nObstkorb und Jobticket\nBenefits")
+        board = _html("Werkstudent Datenanalyse Jobs | Beispiel Jobbörse", "<main><h1>Werkstudent Datenanalyse</h1>"
+                      + "<p>Finde Jobs für Studierende in deiner Nähe. Wir zeigen dir jeden Tag neue Angebote aus der "
+                        "Region, sortiert nach Datum, und schicken dir auf Wunsch eine Nachricht.</p><p>Alle "
+                        "Angebote kommen direkt von den Arbeitgebern. Du bewirbst dich mit einem Klick und siehst "
+                        "jederzeit, wie weit deine Bewerbungen sind.</p>"
+                      + _lines("Mein Profil", "Meine Bewerbungen", "Benefits", "Filter", "Köln", "Bonn")
+                      + "".join(_lines(f"Werkstudent {area} (m/w/d)", "Köln", "Teilzeit")
+                                for area in ("Marketing", "Vertrieb", "Einkauf", "Personal", "Logistik", "Recht"))
+                      + "</main>")
+        monkeypatch.setattr(scrapers, "_guarded_get", Site({URL_LAB: board}).get)
+        (text, why), facts, page = _judge(URL_LAB, "Werkstudent Datenanalyse (m/w/d)")
+        assert (text, why) == ("", ad_page.WHY_LIST)
+
+
 # -- 2. The pages of 10 and 11 December ------------------------------------------------------------
 class TestThePagesOf10And11December:
     @pytest.mark.parametrize("url,title,why", [

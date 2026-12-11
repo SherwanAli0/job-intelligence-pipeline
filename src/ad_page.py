@@ -19,7 +19,9 @@ its text came from), and verdict() below decides whether the text is the ad:
    title and whose text is long enough;
 3. else the page text, when it is long enough, the reported title matches a
    heading, a JobPosting's title or the first 1,500 characters, the text does
-   not read as a list of jobs, and it reads as an ad;
+   not read as a list of jobs (a page whose heading names the job and whose
+   text has sections of its own is not read as one, own_sections), and it
+   reads as an ad;
 4. else no text, with the reason.
 
 A row without text keeps the summary or snippet it was found with and goes to
@@ -276,17 +278,63 @@ _JOB_NOUN = re.compile(
     r"|head\s+of)\b")
 _SPEAKS_TO_SOMEONE = re.compile(r"\b(?:du|dich|dir|dein\w*|sie|ihr|ihre\w*|wir|uns|unser\w*|ich|you|your|we|our)\b")
 # The ending form marks a title line only on a role word: "Werkstudent:in",
-# not "Kolleg:innen" in a sentence of the ad.
+# not "Kolleg:innen" in a sentence of the ad. Since 2026-12-11 only on a line
+# that reads as a title: one that speaks to someone, is longer than
+# ROLE_LINE or ends in a full stop is a sentence of the ad ("Als
+# Praktikant:in bist du ab März verfügbar."); three such sentences made a
+# real ad a list of jobs. A mark in brackets (m/w/d) counts as before.
 _ROLE_ENDING = re.compile(r"(?:werkstudent|praktikant|student|absolvent)(?:[*:_·]|/-?|\()in", re.IGNORECASE)
+ROLE_LINE = 80
 
 
 def _title_mark(line: str) -> bool:
-    return bool(_GENDER_BRACKET.search(line) or _GENDER_BARE.search(line) or _ROLE_ENDING.search(line))
+    if _GENDER_BRACKET.search(line) or _GENDER_BARE.search(line):
+        return True
+    return bool(_ROLE_ENDING.search(line) and len(line) <= ROLE_LINE and not line.endswith(".")
+                and not _SPEAKS_TO_SOMEONE.search(_fold(_unmarked(line, False))))
 
 
-def reads_as_list(text: str, reported: str) -> bool:
+# The ad's own sections, by kind, on short heading lines (2026-12-11). A page
+# with sections of two kinds, one of them its tasks or its profile, and a
+# heading that names the job is the ad, whatever list of titles it carries:
+# 4 of 1,191 saved real ads were read as a list of jobs, a block of similar
+# jobs after the ad (BWI), the trades a school internship can be done in,
+# or sentences with "Praktikant:in". The pages of 10 and 11 December and of
+# 30 November to 4 December that are lists have no such sections. A line of
+# an account menu ("Mein Profil") is no section.
+_OWN_SECTIONS = (
+    ("tasks", re.compile(
+        r"\b(?:aufgaben|aufgabengebiet|tatigkeiten|tasks|responsibilities|duties|what you will do"
+        r"|das erwartet dich|was dich erwartet|deine rolle|ihre rolle|your role|about the role)\b")),
+    ("profile", re.compile(
+        r"\b(?:profil|profile|was du mitbringst|was sie mitbringen|das bringst du mit|das bringen sie mit"
+        r"|anforderungen|qualifikation|qualifikationen|requirements|qualifications|what you bring|who you are"
+        r"|about you|what we are looking for)\b")),
+    ("offer", re.compile(r"\b(?:wir bieten|das bieten wir|we offer|what we offer|benefits)\b")),
+)
+_OWN_SECTION_WORDS = 6          # a heading line of the ad's own sections has at most this many words
+_ACCOUNT_LINE = re.compile(r"(?:mein|meine|my)\b")
+
+
+def own_sections(text: str) -> bool:
+    """Headings of two kinds of the ad's own sections (tasks, profile, what
+    is offered), one of them its tasks or its profile."""
+    kinds = set()
+    for line in _fold(text).split("\n"):
+        line = _plain(line)
+        if not line or len(line.split()) > _OWN_SECTION_WORDS or _ACCOUNT_LINE.match(line):
+            continue
+        kinds.update(kind for kind, pattern in _OWN_SECTIONS if pattern.search(line))
+    return len(kinds) >= 2 and bool(kinds & {"tasks", "profile"})
+
+
+def reads_as_list(text: str, reported: str, headed: bool = False) -> bool:
     """Three or more different short lines with a gender mark, or six or more
-    short job-title lines, that do not name the reported job."""
+    short job-title lines, that do not name the reported job. With `headed`
+    (a heading or JobPosting of the page names the job) a text with its own
+    sections (own_sections) is the ad and no list."""
+    if headed and own_sections(text):
+        return False
     words, kinds = title_tokens(reported)
     marked, titles = set(), set()
     for line in str(text or "").split("\n"):
@@ -361,9 +409,9 @@ def verdict(reported: str, page: str, facts: dict | None, min_chars: int = MIN_C
         if len(text.strip()) >= min_chars:
             return text, ""
     heads = [h for h in facts.get("heads") or [] if isinstance(h, str) and h.strip()]
-    titled = (bool(named) or any(_matches(words, kinds, h) for h in heads)
-              or _matches(words, kinds, page[:HEAD_CHARS], text=True))
-    listed = reads_as_list(page, reported)
+    headed = bool(named) or any(_matches(words, kinds, h) for h in heads)
+    titled = headed or _matches(words, kinds, page[:HEAD_CHARS], text=True)
+    listed = reads_as_list(page, reported, headed)
     ad = reads_as_ad(page)
     if long_enough and titled and not listed and ad:
         return page, ""
