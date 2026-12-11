@@ -2806,10 +2806,14 @@ def _fetch_full_description(url: str, once: list | None = None) -> str:
         if "pdf" in ((getattr(r, "headers", {}) or {}).get("content-type", "") or "").lower():
             _body_note(url, "PDF")             # binary, no page text to extract
             return ""
+        # The page decoded once, by its real character set (2026-12-11,
+        # _response_text): r.text read a UTF-8 page without a charset in its
+        # header as ISO-8859-1.
+        html = _response_text(r) if page_charset_on() else r.text
         # Second path: schema.org JobPosting. Script-rendered career pages
         # ship an empty <main> but still carry the whole ad as JSON-LD.
         try:
-            ld = _parse_jsonld_jobposting(r.text)
+            ld = _parse_jsonld_jobposting(html)
             if ld and ld.get("description"):
                 ld_text = _block_text(BeautifulSoup(str(ld["description"]), "html.parser"))
                 if len(ld_text) > 200:
@@ -2817,7 +2821,7 @@ def _fetch_full_description(url: str, once: list | None = None) -> str:
                     return _cut_keeping_language_lines(ld_text, 5000)
         except Exception:
             pass
-        soup = BeautifulSoup(r.text, "html.parser")
+        soup = BeautifulSoup(html, "html.parser")
 
         # Remove noise
         for tag in soup(["script", "style", "nav", "footer", "header", "aside"]):
@@ -4598,12 +4602,116 @@ _XING_COUNTRIES = {"DE": "Germany", "AT": "Austria", "CH": "Switzerland", "LU": 
 def _utf8_text(r) -> str:
     """Response text, decoded as UTF-8 when the server names no charset.
     XING (like Stellenwerk) sends "text/html" without one, so requests falls
-    back to ISO-8859-1 and every umlaut and dash arrives as mojibake."""
+    back to ISO-8859-1 and every umlaut and dash arrives as mojibake.
+    Since 2026-12-11 the page reader's decoding below does this (XING, E.ON
+    and the Personio feeds read the same); JOBHUNTER_PAGE_CHARSET=off keeps
+    the reading of before."""
+    if page_charset_on():
+        return _response_text(r)
     ctype = (getattr(r, "headers", {}) or {}).get("content-type", "") or ""
     if "charset" in ctype.lower():
         return r.text
     content = getattr(r, "content", b"") or b""
     return content.decode("utf-8", "replace") if content else (getattr(r, "text", "") or "")
+
+
+# -- A fetched page read by its real character set (2026-12-11) ---------------
+# requests reads a "text/html" answer that names no charset as ISO-8859-1, the
+# old default of HTTP, and the page reader (_fetch_full_description) took
+# r.text. On 10 and 11 December 41 of the 91 ads judged carried text decoded
+# that way: 34 of 35 Workday-CXS rows, all 5 Workday rows and 2 web-search
+# pages ("weltweit fÃ¼hrend" for "weltweit führend"; "fließend" lost its "ß"
+# to a control character). The German check read no demand above B1 in four
+# Airbus ads and one Fresenius ad that had one once the text was repaired.
+# The bytes received are now decoded once, in this order:
+#   1. a byte order mark;
+#   2. the charset the Content-Type header names; but a Latin-1 name
+#      (iso-8859-1, latin-1, us-ascii, windows-1252) over bytes that are valid
+#      UTF-8 with letters of more than one byte is read as UTF-8: the server's
+#      default header over a UTF-8 page;
+#   3. a <meta charset> or http-equiv charset in the first 4,096 bytes, with
+#      the same exception;
+#   4. strict UTF-8;
+#   5. windows-1252 with replacement characters, or, when a charset outside
+#      the Latin-1 names was named and the bytes do not decode cleanly under
+#      it, that charset with replacement characters, as requests read it (a
+#      UTF-8 page with one broken byte keeps its umlauts).
+# A name Python does not know, or one the bytes do not decode under, moves on
+# to the next step. Only bytes already received through the robots guard are
+# decoded: no request is added, changed or repeated. Rows kept with garbled
+# text stay so until their page is read again. JOBHUNTER_PAGE_CHARSET=off reads
+# r.text, as before.
+_RE_HEADER_CHARSET = re.compile(r"charset\s*=\s*[\"']?\s*([\w.:-]+)", re.IGNORECASE)
+_RE_META_CHARSET = re.compile(rb"<meta\b[^>]*?charset\s*=\s*[\"']?\s*([\w.:-]+)", re.IGNORECASE)
+_META_CHARSET_BYTES = 4096
+_LATIN1_CODECS = ("iso8859-1", "ascii", "cp1252")       # the Latin-1 names, as codecs.lookup gives them
+_BOMS = ((b"\xef\xbb\xbf", "utf-8-sig"), (b"\xff\xfe\x00\x00", "utf-32"), (b"\x00\x00\xfe\xff", "utf-32"),
+         (b"\xff\xfe", "utf-16"), (b"\xfe\xff", "utf-16"))
+
+
+def page_charset_on() -> bool:
+    return os.environ.get("JOBHUNTER_PAGE_CHARSET", "on").strip().lower() != "off"
+
+
+def _codec(name) -> str:
+    """Python's name for the charset `name`, or "" when it knows no text
+    encoding of that name."""
+    import codecs
+    try:
+        codec = codecs.lookup(str(name or "").strip().strip("\"'")).name
+        b"".decode(codec)                                  # "base64" and the like are no charsets
+        return codec
+    except (LookupError, ValueError):
+        return ""
+
+
+def _decode_strict(raw: bytes, codec: str):
+    try:
+        return raw.decode(codec)
+    except (UnicodeDecodeError, LookupError, ValueError):
+        return None
+
+
+def _response_text(r) -> str:
+    """The text of a response, decoded by its real character set (see above).
+    An answer without bytes (a fake, or a body already read) gives r.text."""
+    raw = getattr(r, "content", None)
+    if not isinstance(raw, (bytes, bytearray)) or not raw:
+        return getattr(r, "text", "") or ""
+    try:
+        raw = bytes(raw)
+        for bom, codec in _BOMS:
+            if raw.startswith(bom):
+                text = _decode_strict(raw, codec)
+                if text is not None:
+                    return text
+                break
+        utf8 = _decode_strict(raw, "utf-8")
+        multibyte = utf8 is not None and re.search(rb"[\x80-\xff]", raw) is not None
+        headers = getattr(r, "headers", None) or {}
+        ctype = str(headers.get("content-type") or headers.get("Content-Type") or "")
+        found = _RE_HEADER_CHARSET.search(ctype)
+        named = [found.group(1)] if found else []
+        found = _RE_META_CHARSET.search(raw[:_META_CHARSET_BYTES])
+        if found:
+            named.append(found.group(1).decode("ascii", "ignore"))
+        failed = ""
+        for name in named:
+            codec = _codec(name)
+            if not codec:
+                continue                                   # a name Python does not know
+            if codec in _LATIN1_CODECS and multibyte:
+                return utf8                                # a Latin-1 name over UTF-8 bytes
+            text = _decode_strict(raw, codec)
+            if text is not None:
+                return text
+            failed = failed or codec                       # the bytes do not fit that name
+        if utf8 is not None:
+            return utf8
+        return raw.decode(failed if failed and failed not in _LATIN1_CODECS else "cp1252", "replace")
+    except Exception:
+        return getattr(r, "text", "") or ""
+
 
 def _xing_location(loc) -> str:
     """'City, Germany' from XING's location object. XING only gave the bare
