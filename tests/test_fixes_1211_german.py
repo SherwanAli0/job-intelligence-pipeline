@@ -403,6 +403,9 @@ class TestTheSecondCheck:
         "Business level proficiency in German at C1 level",
         "Business level proficiency in German, written and spoken",
         "Business level knowledge of German language and grammar",
+        "Business level fluency in English and German absolutely required",
+        "Business level proficiency in German strictly required for client work",
+        "Business level command of German indispensable",
         BUSINESS_LEVEL,
     ])
     def test_the_business_level_wording_still_reads_german_as_the_language(self, line):

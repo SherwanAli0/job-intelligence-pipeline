@@ -1180,18 +1180,20 @@ _GERMAN_ITEM_WORDINGS = (
                r"(?![\s-]+(?:training|courses?|classes|lessons|programm?e?s?|coaching|support)\b)"),
 )
 # The words that may follow German, on its line, when German is the language
-# demanded: the language's own nouns, a level, a verb, a joining word or a
-# preposition. Any other word is a noun German is said of. "speaking" is left
-# out: "German-speaking markets" names no language demand either.
+# demanded: the language's own nouns, a level, a verb or a word of demand (with
+# its adverb: "absolutely required"), a joining word or a preposition. Any other
+# word is a noun German is said of. "speaking" is left out: "German-speaking
+# markets" names no language demand either.
 _RE_WORD_BEHIND = re.compile(r"[ \t-]+([a-zäöüß][a-zäöüß0-9]*)")
 _RE_GERMAN_FOLLOWER = re.compile(
     r"language|languages|sprache|skills?|proficiency|fluency|knowledge|command|communication|spoken|written"
     r"|writing|verbal|oral|level|native|fluent|fluently|mother|both|and|or|nor|as|plus|also|too|but|is|are|was"
     r"|were|be|being|been|would|will|shall|should|must|may|might|can|could|required|requested|mandatory"
-    r"|essential|needed|necessary|expected|compulsory|obligatory|a|an|preferred|preferable|preferably"
-    r"|desired|desirable|advantageous|beneficial|welcome|appreciated|helpful|ideally|at|on|in|to|for|with"
-    r"|within|from|by|of|into|when|while|where|which|that|who|since|because|so|if|including|especially"
-    r"|particularly|[abc][12]")
+    r"|essential|needed|necessary|expected|compulsory|obligatory|indispensable|crucial|vital|important"
+    r"|imperative|absolutely|strictly|definitely|really|very|highly|strongly|always|a|an|preferred|preferable"
+    r"|preferably|desired|desirable|advantageous|beneficial|welcome|appreciated|helpful|ideally|at|on|in|to"
+    r"|for|with|within|from|by|of|into|when|while|where|which|that|who|since|because|so|if|including"
+    r"|especially|particularly|[abc][12]")
 
 
 def _german_names_a_noun(d_low: str, text, end: int) -> bool:
