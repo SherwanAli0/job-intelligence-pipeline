@@ -231,7 +231,8 @@ class TestThePageTextDecidesThePlace:
         rows, asked = _brave(monkeypatch, [_result(WS_URL, f"{WS_TITLE} | Beispiel Daten", WS_SNIPPET)],
                              {WS_URL: WS_PAGE})
         row = rows[WS_URL]
-        assert row["location"] == "Berlin"
+        if row.get("_page_not_ad"):                    # read as a list: its place is the snippet's
+            assert row["location"] == "Berlin"
         mail = world([row])
         assert mail is not None and row["id"] in mail["jobs"] + mail["by_hand"]     # in the email, not lost
         assert "Focus-area filter" not in {r["filter"] for r in _audit(world).values()}

@@ -5928,7 +5928,8 @@ def node_filter(state: dict) -> dict:
     # on-site only in NRW or the Bonn belt (owner, 2026-09-07).
     for j in new_jobs:
         _tag_where_with_page(j)
-    new_jobs = _apply_filter(new_jobs, lambda j: (waits and j.get("_body_unresolved")) or _in_focus_with_page(j),
+    new_jobs = _apply_filter(new_jobs, lambda j: (waits and j.get("_body_unresolved"))
+                             or (_in_focus_with_page(j) if j.get("_page_text") else _is_in_focus_area(j)),
                              "Focus-area filter (remote/hybrid DE, on-site NRW+Bonn)")
     by_hand = _by_hand_kept(by_hand)
     # The email lists the first 15 of them (notifier._BY_HAND_MAX). The rest
