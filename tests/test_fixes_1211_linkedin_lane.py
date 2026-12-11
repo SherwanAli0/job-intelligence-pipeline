@@ -331,7 +331,11 @@ class TestMainDropsTheSkippedRows:
     def test_under_the_same_filter_names_and_never_asks_their_pages(self, world, monkeypatch):
         rows = [_row(f"g{i}", _li(900 + i), title=t) for i, t in enumerate(GATED)]
         assert world(rows) is None
-        assert world.sites.asked == []                            # dropped before the text fetch
+        # 2026-12-11 (follow-up): a LinkedIn card whose title names no form waits for its text before the
+        # Full-time title filter (main._form_waits_for_text), so the text fetch asks the page of "Head of
+        # Finance" and the filter drops it on its ad, under the same name; the three cards their form rules
+        # out are still not asked. This line pinned that main drops such a card unread.
+        assert [u for _t, u, _s in world.sites.asked] == [_li(903)]
         filters = {a["title"]: a.get("filter") for a in main._RUN_AUDIT if a.get("stage") == "filter"}
         assert filters == {"Freelance Go Developer": "Employment-form filter",
                            "PhD Candidate (m/f/d)": "Employment-form filter",

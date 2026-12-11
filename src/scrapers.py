@@ -2698,9 +2698,16 @@ def scrape_brave_search() -> list[dict]:
                 # (ad_page.verdict, as for the web search): a list of jobs, a
                 # search page, a home page or a site's header keeps the snippet
                 # and goes to the list to check by hand with a sentence saying
-                # why. _by_hand keeps main's body fetch from asking the page
-                # again. JOBHUNTER_WEB_AD_CHECK=off keeps the longer of page
+                # why. JOBHUNTER_WEB_AD_CHECK=off keeps the longer of page
                 # text and snippet, as before.
+                # Follow-up of the same day: such a row is no row known by
+                # title only (_by_hand, which skipped the English, experience,
+                # senior-title and master's filters). It carries the reason
+                # (_page_not_ad): main asks its page no second time, judges it
+                # on its snippet like any row and lists it by hand after every
+                # check (main._web_rows_by_hand). The page text read is kept
+                # beside it (_page_text, 5,000 characters at most, as
+                # web_search.PAGE_TEXT_CHARS) for the place checks only.
                 import ad_page
                 hand_why = ""
                 if ad_page.check_on():
@@ -2725,8 +2732,10 @@ def scrape_brave_search() -> list[dict]:
                     description=description,
                 )
                 if hand_why:
-                    row["_by_hand"] = True
+                    row["_page_not_ad"] = hand_why
                     row["_hand_note"] = ad_page.hand_note(hand_why)
+                    if (full_desc or "").strip():
+                        row["_page_text"] = full_desc.strip()[:5000]
                 results.append(row)
             time.sleep(1.1)
         except Exception as e:

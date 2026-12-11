@@ -2346,9 +2346,18 @@ def _fill_missing_bodies_inner(jobs: list[dict]) -> list[str]:
     def _words(j):
         return len(re.findall(r"[a-zäöüß]+", (j.get("description") or "").lower()))
 
+    # A web-search or Brave row whose page is not the ad keeps its snippet: its
+    # page was read minutes before and is not asked again, in this run or a later
+    # one (2026-12-11, follow-up: _page_not_ad).
     need = [j for j in jobs
             if (j.get("_stub") or _words(j) < _BODY_MIN_WORDS)
-            and (j.get("url") or "").startswith("http")]
+            and (j.get("url") or "").startswith("http")
+            and not _page_not_ad(j)]
+    # A LinkedIn row whose form waits for its text (2026-12-11, _form_waits_for_text)
+    # is asked after the others: its title does not pass the Full-time title filter, so
+    # it never takes the place of a row whose title does, at the cap below or in the
+    # text fetch's time.
+    need = [j for j in need if not j.get("_form_waits")] + [j for j in need if j.get("_form_waits")]
     # A catch-up day re-reads weeks of employer boards at once; the normal
     # cap would leave most of that backlog unread.
     from config import is_catchup
@@ -3139,6 +3148,10 @@ def _body_retry_rows(seen: dict, jobs: list[dict], report: dict | None = None,
         held = hand and _by_hand_memory_on()
         plain = held and bool(r.get("_hand_held")) and not r.get("_text_note")
         hand_note = str(r.get("_hand_note") or "")
+        # ...and a web-search or Brave row whose page is not the ad its reason and the
+        # text its page gave, which the place checks read (2026-12-11, _with_page_text).
+        page = {k: r[k] for k in ("_page_not_ad", "_page_text")
+                if plain and isinstance(r.get(k), str) and r[k] and _page_check_on()}
         back.append(i)                                # back as its row or as a source's fresh row
         if i in listed:
             for j in listed[i] if hand else ():
@@ -3152,6 +3165,9 @@ def _body_retry_rows(seen: dict, jobs: list[dict], report: dict | None = None,
                     else:
                         j.update(_by_hand=True, _text_note=note, _body_kept=True)
                     to_hand += 1
+                # A fresh row without ad text whose page gave nothing this time keeps the text kept.
+                if page.get("_page_text") and not j.get("_page_text") and (j.get("_by_hand") or j.get("_page_not_ad")):
+                    j["_page_text"] = page["_page_text"]
             continue
         if not hand and counts is not None and i not in counts:
             uncounted += 1
@@ -3161,7 +3177,7 @@ def _body_retry_rows(seen: dict, jobs: list[dict], report: dict | None = None,
         row.update(id=i, score=0, reason="", _body_kept=True)
         if hand:
             if plain:
-                row.update(_by_hand=True, _hand_held=True)
+                row.update(_by_hand=True, _hand_held=True, **page)
                 if hand_note:
                     row["_hand_note"] = hand_note
             else:
@@ -3232,6 +3248,12 @@ def _body_retry_rows_update(state: dict, keep) -> None:
             rows[i] = _body_row(by_id[i])
     held = set(state.get("held_over") or [])
     memory = _by_hand_memory_on()
+    # The rows to check by hand kept since 2026-12-11 (those without a text note)
+    # are written after every kind of row kept before, the carried rows of earlier
+    # runs included, so that at the cap below they push none of those out
+    # (2026-12-11, follow-up: in a check, 200 rows waiting for their text and 100
+    # such rows left no place for any of 50 carried rows).
+    plain: dict = {}
     for j in state.get("by_hand") or []:
         i = j.get("id") if isinstance(j, dict) else None
         if not i or i not in held or i in seen:
@@ -3243,11 +3265,17 @@ def _body_retry_rows_update(state: dict, keep) -> None:
             # known by title only or a web-search row was left unseen only, and came back
             # only if its source listed it again (run B of 10 December: 15 of 16 listed,
             # the 16th stored nowhere). It comes back first in the next list (_by_hand_once).
-            rows[i] = dict(_body_row(j), _text_by_hand=True, _hand_held=True)
+            plain[i] = dict(_body_row(j), _text_by_hand=True, _hand_held=True)
             if j.get("_hand_note"):
-                rows[i]["_hand_note"] = str(j["_hand_note"])
+                plain[i]["_hand_note"] = str(j["_hand_note"])
+            # ...a row whose page is not the ad with its reason and the text its page
+            # gave, which the place checks read when it comes back (_with_page_text).
+            for k in ("_page_not_ad", "_page_text"):
+                if isinstance(j.get(k), str) and j[k]:
+                    plain[i][k] = j[k]
     for i, r in old.items():
-        if i not in rows and i in keep and i not in by_id and i not in seen and isinstance(r, dict):
+        if (i not in rows and i not in plain and i in keep and i not in by_id and i not in seen
+                and isinstance(r, dict)):
             rows[i] = r                  # its count was carried: its source was not read
     if state.get("body_rows_unread"):
         # The file could not be read when this run began, so none of its rows came
@@ -3258,11 +3286,17 @@ def _body_retry_rows_update(state: dict, keep) -> None:
         # the cap below this run's rows are kept first, as in any run.
         met = set(by_id) | {str(k) for j in by_id.values() for k in (j.get("_merged_ids") or ())}
         for i, r in old.items():
-            if i not in rows and isinstance(r, dict) and i not in seen and i not in met:
+            if i not in rows and i not in plain and isinstance(r, dict) and i not in seen and i not in met:
                 rows[i] = r
+    for i, r in plain.items():
+        rows.setdefault(i, r)
     if len(rows) > _BODY_RETRY_ROWS_MAX:
+        # Such a row cut here has no count to keep: it stays unseen, as on 10 December.
+        cut_plain = sum(1 for i in list(rows)[_BODY_RETRY_ROWS_MAX:] if i in plain)
         print(f"  [Body retry] {len(rows) - _BODY_RETRY_ROWS_MAX} rows without text past the "
-              f"{_BODY_RETRY_ROWS_MAX} kept: they keep their count only")
+              f"{_BODY_RETRY_ROWS_MAX} kept: they keep their count only"
+              + (f" ({cut_plain} of them wait for a place in the list to check by hand: they stay unseen and "
+                 "come back when their source lists them again)" if cut_plain else ""))
         rows = dict(list(rows.items())[:_BODY_RETRY_ROWS_MAX])
     if rows == old:                      # nothing to record: do not create the file
         return
@@ -3936,18 +3970,60 @@ def _web_text_too_short(j: dict) -> bool:
             and len((j.get("description") or "").strip()) < limit)
 
 
+# A web-search or Brave row whose page is not the ad (2026-12-11, follow-up). The
+# page check (ad_page.verdict) gives it no ad text: its page is a list of jobs, a
+# menu or home page, another job's page or too little text, or (web search) it was
+# not read in the run's time. Such a row was marked as known by title only
+# (_by_hand) where it was made, so it skipped every filter that reads the text: a
+# German snippet demanding "verhandlungssichere Deutschkenntnisse", a Senior Data
+# Engineer and a row demanding five years would all have been listed by hand (in
+# nine runs of 30 November to 4 December the English filter dropped 44 Brave rows
+# and the experience filter 5, against 19 scored). Now the row carries the reason
+# (_page_not_ad) and its note (_hand_note) and takes every check on its snippet or
+# summary, with three differences: no step asks its page again
+# (_fill_missing_bodies_inner leaves it out, so no later run retries it either);
+# the place checks also read the text its page gave (_page_text, _with_page_text);
+# and the English filter keeps a snippet too short to judge but drops one that
+# demands German above the candidate's level, as these rows never meet the
+# scorer's German check (_page_not_ad_english). The rows that pass every check go
+# to the list to check by hand below, after all of them, whatever the length of
+# their text, as short web-search rows did on 10 December: a summary is never
+# scored as the ad. JOBHUNTER_WEB_AD_CHECK=off switches the page check off; no row
+# has the mark then.
+def _page_check_on() -> bool:
+    import ad_page
+    return ad_page.check_on()
+
+
+def _page_not_ad(j: dict) -> bool:
+    """A web-search or Brave row whose page is not the ad (see above)."""
+    return bool(j.get("_page_not_ad")) and _page_check_on()
+
+
 def _web_rows_by_hand(jobs: list[dict], by_hand: list[dict]) -> tuple[list[dict], list[dict]]:
     """Move the web-search rows with too little text to judge from `jobs` to
-    the end of `by_hand`. Returns (jobs, by_hand)."""
-    short = [j for j in jobs if _web_text_too_short(j)]
-    if not short:
+    the end of `by_hand`, and since 2026-12-11 every web-search or Brave row
+    whose page is not the ad (_page_not_ad, see above), whatever the length of
+    its text. Returns (jobs, by_hand)."""
+    not_ad = [j for j in jobs if _page_not_ad(j)]
+    short = [j for j in jobs if not _page_not_ad(j) and _web_text_too_short(j)]
+    if not not_ad and not short:
         return jobs, by_hand
-    print(f"[By hand] {len(short)} web-search rows have under {_web_min_chars()} characters of text: "
-          "listed by title, not scored")
-    for j in short[:5]:
-        print(f"  - {j.get('title', '')[:90]} ({len((j.get('description') or '').strip())} characters)")
-    moved = {id(j) for j in short}
-    return [j for j in jobs if id(j) not in moved], list(by_hand) + short
+    if not_ad:
+        from collections import Counter
+        whys = Counter(str(j.get("_page_not_ad")) for j in not_ad)
+        print(f"[By hand] {len(not_ad)} web-search or Brave rows whose page is not the ad passed every check on "
+              "their snippet: listed by title with the reason, not scored ("
+              + ", ".join(f"{n} {why}" for why, n in whys.most_common()) + ")")
+        for j in not_ad[:5]:
+            print(f"  - {j.get('title', '')[:90]} @ {j.get('company', '')} ({j.get('_page_not_ad')})")
+    if short:
+        print(f"[By hand] {len(short)} web-search rows have under {_web_min_chars()} characters of text: "
+              "listed by title, not scored")
+        for j in short[:5]:
+            print(f"  - {j.get('title', '')[:90]} ({len((j.get('description') or '').strip())} characters)")
+    moved = {id(j) for j in not_ad + short}
+    return [j for j in jobs if id(j) not in moved], list(by_hand) + [j for j in jobs if id(j) in moved]
 
 
 def _job_form(j: dict) -> str:
@@ -5493,20 +5569,125 @@ def _write_audit() -> None:
         print(f"  [Audit] could not write the audit file: {type(e).__name__}")
 
 
+# -- The place of a row whose page is not the ad (2026-12-11, follow-up) ----------------
+# The page check can read a real ad as a list of jobs (a block of similar jobs at its
+# end) or as a menu; the row then keeps its snippet only (_page_not_ad, see
+# _web_rows_by_hand). Judged on that snippet, an English working-student ad in Berlin
+# whose page says "100% remote within Germany" was dropped for good by the focus-area
+# rule and marked seen, while the same row with its page text was kept. The text read
+# from the page is kept on the row (_page_text) and read after the snippet by the place
+# checks: the Location filter keeps a row that passes on its snippet or on snippet and
+# page text (a foreign town that a list of other jobs names drops nothing), and the
+# remote, hybrid and North Rhine-Westphalia tags and the focus-area rule read both,
+# which can only keep more. Every other check reads the snippet alone: the page may well
+# be a list of other jobs. A row on the list to check by hand costs a look; a wanted job
+# dropped is lost. JOBHUNTER_WEB_AD_CHECK=off reads the snippet alone, as on 10 December.
+_WHERE_TAGS = ("_where", "_belt", "_nrw", "_where_rank", "_where_unknown", "_relocate")
+
+
+def _with_page_text(j: dict) -> dict:
+    """The row as the place checks read it (see above): with the text its page gave
+    after its snippet, when it has such a text; else the row itself."""
+    page = j.get("_page_text")
+    if not isinstance(page, str) or not page.strip() or not _page_check_on():
+        return j
+    return dict(j, description=f"{j.get('description') or ''}\n{page}")
+
+
+def _attendable_with_page(j: dict) -> bool:
+    """The Location filter on the snippet, or on snippet and page text (see above)."""
+    if _is_attendable_from_germany(j):
+        return True
+    view = _with_page_text(j)
+    return view is not j and _is_attendable_from_germany(view)
+
+
+def _tag_where_with_page(j: dict) -> dict:
+    """_tag_where on snippet and page text (see above). Mutates and returns j."""
+    view = _with_page_text(j)
+    _tag_where(view)
+    if view is not j:
+        j.update({k: view[k] for k in _WHERE_TAGS if k in view})
+    return j
+
+
+def _in_focus_with_page(j: dict) -> bool:
+    """_is_in_focus_area on snippet and page text (see above), j tagged before."""
+    view = _with_page_text(j)
+    ok = _is_in_focus_area(view)
+    if view is not j:
+        j.update({k: view[k] for k in ("_where_unknown", "_relocate") if k in view})
+    return ok
+
+
+def _page_not_ad_english(j: dict) -> bool:
+    """The English filter for a row whose page is not the ad (see _web_rows_by_hand):
+    its snippet or summary is judged as any text, except that one demanding German
+    above the candidate's level is dropped (the scorer's German check, which these
+    rows never meet) and one too short to judge is kept for the list to check by hand."""
+    body = j.get("description") or ""
+    if _requires_fluent_german(body.lower(), body):
+        try:
+            demand = _german_demand_words(body.lower())
+        except Exception:
+            demand = ""
+        j["_drop_note"] = f"{demand or 'German above the candidate level demanded'} (snippet; its page is not the ad)"
+        return False
+    if len(re.findall(r"[a-zäöüß]+", body.lower())) < _BODY_MIN_WORDS:
+        return True
+    return _is_english_friendly(j)
+
+
+# -- A LinkedIn row waits for its text before the Full-time title filter (2026-12-11) ----
+# A LinkedIn card carries a title and a place; the ad text comes from the job page,
+# asked by the lane or, for a card it handed over without it, by the later text fetch
+# (_fill_missing_bodies). The Full-time title filter ran before that fetch and read the
+# form from the title alone, so a card whose title names no form counted as full-time
+# and was dropped for good when its title names no tech work ("IT Support (m/w/d)"),
+# also when its ad says Werkstudent: "IT-Service-Mitarbeiter (m/w/d)", a working-student
+# ad, was emailed at 60 on 10 December only because the lane had read its page. Since
+# 11 December a lane that ends on a refusal (10 of the 12 runs of 10 and 11 December)
+# hands every card still without text over. Now such a row (from LinkedIn, without ad
+# text, full-time by its title alone, and no full-time word in the title, which no text
+# could overturn) passes the filter untouched; the text fetch asks its page, after the
+# wait LinkedIn is owed, and the filter judges it once the text has come, with its form
+# read again from the text. Still without its text it waits as rows wait before the
+# Tech-relevance and Focus-area filters (_rows_wait_for_text_on), and when its attempts
+# end the filter judges it on its title (_by_hand_kept). JOBHUNTER_FORM_WAITS_FOR_TEXT=off
+# judges it on its title before the fetch, as on 10 December.
+def _form_waits_on() -> bool:
+    return os.environ.get("JOBHUNTER_FORM_WAITS_FOR_TEXT", "on").strip().lower() != "off"
+
+
+def _form_waits_for_text(j: dict) -> bool:
+    """Does the row wait for its text before the Full-time title filter (see
+    above)? Such a row is marked (_form_waits)."""
+    if (j.get("source") == "linkedin" and j.get("_form") == "full-time" and not j.get("_by_hand")
+            and _without_ad_text(j) and not _RE_FULL_TIME.search(j.get("title") or "")):
+        j["_form_waits"] = True
+        return True
+    return False
+
+
 def _by_hand_kept(rows: list[dict]) -> list[dict]:
     """The checks a title and a place can pass, for rows known by nothing
     else: tech work in the title, a place in Germany, and inside the focus
     area. A row without text counts as on-site, so that means North
-    Rhine-Westphalia and the Bonn belt."""
+    Rhine-Westphalia and the Bonn belt. Since 2026-12-11 the place checks also
+    read the text a page gave that is not the ad (_with_page_text), and a
+    LinkedIn row that waited for its text before the Full-time title filter
+    (_form_waits) must pass that filter on its title."""
     kept = []
     for j in rows:
-        if not _is_tech_relevant(j):
+        if j.get("_form_waits") and not _fulltime_title_ok(j):
+            why = "Full-time title filter"
+        elif not _is_tech_relevant(j):
             why = "Tech-relevance filter"
-        elif not _is_attendable_from_germany(j):
+        elif not _attendable_with_page(j):
             why = "Location filter"
         else:
-            _tag_where(j)
-            why = "" if _is_in_focus_area(j) else "Focus-area filter"
+            _tag_where_with_page(j)
+            why = "" if _in_focus_with_page(j) else "Focus-area filter"
         if why:
             _RUN_AUDIT.append(_audit_row(j, "filter", filter=why, why="known by title only"))
         else:
@@ -5698,7 +5879,10 @@ def node_filter(state: dict) -> dict:
                              "Web-search page filter (search results and job lists)")
     for j in new_jobs:
         j["_form"] = _job_form(j)
-    new_jobs = _apply_filter(new_jobs, _fulltime_title_ok,
+    # A LinkedIn row without its ad text whose title names no form passes until
+    # its text has come or its attempts end (2026-12-11, _form_waits_for_text).
+    form_waits = _form_waits_on()
+    new_jobs = _apply_filter(new_jobs, lambda j: _fulltime_title_ok(j) or (form_waits and _form_waits_for_text(j)),
                              "Full-time title filter (tech work named in the title)")
     # Fetch the full ad for stub bodies BEFORE the tech gate and the language
     # test, so neither judges an English ad on a two-line snippet. Ids whose
@@ -5709,21 +5893,43 @@ def node_filter(state: dict) -> dict:
     # again is what the site refused, and every check after this one reads
     # the ad text. They go to the digest as a list to check by hand, without
     # a score, once they have passed what a title and a place can pass.
+    # A web-search or Brave row whose page is not the ad stays (2026-12-11,
+    # _page_not_ad): it takes the checks below on its snippet, and the text
+    # fetch leaves it out.
     by_hand = [j for j in new_jobs if j.get("_by_hand")]
     new_jobs = [j for j in new_jobs if not j.get("_by_hand")]
     body_unresolved = _fill_missing_bodies(new_jobs)
     # A row still without its text waits for it before the two checks that
     # read the text (2026-12-10, _rows_wait_for_text_on).
     waits = _rows_wait_for_text_on()
+    # The rows that waited for their text before the Full-time title filter
+    # (2026-12-11, _form_waits_for_text): with it, their form is read again and
+    # the filter judges them; still without it they wait as rows wait before the
+    # two checks below (without that waiting the filter judges them on their
+    # title now), and when their attempts end it judges them on their title
+    # (_by_hand_kept).
+    waited = [j for j in new_jobs if j.get("_form_waits")]
+    if waited:
+        for j in waited:
+            if not j.get("_body_unresolved"):
+                j.pop("_form_waits", None)
+                j["_form"] = _job_form(j)
+        judged = {id(j) for j in waited if not (waits and j.get("_form_waits"))}
+        new_jobs = _apply_filter(new_jobs, lambda j: id(j) not in judged or _fulltime_title_ok(j),
+                                 "Full-time title filter (tech work named in the title, after the text fetch)")
     new_jobs = _apply_filter(new_jobs, lambda j: (waits and j.get("_body_unresolved")) or _is_tech_relevant(j),
                              "Tech-relevance filter (CV keywords)")
-    new_jobs = _apply_filter(new_jobs, _is_attendable_from_germany, "Location filter (Germany-attendable)")
+    # A row whose page is not the ad is judged on its snippet and on the text its
+    # page gave as well (2026-12-11, _with_page_text): a real ad read as a list
+    # of jobs is not dropped for its place.
+    new_jobs = _apply_filter(new_jobs, _attendable_with_page, "Location filter (Germany-attendable)")
     # Every job is labelled REMOTE / HYBRID / ON-SITE plus belt/NRW here, then
     # the focus-area rule keeps remote + hybrid anywhere in Germany and
     # on-site only in NRW or the Bonn belt (owner, 2026-09-07).
     for j in new_jobs:
-        _tag_where(j)
-    new_jobs = _apply_filter(new_jobs, lambda j: (waits and j.get("_body_unresolved")) or _is_in_focus_area(j),
+        _tag_where_with_page(j)
+    new_jobs = _apply_filter(new_jobs, lambda j: (waits and j.get("_body_unresolved"))
+                             or (_in_focus_with_page(j) if j.get("_page_text") else _is_in_focus_area(j)),
                              "Focus-area filter (remote/hybrid DE, on-site NRW+Bonn)")
     by_hand = _by_hand_kept(by_hand)
     # The email lists the first 15 of them (notifier._BY_HAND_MAX). The rest
@@ -5776,13 +5982,17 @@ def node_filter(state: dict) -> dict:
         print(f"[Body retry] {len(text_retry['waiting']) - ended_now} rows without their ad text "
               + ("wait for it: " if waits else "passed every check before the English filter: ")
               + "kept for the next runs")
-    new_jobs = _apply_filter(new_jobs, _is_english_friendly,
+    # A row whose page is not the ad: its snippet, except that one too short to judge
+    # stays and one demanding German above the candidate's level goes (2026-12-11,
+    # _page_not_ad_english).
+    new_jobs = _apply_filter(new_jobs, lambda j: _page_not_ad_english(j) if _page_not_ad(j) else _is_english_friendly(j),
                              "English filter (ad must read as English)")
     new_jobs = _apply_filter(new_jobs, _no_experience_overload, "ExperienceFilter (>=2 years)")
     new_jobs = _apply_filter(new_jobs, _not_fulltime_senior, "Senior-title filter")
     new_jobs = _apply_filter(new_jobs, _no_masters_required, "MastersFilter")
     # Web-search rows with too little text to judge are listed by hand after
-    # every check, not scored (2026-12-01, _web_rows_by_hand).
+    # every check, not scored (2026-12-01, _web_rows_by_hand), and since
+    # 2026-12-11 every web-search or Brave row whose page is not the ad.
     new_jobs, by_hand = _web_rows_by_hand(new_jobs, by_hand)
     if memory:
         # The rows that waited for this email first, then those whose ad text could

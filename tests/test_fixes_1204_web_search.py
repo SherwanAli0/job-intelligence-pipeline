@@ -316,7 +316,9 @@ class TestLinksAndRows:
         monkeypatch.setattr(scrapers, "_fetch_full_description", lambda url: "")
         client = FakeClient(_answer([_posting(URL_A, summary="Working student, data science, Bonn.")]))
         (row,) = _run(monkeypatch, client)
-        assert row["_by_hand"] is True
+        # 2026-12-11 (follow-up): with the page check on, such a row carries the reason (_page_not_ad) instead of
+        # _by_hand, and main lists it by hand after the checks on its summary (test_fixes_1211_rows_not_ad.py).
+        assert row["_page_not_ad"] == "too little text" and "_by_hand" not in row
         assert row["description"] == "Working student, data science, Bonn."
         assert web_search.REPORT["rows_by_hand"] == 1
 
