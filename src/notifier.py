@@ -140,9 +140,10 @@ def _by_hand_html(by_hand: list[dict] | None) -> str:
         return (f'<a href="{escape(url, quote=True)}" style="color:#1d4ed8;text-decoration:none;">'
                 f'{title}</a>')
     # A row whose ad text could not be fetched in its last attempt says so
-    # (2026-12-09, follow-up: main._body_retry_rows).
+    # (2026-12-09, follow-up: main._body_retry_rows). A web-search or Brave row
+    # whose page was not the ad says why, in its own note (2026-12-11, _hand_note).
     def text_note(j):
-        note = str(j.get("_text_note") or "")
+        note = str(j.get("_text_note") or j.get("_hand_note") or "")
         return (f'<br><span style="color:#6b7280;font-size:12px;">{escape(note)}</span>'
                 if note else "")
     items = "".join(
@@ -531,6 +532,23 @@ def _build_html(jobs: list[dict], warnings: list[str] | None = None,
 _SMTP_RETRY_WAITS = (5, 20, 0)
 
 
+# The run log names the recipient by its first letter and its domain (2026-12-11):
+# every "[Email] Sent digest" line printed the full address (7 lines in the 12 runs
+# of 10 to 11 December), and the logs are read and kept outside the mailbox.
+# JOBHUNTER_LOG_RECIPIENT=full prints the address as before.
+def _recipient_for_log(to) -> str:
+    if os.environ.get("JOBHUNTER_LOG_RECIPIENT", "masked").strip().lower() == "full":
+        return str(to)
+    shown = []
+    for address in str(to or "").split(","):
+        address = address.strip()
+        if not address:
+            continue
+        name, at, domain = address.rpartition("@")
+        shown.append(f"{name[:1]}***@{domain}" if at else f"{address[:1]}***")
+    return ", ".join(shown)
+
+
 def send_email(jobs: list[dict], warnings: list[str] | None = None,
                notes: list[str] | None = None, by_hand: list[dict] | None = None) -> bool:
     """Send the digest. Returns True only on confirmed delivery - main.py uses
@@ -588,7 +606,7 @@ def send_email(jobs: list[dict], warnings: list[str] | None = None,
             # closing QUIT failed. Retrying here would send the digest twice.
             print(f"  [Email] delivered; ignoring an error while closing: {e}")
         print(f"  [Email] Sent digest with {len(jobs)} jobs ({fresh_count} fresh"
-              + (f", {listed} to check by hand" if by_hand else "") + f") to {gmail_to}"
+              + (f", {listed} to check by hand" if by_hand else "") + f") to {_recipient_for_log(gmail_to)}"
               + (f" (attempt {attempt})" if attempt > 1 else ""))
         return True
     print(f"  [Email] Failed: {last_error}")
