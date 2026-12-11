@@ -5982,12 +5982,16 @@ def linkedin_handover_on() -> bool:
 # order is unchanged (_li_order): the requests the lists do not use go to the
 # hours given up before and then to the keyword searches, the ones going on
 # first. The five usual runs are at least 3.5 hours apart, so then the lists are
-# always due. JOBHUNTER_LINKEDIN_LIST_GAP_MIN=0 asks the lists in every read, as
-# before.
+# always due. JOBHUNTER_LINKEDIN_LIST_GAP_MIN=0 (or off) asks the lists in every
+# read, as before.
 _LI_LIST_GAP_MIN = 100
 
 
 def _li_list_gap_min() -> float:
+    # "off" reads as 0, the lists in every read, as every other switch of this change
+    # goes off with "off" (2026-12-11, after the check of that day: it kept the 100).
+    if os.environ.get("JOBHUNTER_LINKEDIN_LIST_GAP_MIN", "").strip().lower() == "off":
+        return 0.0
     gap = _seconds_setting("JOBHUNTER_LINKEDIN_LIST_GAP_MIN", _LI_LIST_GAP_MIN)
     return gap if gap < float("inf") else float(_LI_LIST_GAP_MIN)
 

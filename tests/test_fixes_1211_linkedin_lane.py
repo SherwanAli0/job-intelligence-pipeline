@@ -123,14 +123,23 @@ class TestTheListsAreReadWhenDue:
         assert scrapers.LINKEDIN_REPORT["lists_not_due_min"] == ({} if asked else {"nrw|werkstudent": 99,
                                                                                     "nrw|praktikum": 99})
 
-    def test_gap_0_asks_the_lists_in_every_read_as_before(self, lane, tmp_path, monkeypatch):
-        monkeypatch.setenv(GAP, "0")
+    # "off" reads as 0, as every other switch of this change goes off with "off" (2026-12-11,
+    # after the check of that day: it kept the gap at 100).
+    @pytest.mark.parametrize("value", ["0", "off", " OFF "])
+    def test_gap_0_asks_the_lists_in_every_read_as_before(self, lane, tmp_path, monkeypatch, value):
+        monkeypatch.setenv(GAP, value)
         _lists_read(tmp_path, 50)
         fake = FakeLinkedIn(default=3)
         lane(fake=fake, pools=(), nrw_only=LISTS, queries=("Search A",)).run()
         assert [c[0] for c in fake.calls] == ["Werkstudent", "Praktikum", "Search A"]
         assert {c[3] for c in _list_calls(fake)} == {1 + sweep.SLACK_HOURS}
         assert "lists_skipped" not in scrapers.LINKEDIN_REPORT
+
+    @pytest.mark.parametrize("value,minutes", [("off", 0.0), ("Off", 0.0), ("0", 0.0), ("45", 45.0), ("", 100.0),
+                                               ("abc", 100.0), ("inf", 100.0)])
+    def test_how_the_gap_is_read(self, monkeypatch, value, minutes):
+        monkeypatch.setenv(GAP, value)
+        assert scrapers._li_list_gap_min() == minutes
 
     def test_a_shorter_gap_can_be_set(self, lane, tmp_path, monkeypatch):
         monkeypatch.setenv(GAP, "45")
