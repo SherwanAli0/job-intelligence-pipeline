@@ -25,7 +25,7 @@ import pytest
 
 import main
 import notifier
-from test_fixes_1209_text_fetch import AD, BOARD, OTHER, _board, _offline, _row, _seed, world  # noqa: F401
+from test_fixes_1209_text_fetch import AD, OTHER, _board, _offline, _row, _seed, world  # noqa: F401
 
 SWITCHES = ("JOBHUNTER_BY_HAND_MEMORY", "JOBHUNTER_PLACE_NEAR", "JOBHUNTER_LOG_RECIPIENT",
             "JOBHUNTER_MASTERS_NOT_YET", "JOBHUNTER_PLACE_REMARK")
