@@ -1147,6 +1147,32 @@ _RE_WEAKER_IN_FRONT = re.compile(
     r"|functional|general|initial|first|good|reasonable|decent|sufficient|moderate|adequate|erste|[ab][12])"
     r"[\s-]+$")
 
+# -- Two English wordings no reading knew (2026-12-11) ------------------------------
+# Two English ads of 10 and 11 December asked for German at business or
+# professional level in words that neither the phrase list nor the level reader
+# read (the level reader looks for a level in German's own comma clause only):
+#   "business level language fluency ... in English and German"   (McKinsey; the
+#                                                   German cap was refused, 20 -> 25)
+#   "Professional German and English skills"        (an Airbus internship)
+# Each carries its level word, ranked like the level words of the sentence
+# wordings below (_sentence_level_rank: business level and professional are C1),
+# and is read the way they are (_sentence_wording_hit): set aside when that level
+# is at most the candidate's, when a plus word stands in its clause in front or
+# behind ("Ideally ...", "... are a plus"), when a denial or a weaker word stands
+# in front, and wherever a phrase-list hit is set aside (_phrase_spared: "... in
+# German or English"). German must be named in the wording itself, and a course
+# the employer offers is none ("professional German language skills training").
+# JOBHUNTER_GERMAN_ITEMS=off leaves them out.
+_GERMAN_ITEM_WORDINGS = (
+    re.compile(r"(?<![\w-])(?P<level>business[\s-]+level)\s+(?:(?:language|oral|verbal|written|spoken)\s+){0,2}"
+               r"(?:fluency|proficiency|skills?|command|knowledge)(?:\s+skills)?"
+               r"(?:[\s,()]+(?:both|verbal|written|oral|spoken|and|&)(?![\w-]))*[\s,()]*"
+               r"(?<![\w-])(?:in|of)\s+(?:both\s+)?(?:(?:english|englisch)\s+(?:and|&)\s+)?german\b"),
+    re.compile(r"(?<![\w-])(?P<level>professional)\s+(?:(?:english|englisch)\s+(?:and|&)\s+)?german"
+               r"(?:\s+(?:and|&)\s+english)?(?:\s+language)?\s+skills?\b"
+               r"(?![\s-]+(?:training|courses?|classes|lessons|programm?e?s?|coaching|support)\b)"),
+)
+
 
 def _german_wordings_on() -> bool:
     """JOBHUNTER_GERMAN_WORDINGS=off leaves the wordings above out. Their soft
@@ -1279,11 +1305,12 @@ def _sentence_level_rank(word: str) -> int:
     return 5                                # fluent, verhandlungssicher, sicher, klar, professional proficiency ...
 
 
-def _sentence_wording_hit(d_low: str, text, candidate: int):
+def _sentence_wording_hit(d_low: str, text, candidate: int, patterns=_GERMAN_SENTENCE_WORDINGS):
     """(start, end, wording) of the first sentence wording above that demands
-    German above the candidate's level, or None."""
+    German above the candidate's level, or None. Since 2026-12-11 the English
+    wordings of _GERMAN_ITEM_WORDINGS are read this way too (`patterns`)."""
     spelled = text is not None and len(text) == len(d_low)
-    for pattern in _GERMAN_SENTENCE_WORDINGS:
+    for pattern in patterns:
         for m in pattern.finditer(d_low):
             langs = m.groupdict().get("langs")
             if langs is not None and "deutsch" not in langs:
@@ -1353,10 +1380,14 @@ def _unglue_soft_headings(text: str) -> str:
 
 def _german_view(d_low: str, text):
     """(d_low, text) as the German check reads them: with the original
-    spelling, glued plus headings on lines of their own (2026-12-09)."""
+    spelling, glued plus headings on lines of their own (2026-12-09), and
+    since 2026-12-11 a capitalised level word behind a softener that ends the
+    item before as well (_unglue_level_items)."""
     if text is None or len(text) != len(d_low) or not _german_sentences_on():
         return d_low, text
     unglued = _unglue_soft_headings(text)
+    if _german_items_on():
+        unglued = _unglue_level_items(unglued)
     if unglued == text:
         return d_low, text
     breaks = [i for i, (a, b) in enumerate(zip(text, unglued)) if a != b]
@@ -1441,6 +1472,134 @@ def _plus_label_before(d_low: str, start: int) -> bool:
     return any(not _RE_PLUS_DENIED.search(label[:p.start()]) for p in _RE_SENTENCE_PLUS.finditer(label))
 
 
+# -- A softener of the item before, or of another language (2026-12-11) -------------
+# The softener window below spared a hit for any softener in it, whatever the
+# softener was said of. A Workday ad emailed at 55 on 11 December asks for "Gute
+# Deutschkenntnisse" (B2) in a list that arrived as one line: "... CRM-Systemen
+# (Microsoft Dynamics) von Vorteil Gute Deutschkenntnisse Beginn: sofort". The
+# "von Vorteil" ends the item before. German spells an adjective with a capital
+# letter only where an item or a sentence begins, so in such a line the capital
+# "Gute" opens the next item. 39 of the 40 Workday texts of 10 and 11 December
+# arrived that flat, with no tag left from which the page reader could give the
+# line breaks back. Two rules, with JOBHUNTER_GERMAN_ITEMS on (the default):
+#  a) A softener in front of the hit does not spare it when a capitalised level
+#     word (Gute, Sehr, Fließend, Verhandlungssicher, Ausgezeichnete,
+#     Hervorragende, Exzellente, Sichere, Fundierte, Solide and the other German
+#     level words, also inflected) begins the hit or stands between the softener
+#     and the hit, with no sentence mark (". ! ? ; :" or a line break) between
+#     the softener and the hit. A softener spelt with a capital ("Von Vorteil Gute
+#     Deutschkenntnisse"), or one that ends a plus heading glued into the line
+#     ("... Data Science Das wäre von Vorteil Gute Deutschkenntnisse"), is a
+#     heading over what follows and still spares, and so do "von Vorteil: gute
+#     Deutschkenntnisse" and "Gute Deutschkenntnisse von Vorteil".
+#  b) A softener behind the hit does not spare it when another language is named
+#     between them in a clause or item of its own: "bringst du sehr gute
+#     Deutschkenntnisse mit und Englischkenntnisse sind von Vorteil" (an Airbus ad
+#     whose German cap was refused that day), "Sehr gute Deutschkenntnisse Gute
+#     Englischkenntnisse von Vorteil". A language joined to German as one list,
+#     with nothing between but commas, brackets, dashes, "und", "oder", "sowie",
+#     "and", "or" and the words of the demand, still shares the softener: "proficiency
+#     in German, French, or Spanish is advantageous" (an internship of 10 December
+#     that the plain rule would have dropped), "Deutsch- und Englischkenntnisse
+#     sind von Vorteil". Whether a plus is German's in the end is left to the
+#     reading of the line that follows, as for every other hit (_plus_is_germans).
+# The level reader (evidence.language_demands) also reads a softener in front of
+# a demand as said of it, so for it the capitalised level word right behind a
+# softener that ends an item goes on a line of its own (_german_view): "...
+# Programmierkenntnisse von Vorteil Sicherer Umgang mit den MS Office-Programmen
+# Sehr gute Deutsch- und gute Englischkenntnisse" (a XING ad of 5 December).
+_ITEM_LEVEL_WORD = (r"(?:Sehr|(?:Gut|Flie(?:ß|ss)end|Verhandlungssicher|Ausgezeichnet|Hervorragend|Exzellent|Sicher"
+                    r"|Fundiert|Perfekt|Einwandfrei|Souver(?:ä|ae)n|Muttersprachlich|Fortgeschritten)(?:e[mnrs]?)?"
+                    r"|Solide[mnrs]?)(?![\w-])")
+_RE_ITEM_LEVEL_WORD = re.compile(r"(?<![\w-])" + _ITEM_LEVEL_WORD)
+_RE_ITEM_SENTENCE_MARK = re.compile(r"[.!?;:\n]")
+# A softener that ends an item, in lower case (the noun of "von Vorteil", "ein
+# Plus", "keine Voraussetzung" may have its capital), with nothing but blanks or
+# a closing bracket before the capitalised level word. "idealerweise" and the
+# like point to what follows and are left out.
+_RE_SOFTENER_THEN_LEVEL = re.compile(
+    r"(?<![\w-])(?P<soft>von\s+[Vv]orteil|vorteilhaft|w(?:ü|ue)nschenswert|erw(?:ü|ue)nscht|gerne?\s+gesehen"
+    r"|willkommen|hilfreich|optional|(?:ein|eine|a|an)\s+(?:gro(?:ß|ss)e[rs]?\s+|big\s+|great\s+)?"
+    r"(?:[Pp]lus(?:punkt)?|[Vv]orteil|bonus|asset|advantage)|kein\s+[Mm]uss|keine\s+(?:[Vv]oraussetzung|[Pp]flicht)"
+    r"|nicht\s+(?:zwingend\s+|unbedingt\s+)?(?:erforderlich|notwendig|n(?:ö|oe)tig|vorausgesetzt)"
+    r"|nice[ -]to[ -]have|not\s+(?:strictly\s+)?(?:required|necessary|needed|mandatory|essential)"
+    r"|beneficial|advantageous|preferred|preferable|desirable|helpful|appreciated|welcome)"
+    r"[ \t]*[)\]]?[ \t](?=" + _ITEM_LEVEL_WORD + r")")
+_RE_CAPITAL_WORD = re.compile(r"(?<![\w-])[A-ZÄÖÜ]")
+
+
+def _german_items_on() -> bool:
+    """JOBHUNTER_GERMAN_ITEMS=off: every softener in the window spares a hit,
+    no line break before a level word behind a softener, and none of the
+    English wordings of 11 December (the German check of 10 December 2026).
+    Like the sentence wordings they rest on the reading of the line."""
+    return _german_sentences_on() and os.environ.get("JOBHUNTER_GERMAN_ITEMS", "on").strip().lower() != "off"
+
+
+def _glued_plus_heading(text: str, soft_start: int, soft_end: int) -> bool:
+    """Does the softener at text[soft_start:soft_end], with the words in front
+    of it from a capitalised one on, make a plus heading that was glued into a
+    one-line list ("... Data Science Das wäre von Vorteil Gute ...")? The
+    heading is read as the level reader reads one on a line of its own."""
+    head = text[max(0, soft_start - 30):soft_start]
+    return any(evidence._RE_SOFT_HEADING.match(evidence._fold(head[c.start():] + text[soft_start:soft_end]))
+               for c in _RE_CAPITAL_WORD.finditer(head))
+
+
+def _unglue_level_items(text: str) -> str:
+    """The text with a line break before every capitalised level word that
+    follows a softener ending the item before, at the same length (the blank
+    in front becomes the break; see above)."""
+    def unglue(m):
+        if _glued_plus_heading(text, m.start(), m.end("soft")):
+            return m.group(0)
+        return m.group(0)[:-1] + "\n"
+    return _RE_SOFTENER_THEN_LEVEL.sub(unglue, text)
+
+
+def _item_opens_behind(text: str, soft_start: int, soft_end: int, start: int) -> bool:
+    """Rule a) above: does a capitalised level word open the item of the hit
+    starting at text[start], behind a softener at text[soft_start:soft_end]?"""
+    if text[soft_start].isupper() or _glued_plus_heading(text, soft_start, soft_end):
+        return False                    # a heading over what follows: "Von Vorteil Gute Deutschkenntnisse"
+    if _RE_ITEM_SENTENCE_MARK.search(text, soft_end, start):
+        return False                    # "von Vorteil: gute ...", or a sentence between
+    level = _RE_ITEM_LEVEL_WORD.search(text, soft_end)
+    return level is not None and level.start() <= start
+
+
+_LIST_JOINS = frozenset("und and oder or sowie bzw sowohl well".split())
+
+
+def _other_language_between(d_low: str, text, end: int, at: int) -> bool:
+    """Rule b) above: is another language named between the hit ending at
+    d_low[end] and a softener at d_low[at], in a clause or item of its own?"""
+    other = _RE_OTHER_LANGUAGE.search(d_low, end, at)
+    if other is None:
+        return False
+    if text is not None and len(text) == len(d_low) and _RE_ITEM_LEVEL_WORD.search(text, end, other.start()):
+        return True                     # a capitalised level word opens the next item
+    words = _RE_TIE_TOKEN.findall(evidence._fold(d_low[end:other.start()]))
+    return not all(_tie_word(w) or w in _LIST_JOINS for w in words)
+
+
+def _softener_spares(d_low: str, text, lo: int, hi: int, start: int, end: int) -> bool:
+    """Is one of the softeners in d_low[lo:hi] said of the hit d_low[start:end]
+    (rules a and b above)? Without the original spelling a softener in front
+    still spares, as before."""
+    spelled = text is not None and len(text) == len(d_low)
+    for soft in _GERMAN_SOFTENING:
+        at = d_low.find(soft, lo, hi)
+        while at != -1:
+            if at >= start:
+                if not _other_language_between(d_low, text, end, at):
+                    return True         # "Gute Deutschkenntnisse von Vorteil"
+            elif not (spelled and _item_opens_behind(text, at, at + len(soft), start)):
+                return True             # "von Vorteil: gute Deutschkenntnisse"
+            at = d_low.find(soft, at + 1, hi)
+    return False
+
+
 def _phrase_spared(d_low: str, text, start: int, end: int, phrase: str, candidate: int) -> bool:
     """A hit at d_low[start:end] that is no demand: a softener within 50
     characters, German offered as an alternative to English, or (2026-12-02)
@@ -1451,14 +1610,19 @@ def _phrase_spared(d_low: str, text, start: int, end: int, phrase: str, candidat
     nutzt du sicher" demands German; the "von Vorteil" is said of Python
     (JOBHUNTER_GERMAN_SENTENCES=off: across sentences, as before).
     2026-12-10: a plus heading above the hit's line, or a plus label opening
-    its clause, spares it as well (see above)."""
+    its clause, spares it as well (see above).
+    2026-12-11: a softener of the item before, or one behind another language,
+    no longer spares it (_softener_spares; JOBHUNTER_GERMAN_ITEMS=off: as before)."""
     lo, hi = max(0, start - 50), end + 50
     if _german_sentences_on():
         lo = max([lo] + [m.end() for m in _RE_SENTENCE_STOP.finditer(d_low, lo, start)])
         stop = _RE_SENTENCE_STOP.search(d_low, end, hi)
         hi = stop.start() if stop else hi
     window = d_low[lo:hi]
-    if any(soft in window for soft in _GERMAN_SOFTENING):
+    if _german_items_on():
+        if _softener_spares(d_low, text, lo, hi, start, end):
+            return True                 # a softener said of the hit itself (2026-12-11)
+    elif any(soft in window for soft in _GERMAN_SOFTENING):
         return True                     # soft requirement - don't disqualify on this match
     if _german_sentences_on() and (_under_plus_heading(d_low, start) or _plus_label_before(d_low, start)):
         return True                     # an item under a plus heading or behind a plus label (2026-12-10)
@@ -1494,7 +1658,10 @@ def _german_demand_hit(d_low: str, text: str | None = None):
                     continue
                 return m.start(), m.end(), m.group(0)
     if _german_sentences_on():
-        return _sentence_wording_hit(d_low, text, candidate)       # 2026-12-09
+        hit = _sentence_wording_hit(d_low, text, candidate)        # 2026-12-09
+        if hit is None and _german_items_on():
+            hit = _sentence_wording_hit(d_low, text, candidate, _GERMAN_ITEM_WORDINGS)    # 2026-12-11
+        return hit
     return None
 
 
@@ -1518,7 +1685,10 @@ def _requires_fluent_german(d_low: str, text: str | None = None) -> bool:
     _GERMAN_DEMAND_WORDINGS (_german_demand_hit does both), since 2026-12-09
     by the sentence wordings, and with the original spelling a plus heading
     glued to the line before it is read as the start of the next item
-    (_german_view).
+    (_german_view). Since 2026-12-11 a softener of the item before or of
+    another language spares no hit, a capitalised level word behind the
+    softener of the item before starts a line of its own for the level test,
+    and two English wordings follow the sentence wordings (JOBHUNTER_GERMAN_ITEMS).
     """
     d_low, text = _german_view(d_low, text)
     if _german_demand_hit(d_low, text) is not None:
