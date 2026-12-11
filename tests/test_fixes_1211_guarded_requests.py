@@ -1,27 +1,33 @@
-"""The liveness check through the robots guard (11 December 2026).
+"""The liveness check and the application kit through the robots guard (11 December 2026).
 
 From the check of the runs of 10 and 11 December: the liveness check sent requests.get for every
 emailed job on a known career API, six at a time, with its own user agent; its Workday addresses are
 not on the guard's exempt list, and by the code it asked Workday employers that had refused the text
-fetch four times in the same run.
+fetch four times in the same run. The application kit asked the Greenhouse question API the same way.
 
 1. A probe goes through the robots guard: an address robots.txt disallows is not asked and counts as
    open. The documented APIs (Greenhouse, Lever, SmartRecruiters, Arbeitsagentur) stay exempt.
 2. A host that refused in this run (the text fetch or the Workday reader) is not asked; its jobs stay.
 3. One probe per host at a time; a host that refuses a probe is asked nothing more in that check.
-4. It sends the scrapers' user agent.
-5. JOBHUNTER_GUARD_ALL_REQUESTS=off (or 0) asks with requests.get as before.
+4. The application kit asks through the guard, and leaves the API alone when it refused in this run,
+   in the liveness check just before, or earlier in the same kit.
+5. Both send the scrapers' user agent.
+6. JOBHUNTER_GUARD_ALL_REQUESTS=off (or 0) asks with requests.get as before.
 
 No test makes a connection: every answer comes from a script.
 """
 import socket
+import sys
 import threading
+import types
 from collections import Counter
 from urllib.parse import urlsplit
 
 import pytest
 
+import application_kit
 import liveness
+import main
 import robots
 import scrapers
 
@@ -34,6 +40,8 @@ BA = "https://www.arbeitsagentur.de/jobsuche/jobdetail/10001-123456789{}-S"
 WD = "https://globex.wd3.myworkdayjobs.com/en-US/GlobexJobs/job/Berlin/Working-Student-Data-Science_R{}"
 WD_HOST = "globex.wd3.myworkdayjobs.com"
 GH_API = "boards-api.greenhouse.io"
+QUESTIONS = {"questions": [{"label": "First Name"}, {"label": "When can you start?"},
+                           {"label": "Why do you want to join Beispiel Events GmbH?"}]}
 
 
 class _Resp:
@@ -91,6 +99,7 @@ def _offline(monkeypatch):
     monkeypatch.setattr(scrapers, "_WD_REFUSED_RUN", set())
     monkeypatch.setattr(liveness, "LAST_LEFT_ALONE", set())
     monkeypatch.setattr(liveness, "LAST_WARNINGS", [])
+    monkeypatch.setattr(application_kit, "_KIT_REFUSED", set())
     yield
     assert stray == [], "a request was sent that no test scripted"
 
@@ -217,38 +226,122 @@ class TestOneProbePerHost:
         assert liveness.LAST_LEFT_ALONE == set()
 
 
-# -- 4. one user agent ------------------------------------------------------------------------------
-def test_the_liveness_check_sends_the_scrapers_user_agent(monkeypatch):
-    answers = _Answers(monkeypatch)
+# -- 4. the application kit -------------------------------------------------------------------------
+BANK = {"when can you start": "In August 2030.",
+        "why do you want to join beispiel events gmbh": "The events and the data work."}
+KIT = [{"q": "When can you start?", "a": "In August 2030."},
+       {"q": "Why do you want to join Beispiel Events GmbH?", "a": "The events and the data work."}]
+
+
+def _kit_setup(monkeypatch):
+    """Both questions are banked, so nothing is drafted; a drafting attempt would meet a stand-in."""
+    monkeypatch.setattr(application_kit, "_load_facts", lambda: "Available from August 2030.")
+    monkeypatch.setattr(application_kit, "load_bank", lambda: dict(BANK))
+    monkeypatch.setattr(application_kit, "save_bank", lambda bank: None)
+    fake = types.ModuleType("anthropic")
+    fake.Anthropic = lambda **kw: (_ for _ in ()).throw(AssertionError("nothing is drafted here"))
+    monkeypatch.setitem(sys.modules, "anthropic", fake)
+
+
+class TestApplicationKit:
+    def test_application_kit_asks_through_the_guard(self, monkeypatch):
+        seen = []
+
+        def guarded(url, *args, **kwargs):
+            seen.append((url, kwargs))
+            return _Resp(200, QUESTIONS)
+        monkeypatch.setattr(scrapers, "_guarded_get", guarded)
+        qs = application_kit._greenhouse_questions(GH.format(111))
+        assert qs == ["When can you start?", "Why do you want to join Beispiel Events GmbH?"]
+        assert seen == [(f"https://{GH_API}/v1/boards/acme/jobs/111",
+                         {"params": {"questions": "true"}, "headers": scrapers.HEADERS, "timeout": 12})]
+
+    def test_the_guard_takes_over_if_the_api_left_the_exempt_list(self, monkeypatch, robots_on):
+        robots_on[GH_API] = (200, "User-agent: *\nDisallow: /\n")
+        monkeypatch.setattr(scrapers, "_ROBOTS_API_PREFIXES",
+                            tuple(p for p in scrapers._ROBOTS_API_PREFIXES if GH_API not in p))
+        answers = _Answers(monkeypatch, data=QUESTIONS)
+        assert application_kit._greenhouse_questions(GH.format(111)) == []
+        assert answers.calls == []
+
+    def test_the_api_answers_as_before_while_it_is_exempt(self, monkeypatch, robots_on):
+        robots_on[GH_API] = (200, "User-agent: *\nDisallow: /\n")
+        answers = _Answers(monkeypatch, data=QUESTIONS)
+        assert application_kit._greenhouse_questions(GH.format(111)) == [
+            "When can you start?", "Why do you want to join Beispiel Events GmbH?"]
+        assert answers.calls[0][2] == {"questions": "true"} and robots_on["_looked_up"] == []
+
+    @pytest.mark.parametrize("where", ["text fetch", "liveness check"])
+    def test_the_kit_leaves_the_api_alone_when_it_refused_in_this_run(self, monkeypatch, capsys, where):
+        if where == "text fetch":
+            scrapers._TEXT_REFUSED.add(GH_API)
+        else:
+            liveness.LAST_LEFT_ALONE.add(GH_API)
+        _kit_setup(monkeypatch)
+        answers = _Answers(monkeypatch, data=QUESTIONS)
+        jobs = [_job(GH.format(n), id=f"g{n}") for n in range(3)]
+        application_kit.enrich_with_kits(jobs)
+        assert answers.calls == [] and not any("app_kit" in j for j in jobs)
+        out = capsys.readouterr().out
+        assert out.count(f"{GH_API} refused in this run") == 1
+
+    def test_after_a_refusal_the_rest_of_the_kit_asks_nothing(self, monkeypatch, capsys):
+        _kit_setup(monkeypatch)
+        answers = _Answers(monkeypatch, status=lambda url, n: 429 if n == 1 else 200, data=QUESTIONS)
+        jobs = [_job(GH.format(n), id=f"g{n}") for n in range(3)]
+        application_kit.enrich_with_kits(jobs)
+        assert len(answers.calls) == 1 and not any("app_kit" in j for j in jobs)
+        assert f"{GH_API} answered 429" in capsys.readouterr().out
+        # the record is the kit's own: the next kit (the next run) asks again
+        application_kit.enrich_with_kits(jobs)
+        assert len(answers.calls) == 4 and all(j["app_kit"] == KIT for j in jobs)
+
+    def test_a_refusal_in_the_liveness_check_reaches_the_kit_in_node_rank(self, monkeypatch):
+        _kit_setup(monkeypatch)
+        answers = _Answers(monkeypatch, status=lambda url, n: 429, data=QUESTIONS)
+        scored = [_job(GH.format(1), title="Working Student Data Science", id="a", score=90),
+                  _job(GH.format(2), title="Working Student Data Engineering", id="b", score=85)]
+        out = main.node_rank({"scored": scored})
+        assert sorted(j["id"] for j in out["top"]) == ["a", "b"] and out["closed_dropped"] == 0
+        assert len(answers.calls) == 1, "one probe was refused; neither the check nor the kit asked again"
+
+
+# -- 5. one user agent ------------------------------------------------------------------------------
+def test_both_send_the_scrapers_user_agent(monkeypatch):
+    answers = _Answers(monkeypatch, data=QUESTIONS)
     for url in (GH.format(1), WD.format(1), BA.format(1)):
         liveness.check(url)
+    application_kit._greenhouse_questions(GH.format(111))
     agents = {c[1]["User-Agent"] for c in answers.calls}
     assert agents == {scrapers.HEADERS["User-Agent"]} and OLD_AGENT not in agents
-    gh, wd, ba = (c[1] for c in answers.calls)
-    assert gh == scrapers.HEADERS
+    gh, wd, ba, kit = (c[1] for c in answers.calls)
+    assert gh == scrapers.HEADERS == kit
     assert wd == {**scrapers.HEADERS, "Accept": "application/json"}
     assert ba == {**scrapers.HEADERS, "X-API-Key": "jobboerse-jobsuche"}
 
 
-# -- 5. the switch ----------------------------------------------------------------------------------
+# -- 6. the switch ----------------------------------------------------------------------------------
 @pytest.mark.parametrize("value", ["off", "OFF", " off ", "0"])
 def test_switch_off_uses_requests_get_as_before(monkeypatch, capsys, value):
     monkeypatch.setenv("JOBHUNTER_GUARD_ALL_REQUESTS", value)
     monkeypatch.setattr(scrapers, "_guarded_get", lambda *a, **k: (_ for _ in ()).throw(AssertionError("guard")))
     scrapers._WD_REFUSED_RUN.add(WD_HOST)               # left alone with the switch on, asked with it off
-    answers = _Answers(monkeypatch, status=lambda url, n: 429 if WD_HOST in url else 200)
+    application_kit._KIT_REFUSED.add(GH_API)
+    answers = _Answers(monkeypatch, status=lambda url, n: 429 if WD_HOST in url else 200, data=QUESTIONS)
     assert liveness.check(GH.format(1)) == "open"
     kept, closed = liveness.drop_closed([_job(WD.format(n), id=f"w{n}") for n in range(3)])
     assert len(kept) == 3 and answers.per_host[WD_HOST] == 3, "asked after a refusal, as before"
-    assert answers.calls[0][1] == liveness.HEADERS
+    assert application_kit._greenhouse_questions(GH.format(111)) == [
+        "When can you start?", "Why do you want to join Beispiel Events GmbH?"]
+    assert answers.calls[0][1] == liveness.HEADERS and answers.calls[-1][1] == application_kit.HEADERS
     assert liveness.LAST_LEFT_ALONE == set() and "[Liveness] left alone" not in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("value,on", [(None, True), ("on", True), ("1", True), ("off", False),
                                       ("Off", False), ("0", False)])
-def test_the_switch_reads_off_or_0(monkeypatch, value, on):
+def test_both_read_the_switch_alike(monkeypatch, value, on):
     if value is None:
         monkeypatch.delenv("JOBHUNTER_GUARD_ALL_REQUESTS", raising=False)
     else:
         monkeypatch.setenv("JOBHUNTER_GUARD_ALL_REQUESTS", value)
-    assert liveness.guard_all_requests() is on
+    assert liveness.guard_all_requests() is on and application_kit._guard_all_requests() is on
