@@ -57,108 +57,111 @@ AD_TASKS = ("<h2>Deine Aufgaben</h2><ul><li>Du baust Datenstrecken in Python und
             "<li>Ein Team, das dich einarbeitet und unterstützt</li></ul>")
 
 # A consulting firm's results list: search box, trends, facets with counts (twice), then one block per
-# job, every title with (m/w/d). On 10 December 118 of its 130 lines were short.
-_FACETS = ["8 Ergebnisse", "Zeige Favoriten", "Filter löschen", "Einstiegslevel", "Student:innen (8)", "Jobart",
-           "Praktikum (7)", "Werkstudententätigkeit (1)", "Standort", "Berlin (6)", "Düsseldorf (5)", "Köln (4)",
-           "München (7)", "Stuttgart (5)", "Geschäftsbereich", "Prüfung (3)", "Beratung (2)", "Job finden"]
-_RESULTS = [("Praktikant / Werkstudent IT-Prüfung - Datenanalyse (m/w/d)", "Berlin , Düsseldorf + 7 weitere Standorte"),
-            ("Praktikant KI-Strategie (m/w/d)", "München , Berlin , Köln"),
-            ("Praktikant Cloud Engineering (m/w/d)", "Düsseldorf , Hamburg"),
-            ("Praktikant Risikoanalyse im Bankwesen (m/w/d)", "Frankfurt (Main) , München"),
-            ("Praktikant Nachhaltigkeitsberichte (m/w/d)", "Köln , Stuttgart"),
-            ("Praktikum Personalanalytik (m/w/d)", "Hamburg , Mannheim")]
+# job, every title with (m/w/d). On 10 December 118 of its 130 lines were short. Its title, a section-like
+# intro and the list are all there, and it still is a list.
+_FACETS = ["6 Treffer", "Merkliste anzeigen", "Alle Filter entfernen", "Karrierestufe", "Student:innen (6)",
+           "Art der Stelle", "Praktikum (5)", "Werkstudententätigkeit (1)", "Ort", "Hamburg (4)", "Leipzig (3)",
+           "Köln (4)", "Frankfurt (5)", "Stuttgart (2)", "Fachbereich", "Audit (3)", "Beratung (2)", "Suchen"]
+_RESULTS = [("Praktikant / Werkstudent IT-Revision - Datenanalyse (m/w/d)", "Hamburg , Köln + 5 weitere Orte"),
+            ("Praktikant Strategie für KI-Projekte (m/w/d)", "Frankfurt , Leipzig , Köln"),
+            ("Praktikant Cloud-Architektur (m/w/d)", "Hamburg , Stuttgart"),
+            ("Praktikant Kreditrisiko in Banken (m/w/d)", "Frankfurt (Main) , Leipzig"),
+            ("Praktikant Klimaberichte (m/w/d)", "Köln , Stuttgart"),
+            ("Praktikum Personaldaten (m/w/d)", "Hamburg , Mannheim")]
 CONSULTING_LIST = _html(
     "Data Science Werkstudent:in Jobs | Beispiel Beratung",
-    "<main>" + _lines("Gemeinsam mehr bewegen", "Jobtitel, Suchbegriff oder Skills eingeben", "Job finden",
-                      "Top Trends", "KI & Datenanalyse", "Finanzdienstleistungen", "SAP Beratung", "Steuerberatung",
-                      "Cloud", "Cyber Security", "Trainee", "Nachhaltigkeit", "Nutze unser Job Matching")
-    + "<h1>Data Science Werkstudent:in</h1><p>Unterstütze als Werkstudent:in im Bereich Data Science bei der "
-      "Analyse von Daten, der Entwicklung von Modellen und der Optimierung von Prozessen.</p>"
-    + _lines(*_FACETS) + _lines(*_FACETS) + _lines("Lade Ergebnisse...", "Stellenangebote")
-    + "".join(_lines(title, places, "Student:innen", "Beratung", "KI & Datenanalyse") for title, places in _RESULTS)
+    "<main>" + _lines("Zusammen weiterkommen", "Suche nach Jobtitel, Ort oder Skills", "Suchen", "Gefragte Themen",
+                      "Daten & KI", "Banken und Versicherungen", "ERP-Beratung", "Steuern", "Cloud", "IT-Sicherheit",
+                      "Trainee", "Klima und Energie", "Probiere den Job-Abgleich")
+    + "<h1>Data Science Werkstudent:in</h1><p>Als Werkstudent:in im Team Data Science wertest du Daten aus, baust "
+      "erste Modelle und hilfst dabei, Abläufe in Projekten einfacher zu machen.</p>"
+    + _lines(*_FACETS) + _lines(*_FACETS) + _lines("Ergebnisse werden geladen...", "Offene Stellen")
+    + "".join(_lines(title, places, "Student:innen", "Beratung", "Daten & KI") for title, places in _RESULTS)
     + "</main>")
 
 # A staffing agency's job list: places, levels and areas to filter by, then one block per job ending in
-# "Mehr erfahren". On 10 December 82 of its 85 lines were under 40 characters.
-_STAFFING = [("Vollzeit", "Nürnberg", "Vertriebsberater (m/w/d)", "Unbefristet"),
-             ("Vollzeit", "Köln", "Mitarbeiter (m/w/d) Kundenservice", "Unbefristet"),
-             ("Teilzeit", "Nürnberg", "Werkstudent (m/w/d) Personalwesen Schwerpunkt KI", "Befristet"),
-             ("Teilzeit", "Köln", "Werkstudent (m/w/d) Personalwesen Schwerpunkt KI", "Befristet")] + [
-             ("Voll- / Teilzeit", city, "Initiativbewerbung", "Unbefristet")
-             for city in ("Hamburg", "Köln", "Düsseldorf")]
+# "Mehr lesen". On 10 December 82 of its 85 lines were under 40 characters.
+_STAFFING = [("Vollzeit", "Essen", "Verkaufsberater (m/w/d)", "Unbefristet"),
+             ("Vollzeit", "Bonn", "Mitarbeiter (m/w/d) Kundenbetreuung", "Unbefristet"),
+             ("Teilzeit", "Essen", "Werkstudent (m/w/d) Personalwesen mit Fokus KI", "Befristet"),
+             ("Teilzeit", "Bonn", "Werkstudent (m/w/d) Personalwesen mit Fokus KI", "Befristet")] + [
+             ("Voll- oder Teilzeit", city, "Initiativbewerbung", "Ohne Befristung")
+             for city in ("Bremen", "Bonn", "Mainz")]
 STAFFING_LIST = _html(
     "Stellenangebote | Muster Personal",
-    "<main>" + _lines("Stellenangebote", "Einsatzorte", "Nürnberg", "Köln", "Düsseldorf", "Frankfurt", "Hamburg",
-                      "Remote", "Einstiegslevel", "Berufs-/Quereinstieg", "Berufserfahrung", "Führung", "Trainee",
-                      "Werkstudent:in", "Ausbildung", "Bereich", "Vertrieb", "HR und Finance", "IT und Technologie",
-                      "Marketing", "Empfang", "Zurücksetzen")
-    + "".join(_lines(form, place, title, place, form, term, "Mehr erfahren") for form, place, title, term in _STAFFING)
-    + _lines("Nichts Passendes dabei?", "Werde Teil der Community und melde dich für den Talentpool an. Wir "
-             "informieren dich über aktuelle Stellen und haben dich im Blick, sobald es passt.", "Talentpool beitreten",
-             "Dein Team der Personalgewinnung", "Telefon: 0000 000000")
+    "<main>" + _lines("Stellenangebote", "Standorte", "Bonn", "Leipzig", "Essen", "Mainz", "Bremen", "Homeoffice",
+                      "Karrierestufe", "Quereinstieg", "Mit Erfahrung", "Leitung", "Trainee", "Werkstudent:in",
+                      "Ausbildung", "Fachbereich", "Verkauf", "Finanzen und Personal", "Technik und IT",
+                      "Kommunikation", "Rezeption", "Filter zurücksetzen")
+    + "".join(_lines(form, place, title, place, form, term, "Mehr lesen") for form, place, title, term in _STAFFING)
+    + _lines("Keine passende Stelle gefunden?", "Trag dich in unseren Talentpool ein. Wir melden uns bei dir, "
+             "sobald eine Stelle frei wird, die zu dir passt.", "Zum Talentpool", "Dein Team Personal",
+             "Telefon: 0000 000000")
     + "</main>")
 
 
-# A large employer's search page: filters with counts, "Showing 1 - 10 of 423 jobs", then ten jobs from
+# A large employer's search page: filters with counts, "Showing 1 - 10 of 330 jobs", then ten jobs from
 # other countries, each with its place, its area and "Apply Now". On 10 December 55 of its 67 lines were short.
 def _search_page(jobs) -> str:
-    lines = ["Open Jobs at Example Life Sciences", "I'm Looking For", "Positions Near", "Use your location", "Search",
-             "Search Filters", "Filter Results", "Job Category",
-             "Communications 2 Engineering, Science & Technology 24 Finance 16 Human Resources 4 Marketing & Sales 132",
-             "Job Type", "Apprentice (Fixed Term) 40 Permanent Employee 342 Students/Interns (Fixed Term) 18",
-             "Remote/Hybrid", "No 387 Yes 36", "Location", "Antwerp - Production 2 Bangalore - Office 24 Barcelona 4",
-             "Country", "Argentina 1 Australia 5 Belgium 2 Brazil 9 Canada 7", "Clear Filter", "Your Selection:",
-             "Clear All", "Showing 1 - 10 of 423 jobs", "Sort By", "Date", "Job Title"]
+    lines = ["Open Jobs at Example Life Sciences", "Find Your Next Role", "Search By Place", "Near Me", "Go",
+             "Narrow Down", "Refine Results", "Area",
+             "Communications 3 Engineering, Science & Technology 19 Finance 12 People 5 Marketing & Sales 97",
+             "Contract", "Apprenticeship (Fixed Term) 31 Permanent 288 Students/Interns (Fixed Term) 14",
+             "Work From Home", "No 301 Yes 29", "Site", "Ghent - Plant 3 Pune - Office 17 Valencia 6",
+             "Market", "Austria 2 Chile 4 Denmark 1 India 8 Japan 3", "Reset Filter", "Selected:",
+             "Reset All", "Showing 1 - 10 of 330 jobs", "Order By", "Newest", "Title"]
     for title, place, area in jobs:
         lines += [title, f"Job Location {place}", area, "Apply Now"]
-    return _html("Open Jobs at Example Life Sciences", "<main>" + _lines(*lines, "Results per Page 10 20") + "</main>")
+    return _html("Open Jobs at Example Life Sciences", "<main>" + _lines(*lines, "Jobs per Page 10 25 50") + "</main>")
 
 
-_JOBS = [("Seed Quality Technician", "Lyon, Auvergne", "Production"),
-         ("Field Sales Associate", "Madrid, Madrid", "Marketing & Sales"),
-         ("Regulatory Affairs Specialist", "Basel, Basel-Stadt", "Research & Development"),
-         ("Principal Scientist - Toxicology Remote", "Alberta, Canada", "Research & Development"),
-         ("Regional Account Executive", "Columbus, Ohio", "Marketing & Sales"),
-         ("Plant Operations Director", "Myerstown, Pennsylvania", "Production"),
-         ("Talent Acquisition Associate", "Mexico City, Mexico", "Human Resources"),
-         ("Packaging Line Manager", "Tucson, Arizona", "Production"),
-         ("Greenhouse Technician", "Almeria, Andalusia", "Production"),
-         ("Customer Service Assistant", "Vilnius, Lithuania", "Marketing & Sales")]
+_JOBS = [("Seed Quality Technician", "Nantes, Pays de la Loire", "Production"),
+         ("Field Sales Associate", "Seville, Andalusia", "Marketing & Sales"),
+         ("Regulatory Affairs Specialist", "Zurich, Zurich", "Research & Development"),
+         ("Principal Scientist - Plant Health Remote", "Manitoba, Canada", "Research & Development"),
+         ("Regional Account Executive", "Omaha, Nebraska", "Marketing & Sales"),
+         ("Plant Operations Director", "Dayton, Ohio", "Production"),
+         ("Talent Acquisition Associate", "Lima, Peru", "Human Resources"),
+         ("Packaging Line Manager", "Fresno, California", "Production"),
+         ("Greenhouse Technician", "Murcia, Murcia", "Production"),
+         ("Customer Service Assistant", "Riga, Latvia", "Marketing & Sales")]
 SEARCH_PAGE_A = _search_page(_JOBS)
 SEARCH_PAGE_B = _search_page(_JOBS[3:] + _JOBS[:3])
+SEARCH_TITLE_A = "Werkstudent*in im Bereich Datenanalyse & Statistik (alle Geschlechter)"
 
 # An agency's home page: what it does, why it, its figures. It names none of the title words; "Aufgaben"
 # stands in a sentence, not over a section.
+HOME_SENTENCE = "Nützliche KI-Werkzeuge für klare Aufgaben in Verwaltung, Handel und Handwerk."
 HOME_PAGE = _html(
-    "Netzwerkstatt Digital - Websites und KI-gestützte Systeme",
-    "<main><h1>Seit 2001</h1>" + _lines(
-        "Websites, Webanwendungen und KI-gestützte Systeme, die lange tragen.",
-        "Wir verbinden Strategie, Gestaltung und Technik zu digitalen Lösungen, die Menschen unterstützen und mit "
-        "Organisationen wachsen.", "Leistungen entdecken", "Projekt besprechen", "Unsere Schwerpunkte",
-        "Websites und Redaktionssysteme", "Schnelle und wartbare Websites auf einer tragfähigen technischen Basis.",
-        "Automatisierte Abläufe", "Abläufe, die Teams entlasten und Prozesse vereinfachen.", "Barrierefreiheit",
-        "Digitale Angebote, die für möglichst viele Menschen gut nutzbar sind.", "KI-gestützte Systeme",
-        "Praxisnahe KI-Lösungen für konkrete Aufgaben und digitale Anwendungen.", "Warum Netzwerkstatt?",
-        "Wir bauen Lösungen, die Menschen im Alltag entlasten, Orientierung geben und lange tragfähig bleiben.",
-        "In Zahlen", "Kunden", "168", "Digitale Projekte", "387", "Eigene Produkte", "3") + "</main>")
+    "Netzwerkstatt Digital - Websites und lernende Werkzeuge",
+    "<main><h1>Seit 2004</h1>" + _lines(
+        "Websites, Web-Apps und lernende Werkzeuge, die viele Jahre halten.",
+        "Wir bringen Planung, Design und Technik zusammen und bauen digitale Lösungen, die Menschen helfen und mit "
+        "Firmen mitwachsen.", "Unsere Leistungen", "Termin vereinbaren", "Was wir gut können",
+        "Websites und Inhaltspflege", "Schnelle, pflegeleichte Websites auf einer soliden technischen Grundlage.",
+        "Automatisierte Prozesse", "Prozesse, die Teams Arbeit abnehmen und Wege kürzer machen.", "Zugänglichkeit",
+        "Angebote im Netz, die möglichst alle Menschen gut bedienen können.", "Lernende Werkzeuge",
+        HOME_SENTENCE, "Warum Netzwerkstatt?",
+        "Wir bauen Lösungen, die den Alltag leichter machen, Halt geben und lange gut funktionieren.",
+        "In Zahlen", "Kunden", "154", "Digitale Projekte", "362", "Eigene Produkte", "4") + "</main>")
 
 
 # A chemical company's career page: the text read is the header of the site (a video's controls, why join,
 # its regions), the ad itself is not in it. Its <title> names the job, as such pages do.
 def _header_page(job_title: str) -> str:
     hero = _lines(
-        "Disable Audio Description", "Enable Audio Description", "Transcript",
-        "Explore the possibilities and find the right chemistry with us.", "Why join the Exempla team?",
-        "Unlocking potential. Empowering careers. Shaping the future.",
-        "At Exempla, diverse viewpoints spark creativity and fuel innovation. Everyone should grow, apply their "
-        "strengths and thrive in the right place at the right time.", "Our Regions", "AMERICAS",
-        "Exempla in Argentina, Brazil, Canada, Mexico and the USA",
-        "Production across the Americas offers a wide range of products for nearly every part of modern life.",
-        "EMEA", "Exempla in Europe, Africa and the Middle East",
-        "We are a specialty chemicals company based in Cologne with production sites across the region.",
-        "APAC", "Exempla in Australia, China, India, Japan and South Korea", "Discover Our Locations",
-        "Is the chemistry", "right?", "SEARCH JOBS", "Join our Talent Community today!", "CONNECT WITH US",
-        "RECRUITMENT FRAUD WARNING. We will never ask for money or bank details in the recruitment process.")
+        "Turn Off Audio Description", "Turn On Audio Description", "Show Transcript",
+        "Discover what you can build and find your place with us.", "Why join the Exempla team?",
+        "Growing talent. Opening doors. Building tomorrow.",
+        "At Exempla, many perspectives spark ideas and drive new products. Everyone should develop, apply their "
+        "strengths and succeed in the right role at the right moment.", "Our Regions", "AMERICAS",
+        "Exempla across North and South America",
+        "Our plants in the Americas make products for nearly every part of daily life.",
+        "EMEA", "Exempla in Europe, the Middle East and Africa",
+        "We are a specialty chemicals group based in Cologne with plants across the region.",
+        "APAC", "Exempla in Asia and the Pacific", "Find Our Sites",
+        "Is this the right", "match?", "FIND JOBS", "Become part of our talent network!", "FOLLOW US",
+        "BEWARE OF RECRUITMENT FRAUD. We never ask anyone for money or bank details when hiring.")
     return _html(f"{job_title} Job Details | Exempla Chemicals", f'<div class="hero-content">{hero}</div>',
                  head=f'<meta property="og:title" content="{job_title}">')
 
@@ -186,48 +189,46 @@ INTERN_AD = _html(
 LAB_TITLE = "Praktikum AI Use Case Delivery, AI Lab (m/w/d)"
 LAB_AD = _html(
     f"{LAB_TITLE} | Beispiel Portal",
-    f"<main><h1>{LAB_TITLE}</h1><h2>Über die Stelle</h2><p>Das AI Lab der Beispiel Versicherung ist die zentrale "
-    "Einheit der Gruppe für KI. Unser Team für die Umsetzung von KI-Use-Cases bringt neue Lösungen in den "
-    "Produktivbetrieb. Als Praktikant (m/w/d) arbeitest du an der Schnittstelle von Strategie und Technik.</p>"
-    "<h2>Was du tust</h2><ul><li>Du koordinierst Use Cases mit den Fachbereichen</li>"
-    "<li>Du bereitest Entscheidungsvorlagen vor</li><li>Du arbeitest am Wissensmanagement mit</li></ul>"
-    "<h2>Was du mitbringst</h2><ul><li>Laufendes Master- oder Bachelorstudium in Wirtschaftsinformatik oder MINT</li>"
-    "<li>Fließendes Englisch in Wort und Schrift; Deutschkenntnisse sind von Vorteil</li></ul>"
-    "<h2>Was wir bieten</h2><ul><li>Flexible Arbeitszeiten</li><li>Ein internationales Team</li></ul></main>")
-PROGRAM_TITLE = "Digital Services and Innovation Internship Program"
+    f"<main><h1>{LAB_TITLE}</h1><h2>Über die Stelle</h2><p>Das AI Lab der Beispiel Versicherung bündelt die "
+    "KI-Arbeit der ganzen Gruppe. Unser Team bringt neue KI-Anwendungen vom ersten Prototyp in den laufenden "
+    "Betrieb. Im Praktikum (m/w/d) verbindest du die Fachbereiche mit der Technik.</p>"
+    "<h2>Was du tust</h2><ul><li>Du stimmst Anwendungsfälle mit den Fachbereichen ab</li>"
+    "<li>Du bereitest Vorlagen für Entscheidungen vor</li><li>Du hilfst beim Aufbau unserer Wissensdatenbank</li></ul>"
+    "<h2>Was du mitbringst</h2><ul><li>Ein Studium in einem MINT-Fach ab dem dritten Semester, gern mit "
+    "Schwerpunkt Informatik</li><li>Sehr gutes Englisch; Deutsch hilft, ist aber kein Muss</li></ul>"
+    "<h2>Was wir bieten</h2><ul><li>Gleitzeit</li><li>Ein Team aus vielen Ländern</li></ul></main>")
+PROGRAM_TITLE = "Digital Services and Research Internship Programme"
 PROGRAM_AD = _html(
     "Careers | Beispiel University Computing Centre",
     "<main>" + _lines(
-        "Program Overview",
-        "The Beispiel University Computing Centre (BUCC) Digital Services and Innovation Internship Program offers "
-        "hands-on opportunities to support and improve the University's digital services.",
-        "Interns work alongside colleagues on projects in IT infrastructure, applied AI, cybersecurity, data "
-        "analytics and software engineering.",
-        "Assignments are tailored to each intern's relevant skills, interests and learning objectives.",
-        "Working Arrangements and Commitment",
-        "Remote and onsite internship options are available, with flexible working arrangements.",
-        "An internship lasts between two and six months.", "Working Environment",
-        "Interns gain practical experience in a multicultural team with a flat structure.", "Work Areas",
-        "IT infrastructure, service operations and reliability",
-        "Applied AI for the security of AI systems",
-        "Applicants with an interest in technology for sustainable development are encouraged to apply.")
+        "Programme Overview",
+        "The Digital Services and Research Internship Programme of the Beispiel University Computing Centre (BUCC) "
+        "gives students practical work on the digital services of the University.",
+        "Interns join colleagues on projects in networks, applied machine learning, security, data analysis and "
+        "software development.",
+        "Each assignment is matched to the intern's skills, interests and learning goals.",
+        "Time and Place",
+        "Interns can work on site or from home, with flexible hours.",
+        "An internship runs for two to six months.", "Team",
+        "Interns gain hands-on experience in an international team with short decision paths.", "Areas of Work",
+        "Networks, service operations and reliability",
+        "Machine learning for the security of software systems",
+        "Students interested in technology for sustainable development are welcome to apply.")
     + "</main>")
-COOLING_TITLE = ("Praktikum im Bereich Machine Learning für prädiktive Zuverlässigkeitsanalytik – "
-                 "Kältetechnik (w/m/div.)")
+COOLING_TITLE = "Praktikum Machine Learning für die Ausfallvorhersage von Kühlanlagen – Kältetechnik (w/m/div.)"
 COOLING_AD = _html(
     f"{COOLING_TITLE} | Beispiel Portal",
     "<main>" + _lines(
-        "Wir suchen eine engagierte Praktikantin bzw. einen engagierten Praktikanten, um die Weiterentwicklung "
-        "unserer Machine-Learning-Lösungen zur Zuverlässigkeit von Anlagen der Kältetechnik zu unterstützen. Sie "
-        "verbessern bestehende Modelle und prüfen, wie sich die Ansätze auf weitere Anwendungsfälle übertragen "
-        "lassen.",
-        "Während Ihres Praktikums tragen Sie zur Datenaufbereitung und zum Feature Engineering bei und "
-        "untersuchen frühe Risikoanzeichen in Felddaten.",
-        "Ausbildung: Masterstudium im Bereich Data Science, Künstliche Intelligenz, Informatik oder ähnlich",
-        "Erfahrung und Kenntnisse: Praktische Kenntnisse in Machine Learning; sehr gute Python-Kenntnisse",
-        "Arbeitsmodell: Wir bieten Ihnen die Möglichkeit, hybrid zu arbeiten",
-        "Sprachen: Sehr gute Englischkenntnisse",
-        "Start: ab Februar 2027, Dauer: 6 Monate. Bitte fügen Sie Ihrer Bewerbung Ihren Lebenslauf bei.")
+        "Wir suchen eine motivierte Praktikantin oder einen motivierten Praktikanten, die oder der unsere Modelle "
+        "zur Ausfallvorhersage von Kühlanlagen in der Kältetechnik weiterentwickelt. Sie verfeinern vorhandene "
+        "Modelle und prüfen, ob sich die Verfahren auf andere Anlagen übertragen lassen.",
+        "Im Praktikum bereiten Sie Messdaten auf, entwickeln neue Merkmale und suchen in Felddaten nach frühen "
+        "Hinweisen auf Ausfälle.",
+        "Studium: Master in Data Science, Informatik, Künstlicher Intelligenz oder einem verwandten Fach",
+        "Kenntnisse und Erfahrung: Erfahrung mit Machine Learning; gute Python-Kenntnisse",
+        "Arbeitsort: hybrid, teils im Büro, teils von zu Hause",
+        "Sprache: sehr gutes Englisch",
+        "Beginn: ab März 2027 für sechs Monate. Ihre Bewerbung mit Lebenslauf senden Sie bitte über das Portal.")
     + "</main>")
 
 LONG_AD = ("<p>Die Beispiel Mobilität GmbH entwickelt Software für Verkehrsbetriebe in ganz Deutschland. Für unser "
@@ -253,14 +254,14 @@ class Site:
 
 URL_CONSULTING = "https://jobs.beispiel-beratung.de/data-science-werkstudent-jobs-_pr42"
 URL_STAFFING = "https://www.muster-personal.de/stellenangebote/werkstudent-ai-engineering-koeln"
-URL_SEARCH_A = "https://talent.example-life.com/careers/job/5629-werkstudent-in-im-bereich-data-science-analytics"
+URL_SEARCH_A = "https://talent.example-life.com/careers/job/5629-werkstudent-in-im-bereich-datenanalyse-statistik"
 URL_SEARCH_B = "http://talent.example-life.com/careers?location=Germany&pid=5629&job+type=student"
 URL_HOME = "https://www.netzwerkstatt-digital.de/jobs/werkstudent-data-sciencestatistik-wmd/"
-URL_HEADER_A = "https://career.exempla-chemie.com/job/Koeln-Werkstudent-wmd-Sales-Intelligence/1245969401/"
-URL_HEADER_B = "https://career.exempla-chemie.com/job/Koeln-Werkstudent-wmd-Data-Governance/677250801/"
-URL_INTERN = "https://jobs.beispiel-netzwerk.org/jobs/105227"
+URL_HEADER_A = "https://career.exempla-chemie.com/job/Koeln-Werkstudent-wmd-Sales-Intelligence/1000000401/"
+URL_HEADER_B = "https://career.exempla-chemie.com/job/Koeln-Werkstudent-wmd-Data-Governance/1000000802/"
+URL_INTERN = "https://jobs.beispiel-netzwerk.org/jobs/900117"
 URL_LAB = "https://jobs.beispiel-portal.me/jobs/praktikum-ai-use-case-delivery-ai-lab-m-w-d-ab12cd34"
-URL_PROGRAM = "https://it.beispiel-uni.org/careers/digital-services-and-innovation-internship-program"
+URL_PROGRAM = "https://it.beispiel-uni.org/careers/digital-services-and-research-internship-programme"
 URL_COOLING = "https://jobs.beispiel-portal.me/jobs/praktikum-machine-learning-kaltetechnik-ef56gh78"
 
 PAGES = {URL_CONSULTING: CONSULTING_LIST, URL_STAFFING: STAFFING_LIST, URL_SEARCH_A: SEARCH_PAGE_A,
@@ -340,6 +341,39 @@ class TestTheTitle:
         text = "Als Praktikant unterstützt du unser Team bei Data Science Projekten."
         assert ad_page.title_matches("Werkstudent Data Science", text, text=True)
 
+    # Edge cases found on 11 December.
+    def test_a_title_of_role_words_only_needs_its_role_named(self):
+        assert ad_page.title_matches("Werkstudent (m/w/d)", "Werkstudent Einkauf (m/w/d)")
+        assert not ad_page.title_matches("Werkstudent (m/w/d)", "Karriere bei uns")
+        assert not ad_page.title_matches("Werkstudent (m/w/d)", "Offene Stellen")
+        assert not ad_page.title_matches("Praktikum", "Jobs & Karriere")
+        assert not ad_page.title_matches("Intern", "Internal Audit Manager")
+        assert not ad_page.title_matches("", "Irgendeine Überschrift")
+        assert not ad_page.title_matches("Werkstudent (m/w/d)", "Startseite Kontakt Impressum", text=True)
+        assert ad_page.title_matches("Werkstudent (m/w/d)", "Als Werkstudent unterstützt du das Team.", text=True)
+
+    def test_a_senior_title_meets_only_a_senior_title(self):
+        assert not ad_page.title_matches("Junior Data Analyst", "Senior Data Analyst")
+        assert not ad_page.title_matches("Data Analyst", "Senior Data Analyst (m/w/d)")
+        assert not ad_page.title_matches("Werkstudent Data Engineering", "Lead Data Engineer (m/w/d)")
+        assert not ad_page.title_matches("Senior Data Engineer", "Werkstudent Data Engineering")
+        assert ad_page.title_matches("Senior Data Engineer (m/w/d)", "Data Engineer - Senior")
+        assert ad_page.title_matches("Junior Data Analyst", "Data Analyst (Junior)")
+        assert ad_page.title_matches("Data Analyst", "Du arbeitest mit Senior Data Analysts zusammen.", text=True)
+
+    def test_abbreviations_compounds_and_their_translations(self):
+        assert ad_page.title_matches("Werkstudent BI", "Werkstudent Business Intelligence (m/w/d)")
+        assert ad_page.title_matches("Working Student Business Intelligence", "Werkstudent BI")
+        assert ad_page.title_matches("Working Student QA", "Werkstudent Qualitätssicherung")
+        assert ad_page.title_matches("Werkstudent Quality Assurance", "Working Student QA")
+        assert ad_page.title_matches("Praktikant*in KI-Entwicklung", "Intern AI Development")
+        assert ad_page.title_matches("Werkstudent Datenanalyse", "Working Student Data Analysis")
+        assert ad_page.title_matches("Werkstudent Datenanalyse", "Working Student Data Analytics (f/m/d)")
+        assert ad_page.title_matches("Werkstudent Softwareentwicklung", "Working Student Software Development")
+        assert ad_page.title_matches("Working Student Software Engineering", "Werkstudent:in Softwareentwicklung")
+        assert not ad_page.title_matches("Werkstudent Datenanalyse", "Werkstudent Datenschutz")
+        assert not ad_page.title_matches("Werkstudent Softwareentwicklung", "Werkstudent Hardware Development")
+
 
 class TestListsAndAds:
     def test_a_real_ad_in_gender_fair_language_is_no_list(self):
@@ -348,12 +382,149 @@ class TestListsAndAds:
                           "Unsere Entwicklerteams arbeiten agil", "Deine Aufgaben"])
         assert not ad_page.reads_as_list(text, "Werkstudent Data Science (m/w/d)")
 
+    def test_the_stricter_titles_count_more_list_lines(self):
+        # A title of role words only met every line before 11 December, and a plain title met senior ones.
+        others = "\n".join(["Sachbearbeiter Einkauf (m/w/d)", "Lagerist (m/w/d)", "Fahrer im Nahverkehr (m/w/d)"])
+        assert ad_page.reads_as_list(others, "Werkstudent (m/w/d)")
+        seniors = "\n".join(["Senior Data Analyst (m/w/d)", "Lead Data Analyst (m/w/d)", "Head of Data Analytics (m/w/d)"])
+        assert ad_page.reads_as_list(seniors, "Data Analyst")
+
     def test_a_section_word_inside_a_sentence_is_no_section(self):
-        assert not ad_page.reads_as_ad("Praxisnahe KI-Lösungen für konkrete Aufgaben und digitale Anwendungen.")
+        assert not ad_page.reads_as_ad(HOME_SENTENCE)
         assert ad_page.reads_as_ad("Einleitung\nDeine Aufgaben\nDu baust Modelle.")
         assert ad_page.reads_as_ad("Duties and Responsibilities\nSupport the team.")
         assert ad_page.reads_as_ad("Aufgaben: Du baust Modelle.")
         assert ad_page.reads_as_ad("Wir suchen dich. Erste Erfahrung mit Python.")              # two ad phrases
+
+
+# Real ads that carry a list of titles (found on 11 December: 4 of 1,191 real ads saved from 30 November to
+# 11 December were read as a list of jobs). The pages copy their shapes with invented employers and lines.
+SIMILAR_TITLE = "Werkstudent IT-Beratung Logistik (m/w/d)"
+_SIMILAR_BODY = (
+    "<p>Das Beispiel Systemhaus betreut die IT von Kliniken und Verwaltungen in ganz Deutschland. Für unser Team "
+    "in Bonn suchen wir Unterstützung bei der Beratung rund um Lager- und Transportsysteme.</p>"
+    "<h2>Deine Aufgaben</h2><ul><li>Du bereitest Workshops mit unseren Kundinnen und Kunden vor</li>"
+    "<li>Du pflegst Anforderungslisten und Auswertungen in Excel und SQL</li></ul>"
+    "<h2>Dein Profil</h2><ul><li>Eingeschriebenes Studium der Wirtschaftsinformatik oder ähnlich</li>"
+    "<li>Gute Englischkenntnisse, Deutsch auf B1 genügt</li></ul>"
+    "<h2>Wir bieten</h2><ul><li>Bis zu 20 Stunden pro Woche, frei planbar</li><li>Mobiles Arbeiten</li></ul>"
+    "<h3>Ähnliche Stellen</h3>"
+    + "".join(f"<div><a href='/stellen/{n}'>Werkstudent {area} (m/w/d)</a></div><div>Bonn</div>"
+              for n, area in enumerate(("Wissensdatenbank", "Social Media", "Eventplanung", "Einkauf",
+                                         "Projektportfolio", "Kundenservice", "Visual Design"))))
+SIMILAR_AD = _html(f"{SIMILAR_TITLE} | Beispiel Systemhaus", f"<main><h1>{SIMILAR_TITLE}</h1>{_SIMILAR_BODY}</main>")
+TRADES_TITLE = "Praktikum Technik und Verwaltung (m/w/d)"
+TRADES_AD = _html(
+    f"{TRADES_TITLE} | Beispiel Anlagenbau",
+    f"<main><h1>{TRADES_TITLE}</h1><p>Kennziffer: PR-2027</p><h3>Ein Praktikum ist in diesen Berufen möglich:</h3><ul>"
+    + "".join(f"<li>{trade} (m/w/d)</li>" for trade in (
+        "Fachinformatiker für Systemintegration", "Elektroniker für Geräte", "Mechatroniker",
+        "Technischer Systemplaner", "Industriekaufmann", "Fachkraft für Lagerlogistik"))
+    + "</ul><p>Wir bieten auch Vorpraktika für ein Studium der Elektrotechnik oder der Informatik an.</p>"
+    "<h2>Ihre Qualifikationen</h2><p>Sie sind neugierig auf Technik, arbeiten gern im Team und haben Freude daran, "
+    "Neues auszuprobieren. Ein Praktikum dauert bei uns zwei bis sechs Wochen.</p>"
+    "<h2>Wir bieten</h2><ul><li>Betreuung durch erfahrene Kolleginnen und Kollegen</li>"
+    "<li>Einblicke in alle Abteilungen eines mittelständischen Betriebs</li></ul></main>")
+
+
+class TestAnAdThatCarriesAListOfTitles:
+    def test_an_ad_with_a_block_of_similar_jobs_is_scored(self, monkeypatch):
+        monkeypatch.setattr(scrapers, "_guarded_get", Site({URL_LAB: SIMILAR_AD}).get)
+        (text, why), facts, page = _judge(URL_LAB, SIMILAR_TITLE)
+        assert "Werkstudent Visual Design (m/w/d)" in page                  # the block is in the text read
+        assert why == "" and text == page
+
+    def test_without_a_heading_that_names_the_job_the_block_still_reads_as_a_list(self, monkeypatch):
+        page = _html("Stellen | Beispiel Systemhaus", "<main><h1>Karriere</h1><p>Werkstudent IT-Beratung Logistik "
+                                                      "gesucht.</p>" + _SIMILAR_BODY + "</main>")
+        monkeypatch.setattr(scrapers, "_guarded_get", Site({URL_LAB: page}).get)
+        (text, why), facts, raw = _judge(URL_LAB, SIMILAR_TITLE)
+        assert ad_page.title_matches(SIMILAR_TITLE, raw[:ad_page.HEAD_CHARS], text=True)
+        assert (text, why) == ("", ad_page.WHY_LIST)
+
+    def test_an_internship_that_lists_the_trades_it_can_be_done_in_is_scored(self, monkeypatch):
+        monkeypatch.setattr(scrapers, "_guarded_get", Site({URL_LAB: TRADES_AD}).get)
+        (text, why), facts, page = _judge(URL_LAB, TRADES_TITLE)
+        assert "Mechatroniker (m/w/d)" in page
+        assert why == "" and text == page
+
+    def test_sentences_with_a_role_ending_are_no_title_lines(self):
+        text = "\n".join([
+            "Praktikant:in Personalanalytik (m/w/d)",
+            "Als Praktikant:in bist du ab April für sechs Monate Teil unseres Teams.",
+            "Du bist eingeschriebene:r Student:in der Informatik, Psychologie oder Wirtschaft.",
+            "Unsere Praktikant:innen und Werkstudent:innen übernehmen wir gern nach dem Studium.",
+            "Austausch im Netzwerk für Student:innen mit Vorträgen und Treffen in der ganzen Republik",
+            "Du wertest Umfragen mit Python aus und bereitest die Ergebnisse für das Team auf.",
+            "Wir freuen uns auf deine Bewerbung."])
+        assert not ad_page.reads_as_list(text, "Praktikant:in Personalanalytik (m/w/d)")
+        assert ad_page.verdict("Praktikant:in Personalanalytik (m/w/d)", text * 2, {})[1] == ""
+
+    def test_a_role_ending_title_line_still_counts(self):
+        assert ad_page.reads_as_list("Werkstudent:in Marketing\nPraktikant:in Vertrieb\nStudent:in Controlling",
+                                     "Werkstudent:in Datenanalyse")
+
+    def test_an_account_menu_or_benefits_alone_are_not_the_ads_own_sections(self, monkeypatch):
+        assert ad_page.own_sections("Deine Aufgaben\nDu baust Modelle.\nDein Profil\nPython.")
+        assert ad_page.own_sections("Ihre Qualifikationen\nNeugier.\nWir bieten\nBetreuung.")
+        assert not ad_page.own_sections("Mein Profil\nMeine Bewerbungen\nBenefits\nFilter")
+        assert not ad_page.own_sections("Company profile\nView profile\nBenefits\nOpen roles")
+        assert not ad_page.own_sections("Was wir bieten\nObstkorb und Jobticket\nBenefits")
+        board = _html("Werkstudent Datenanalyse Jobs | Beispiel Jobbörse", "<main><h1>Werkstudent Datenanalyse</h1>"
+                      + "<p>Finde Jobs für Studierende in deiner Nähe. Wir zeigen dir jeden Tag neue Angebote aus der "
+                        "Region, sortiert nach Datum, und schicken dir auf Wunsch eine Nachricht.</p><p>Alle "
+                        "Angebote kommen direkt von den Arbeitgebern. Du bewirbst dich mit einem Klick und siehst "
+                        "jederzeit, wie weit deine Bewerbungen sind.</p>"
+                      + _lines("Mein Profil", "Meine Bewerbungen", "Benefits", "Filter", "Köln", "Bonn")
+                      + "".join(_lines(f"Werkstudent {area} (m/w/d)", "Köln", "Teilzeit")
+                                for area in ("Marketing", "Vertrieb", "Einkauf", "Personal", "Logistik", "Recht"))
+                      + "</main>")
+        monkeypatch.setattr(scrapers, "_guarded_get", Site({URL_LAB: board}).get)
+        (text, why), facts, page = _judge(URL_LAB, "Werkstudent Datenanalyse (m/w/d)")
+        assert (text, why) == ("", ad_page.WHY_LIST)
+
+
+# Real ads that did not read as an ad (found on 11 December: 21 of the same 1,191 saved real ads).
+INSTITUTE_TITLE = "Studentische Hilfskraft Messdatenauswertung (m/w/d)"
+INSTITUTE_AD = _html(
+    f"{INSTITUTE_TITLE} | Beispiel-Institut",
+    f"<main><h1>{INSTITUTE_TITLE}</h1><p>Das Beispiel-Institut für Werkstoffe forscht an Schichten für Werkzeuge "
+    "und Medizintechnik. In unserer Gruppe Prüftechnik verbinden wir Experimente mit Datenanalyse.</p>"
+    "<h3>Hier sorgst Du für Veränderung</h3><ul><li>Auswertung von Messreihen in Python</li>"
+    "<li>Pflege einer kleinen Datenbank für Versuchsergebnisse</li><li>Recherche zu Prüfverfahren</li></ul>"
+    "<h3>Hiermit bringst Du Dich ein</h3><ul><li>Laufendes Studium der Informatik, Physik oder Werkstofftechnik</li>"
+    "<li>Sorgfältige und selbstständige Arbeitsweise</li></ul><h3>Was wir für Dich bereithalten</h3>"
+    "<ul><li>Flexible Arbeitszeiten von 10 bis 19 Stunden pro Woche</li><li>Ein offenes und kollegiales Team</li>"
+    "</ul></main>")
+
+
+class TestMoreShapesOfAnAd:
+    @pytest.mark.parametrize("heading", [
+        "Das erwartet Sie", "Was Sie bei uns tun", "**Das ist die Aufgabe**", "Tasks", "What you’ll bring",
+        "What you'll need", "Über die Rolle", "Welche Voraussetzungen musst du erfüllen?", "Ihr konkretes Arbeitsgebiet",
+        "Hier sorgen Sie für Veränderung", "Hiermit bringst Du Dich ein", "Was wir für Sie bereithalten",
+        "Dafür brauchen wir Sie", "Das zeichnet dich aus", "Das lernst du bei uns"])
+    def test_a_heading_of_these_shapes_marks_an_ad(self, heading):
+        assert ad_page.reads_as_ad(f"Ein Absatz über die Firma und ihre Kunden.\n{heading}\nEin Punkt der Liste.")
+
+    def test_only_on_a_heading_line(self):
+        assert not ad_page.reads_as_ad("Das erwartet Sie bei unserem Sommerfest im Park: Musik, Essen und viele "
+                                       "Gespräche mit den Nachbarn aus dem Viertel.")
+        assert not ad_page.reads_as_ad("Why join the Exempla team?\nUnlocking potential. Shaping the future.")
+
+    def test_you_ll_counts_as_you_will(self):
+        assert ad_page.reads_as_ad("Interns join real projects here.\nYou’ll own one feature from the first week, "
+                                   "with experience gained on the way.")
+        assert not ad_page.reads_as_ad("You'll build pipelines. You will test them.")      # one phrase, twice
+
+    def test_an_application_deadline_is_an_ad_phrase(self):
+        assert ad_page.reads_as_ad("Die Rahmenbedingungen:\nBeginn im Januar, sechs Monate\n"
+                                   "Bewerbungsfrist: 21. Januar 2027\nBitte schicke deine Bewerbung per Post.")
+
+    def test_an_institute_ad_with_these_headings_is_scored(self, monkeypatch):
+        monkeypatch.setattr(scrapers, "_guarded_get", Site({URL_LAB: INSTITUTE_AD}).get)
+        (text, why), facts, page = _judge(URL_LAB, INSTITUTE_TITLE)
+        assert why == "" and text == page and "Hiermit bringst Du Dich ein" in text
 
 
 # -- 2. The pages of 10 and 11 December ------------------------------------------------------------
@@ -361,7 +532,7 @@ class TestThePagesOf10And11December:
     @pytest.mark.parametrize("url,title,why", [
         (URL_CONSULTING, "Data Science Werkstudent:in", ad_page.WHY_LIST),
         (URL_STAFFING, "Werkstudent (m/w/d) AI Engineering", ad_page.WHY_LIST),
-        (URL_SEARCH_A, "Werkstudent*in im Bereich Data Science & Analytics (alle Geschlechter)", ad_page.WHY_LIST),
+        (URL_SEARCH_A, SEARCH_TITLE_A, ad_page.WHY_LIST),
         (URL_SEARCH_B, "Werkstudent:in KI & Data Engineering (m/w/d)", ad_page.WHY_LIST),
         (URL_HOME, "Werkstudent Data Science/Statistik (w/m/d)", ad_page.WHY_MENU),
         (URL_HEADER_A, HEADER_TITLE_A, ad_page.WHY_MENU),
@@ -375,8 +546,8 @@ class TestThePagesOf10And11December:
     @pytest.mark.parametrize("url,title,start", [
         (URL_INTERN, INTERN_TITLE, "Job Description"),
         (URL_LAB, LAB_TITLE, "Über die Stelle"),
-        (URL_PROGRAM, PROGRAM_TITLE, "Program Overview"),
-        (URL_COOLING, COOLING_TITLE, "Wir suchen eine engagierte Praktikantin"),
+        (URL_PROGRAM, PROGRAM_TITLE, "Programme Overview"),
+        (URL_COOLING, COOLING_TITLE, "Wir suchen eine motivierte Praktikantin"),
     ])
     def test_a_real_ad_is_scored_on_its_text(self, site, url, title, start):
         (text, why), facts, page = _judge(url, title)
@@ -386,7 +557,7 @@ class TestThePagesOf10And11December:
     def test_the_header_page_names_the_job_in_its_title_and_still_goes_by_hand(self, site):
         (text, why), facts, page = _judge(URL_HEADER_A, HEADER_TITLE_A)
         assert any(ad_page.title_matches(HEADER_TITLE_A, h) for h in facts["heads"])
-        assert facts["text_from"] == "selector" and page.startswith("Disable Audio Description")
+        assert facts["text_from"] == "selector" and page.startswith("Turn Off Audio Description")
         assert why == ad_page.WHY_MENU                            # its text must read as an ad as well
 
     def test_the_decoded_ad_passes_and_the_garbled_one_would_not(self, site, monkeypatch):

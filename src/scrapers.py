@@ -4891,13 +4891,23 @@ def _utf8_text(r) -> str:
 #      (iso-8859-1, latin-1, us-ascii, windows-1252) over bytes that are valid
 #      UTF-8 with letters of more than one byte is read as UTF-8: the server's
 #      default header over a UTF-8 page;
-#   3. a <meta charset> or http-equiv charset in the first 4,096 bytes, with
-#      the same exception;
+#   3. a <meta charset> or http-equiv charset in the first 4,096 bytes, else
+#      the encoding of an XML declaration (a feed has no <meta>), with the
+#      same exception; a UTF-16 or UTF-32 name there is read as UTF-8, as
+#      browsers do: bytes an ASCII search can read are not UTF-16, and a
+#      wrong <meta charset="utf-16"> turned a page into CJK characters;
 #   4. strict UTF-8;
-#   5. windows-1252 with replacement characters, or, when a charset outside
-#      the Latin-1 names was named and the bytes do not decode cleanly under
-#      it, that charset with replacement characters, as requests read it (a
-#      UTF-8 page with one broken byte keeps its umlauts).
+#   5. when a charset outside the Latin-1 names was named and the bytes do
+#      not decode cleanly under it, that charset with replacement
+#      characters, as requests read it (a UTF-8 page with one broken byte
+#      keeps its umlauts); else UTF-8 with replacement characters when they
+#      are few (at most three, or under one per 1,000 characters) and the
+#      page's letters of more than one byte outnumber them, else
+#      windows-1252 with replacement characters. Before 2026-12-11 the last
+#      step was always windows-1252, and a UTF-8 answer with one broken byte
+#      and no charset named lost every umlaut ("fÃ¼hrend") on XING, E.ON,
+#      the Personio feeds and the page reader; a real Latin-1 page has no
+#      such letters and still reads as windows-1252.
 # A name Python does not know, or one the bytes do not decode under, moves on
 # to the next step. Only bytes already received through the robots guard are
 # decoded: no request is added, changed or repeated. Rows kept with garbled
@@ -4905,8 +4915,11 @@ def _utf8_text(r) -> str:
 # r.text, as before.
 _RE_HEADER_CHARSET = re.compile(r"charset\s*=\s*[\"']?\s*([\w.:-]+)", re.IGNORECASE)
 _RE_META_CHARSET = re.compile(rb"<meta\b[^>]*?charset\s*=\s*[\"']?\s*([\w.:-]+)", re.IGNORECASE)
+_RE_XML_ENCODING = re.compile(rb"^\s*<\?xml\b[^>]*?\bencoding\s*=\s*[\"']?\s*([\w.:-]+)", re.IGNORECASE)
 _META_CHARSET_BYTES = 4096
 _LATIN1_CODECS = ("iso8859-1", "ascii", "cp1252")       # the Latin-1 names, as codecs.lookup gives them
+_WIDE_CODECS = ("utf-16", "utf-32")                       # never named by bytes an ASCII search can read
+_UTF8_FEW_BROKEN = 3                                      # replacement characters always "few" (step 5)
 _BOMS = ((b"\xef\xbb\xbf", "utf-8-sig"), (b"\xff\xfe\x00\x00", "utf-32"), (b"\x00\x00\xfe\xff", "utf-32"),
          (b"\xff\xfe", "utf-16"), (b"\xfe\xff", "utf-16"))
 
@@ -4934,6 +4947,18 @@ def _decode_strict(raw: bytes, codec: str):
         return None
 
 
+def _utf8_few_broken(raw: bytes):
+    """Step 5 above: the bytes read as UTF-8 with replacement characters when
+    those are few and the page's letters of more than one byte outnumber
+    them, else None."""
+    loose = raw.decode("utf-8-sig", "replace")
+    broken = loose.count("\ufffd")
+    sound = len(raw.translate(None, bytes(range(0x80)))) - broken     # bytes of well-formed letters, about
+    if broken <= max(_UTF8_FEW_BROKEN, len(loose) // 1000) and sound > broken:
+        return loose
+    return None
+
+
 def _response_text(r) -> str:
     """The text of a response, decoded by its real character set (see above).
     An answer without bytes (a fake, or a body already read) gives r.text."""
@@ -4953,15 +4978,18 @@ def _response_text(r) -> str:
         headers = getattr(r, "headers", None) or {}
         ctype = str(headers.get("content-type") or headers.get("Content-Type") or "")
         found = _RE_HEADER_CHARSET.search(ctype)
-        named = [found.group(1)] if found else []
-        found = _RE_META_CHARSET.search(raw[:_META_CHARSET_BYTES])
+        named = [(found.group(1), False)] if found else []
+        head = raw[:_META_CHARSET_BYTES]
+        found = _RE_META_CHARSET.search(head) or _RE_XML_ENCODING.search(head)
         if found:
-            named.append(found.group(1).decode("ascii", "ignore"))
+            named.append((found.group(1).decode("ascii", "ignore"), True))
         failed = ""
-        for name in named:
+        for name, in_page in named:
             codec = _codec(name)
             if not codec:
                 continue                                   # a name Python does not know
+            if in_page and codec.startswith(_WIDE_CODECS):
+                codec = "utf-8"                            # a UTF-16 name read in ASCII bytes (2026-12-11)
             if codec in _LATIN1_CODECS and multibyte:
                 return utf8                                # a Latin-1 name over UTF-8 bytes
             text = _decode_strict(raw, codec)
@@ -4970,7 +4998,10 @@ def _response_text(r) -> str:
             failed = failed or codec                       # the bytes do not fit that name
         if utf8 is not None:
             return utf8
-        return raw.decode(failed if failed and failed not in _LATIN1_CODECS else "cp1252", "replace")
+        if failed and failed not in _LATIN1_CODECS:
+            return raw.decode(failed, "replace")
+        loose = _utf8_few_broken(raw)                      # a UTF-8 page with a broken byte (2026-12-11)
+        return loose if loose is not None else raw.decode("cp1252", "replace")
     except Exception:
         return getattr(r, "text", "") or ""
 

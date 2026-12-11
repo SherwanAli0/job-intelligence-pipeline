@@ -19,7 +19,9 @@ its text came from), and verdict() below decides whether the text is the ad:
    title and whose text is long enough;
 3. else the page text, when it is long enough, the reported title matches a
    heading, a JobPosting's title or the first 1,500 characters, the text does
-   not read as a list of jobs, and it reads as an ad;
+   not read as a list of jobs (a page whose heading names the job and whose
+   text has sections of its own is not read as one, own_sections), and it
+   reads as an ad;
 4. else no text, with the reason.
 
 A row without text keeps the summary or snippet it was found with and goes to
@@ -102,6 +104,19 @@ _PAIRS = {
     ("working", "student"): "werkstudent", ("working", "students"): "werkstudent",
     ("student", "assistant"): "werkstudent", ("student", "job"): "werkstudent",
     ("entry", "level"): "junior",
+    # 2026-12-11: "Werkstudent BI" and "Working Student Business Intelligence",
+    # "Working Student QA" and "Quality Assurance" missed each other.
+    ("business", "intelligence"): "bi", ("quality", "assurance"): "qa",
+}
+# German compounds read as their two words (2026-12-11): "Werkstudent
+# Datenanalyse" missed "Working Student Data Analysis", "Softwareentwicklung"
+# missed "Software Development".
+_COMPOUNDS = {
+    "datenanalyse": ("daten", "analyse"), "datenanalysen": ("daten", "analyse"),
+    "datenanalyst": ("daten", "analyst"), "datenanalytik": ("daten", "analytik"),
+    "softwareentwicklung": ("software", "entwicklung"), "softwareentwickler": ("software", "entwickler"),
+    "softwareentwicklerin": ("software", "entwickler"),
+    "webentwicklung": ("web", "entwicklung"), "webentwickler": ("web", "entwickler"),
 }
 # A short list of words that stand for each other.
 _SYNONYMS = {
@@ -110,8 +125,19 @@ _SYNONYMS = {
     "analyse": ("analyse", "analytics", "analysis"), "analytics": ("analytics", "analyse", "analysis"),
     "analysis": ("analysis", "analyse", "analytics"),
     "statistik": ("statistik", "statistics"), "statistics": ("statistics", "statistik"),
+    # 2026-12-11: "Praktikant*in KI-Entwicklung" missed "Intern AI Development",
+    # "Werkstudent Qualitätssicherung" missed "Working Student QA".
+    "entwicklung": ("entwicklung", "development", "engineering"), "development": ("development", "entwicklung"),
+    "engineering": ("engineering", "entwicklung"),
+    "entwickler": ("entwickler", "developer", "engineer"), "developer": ("developer", "entwickler"),
+    "engineer": ("engineer", "entwickler"),
+    "qa": ("qa", "qualitatssicherung"), "qualitatssicherung": ("qualitatssicherung", "qa"),
 }
 # Role words are reduced to their kind; titles of different kinds never match.
+# A senior title (senior, lead, head, principal) is its own kind and meets
+# only another senior title, never a junior, student or plain one
+# (2026-12-11: "Junior Data Analyst" met "Senior Data Analyst").
+SENIOR = "senior"
 _KINDS = {}
 for _w in ("werkstudent werkstudentin werkstudenten werkstudierende werkstudierender studentische studentischer "
            "studentin student students studierende hilfskraft hilfskrafte shk whk hiwi studentenjob").split():
@@ -125,6 +151,8 @@ for _w in ("thesis abschlussarbeit abschlussarbeiten masterarbeit bachelorarbeit
 for _w in ("junior trainee graduate einsteiger berufseinsteiger berufseinsteigerin absolvent absolventin absolventen "
            "berufseinstieg direkteinstieg").split():
     _KINDS[_w] = "junior"
+for _w in ("senior", "sr", "lead", "head", "principal"):
+    _KINDS[_w] = SENIOR
 _STOP = set("""
 in im am an auf aus bei beim fur mit von vom zu zum zur und oder der die das den dem des ein eine einer eines einem
 einen als ab sofort nach uber unter sowie bzw the of for at on to with by from as de la le et en or and
@@ -155,8 +183,9 @@ def _unmarked(text: str, codes: bool) -> str:
 
 def _tokens(text: str, codes: bool = True) -> list[str]:
     """The folded words of a text, gender marks dropped (and code brackets,
-    with `codes`), word pairs joined."""
-    raw = re.findall(r"[a-z0-9]+", _fold(_unmarked(text, codes)))
+    with `codes`), known compounds split, word pairs joined."""
+    raw = [part for word in re.findall(r"[a-z0-9]+", _fold(_unmarked(text, codes)))
+           for part in _COMPOUNDS.get(word, (word,))]
     out, i = [], 0
     while i < len(raw):
         joined = _PAIRS.get(tuple(raw[i:i + 2]))
@@ -168,7 +197,8 @@ def _tokens(text: str, codes: bool = True) -> list[str]:
 def title_tokens(title: str) -> tuple[list[str], set]:
     """(content words, role kinds) of a job title: folded, umlauts met both
     ways, gender marks and code brackets dropped, role words reduced to their
-    kind (student job, internship, thesis, junior), stop words left out."""
+    kind (student job, internship, thesis, junior, senior), stop words left
+    out."""
     words, kinds = [], set()
     for t in _tokens(title, codes=True):
         kind = _KINDS.get(t)
@@ -204,12 +234,19 @@ def _found(word: str, bag: set) -> bool:
 
 def _matches(words: list, kinds: set, candidate: str, text: bool = False) -> bool:
     tokens = _tokens(candidate, codes=not text)
+    other = {_KINDS[t] for t in tokens if t in _KINDS}
     if not text:
-        other = {_KINDS[t] for t in tokens if t in _KINDS}
-        if kinds and other and not kinds & other:
+        if (SENIOR in kinds) != (SENIOR in other):
+            return False                                   # a senior job is no junior, student or plain job
+        role, role_other = kinds - {SENIOR}, other - {SENIOR}
+        if role and role_other and not role & role_other:
             return False                                   # a student job is no internship
     if not words:
-        return True
+        # A title of role words only ("Werkstudent (m/w/d)") names a page
+        # only where its role is named too: before 2026-12-11 it met any
+        # heading ("Karriere bei uns", "Offene Stellen"), and a title of no
+        # words at all met everything.
+        return bool(kinds & other)
     bag = set(tokens)
     found = sum(1 for w in words if _found(w, bag))
     need = len(words) if len(words) <= 2 else -(-2 * len(words) // 3)
@@ -220,8 +257,9 @@ def title_matches(reported: str, candidate: str, text: bool = False) -> bool:
     """Does `candidate` (a heading, a JobPosting's title, a line, or with
     `text` running text) name the job of the title `reported`? All its
     content words when it has one or two, else at least two thirds, in any
-    order. Titles of different role kinds never match; running text is not
-    asked for a kind."""
+    order; a title of role words only needs its role named. Titles of
+    different role kinds never match, nor a senior title and one that is
+    not; running text is not asked for a kind."""
     words, kinds = title_tokens(reported)
     return _matches(words, kinds, candidate, text)
 
@@ -240,17 +278,70 @@ _JOB_NOUN = re.compile(
     r"|head\s+of)\b")
 _SPEAKS_TO_SOMEONE = re.compile(r"\b(?:du|dich|dir|dein\w*|sie|ihr|ihre\w*|wir|uns|unser\w*|ich|you|your|we|our)\b")
 # The ending form marks a title line only on a role word: "Werkstudent:in",
-# not "Kolleg:innen" in a sentence of the ad.
+# not "Kolleg:innen" in a sentence of the ad. Since 2026-12-11 only on a line
+# that reads as a title: one that speaks to someone, is longer than
+# ROLE_LINE or ends in a full stop is a sentence of the ad ("Als
+# Praktikant:in bist du ab März verfügbar."); three such sentences made a
+# real ad a list of jobs. A mark in brackets (m/w/d) counts as before.
 _ROLE_ENDING = re.compile(r"(?:werkstudent|praktikant|student|absolvent)(?:[*:_·]|/-?|\()in", re.IGNORECASE)
+ROLE_LINE = 80
 
 
 def _title_mark(line: str) -> bool:
-    return bool(_GENDER_BRACKET.search(line) or _GENDER_BARE.search(line) or _ROLE_ENDING.search(line))
+    if _GENDER_BRACKET.search(line) or _GENDER_BARE.search(line):
+        return True
+    return bool(_ROLE_ENDING.search(line) and len(line) <= ROLE_LINE and not line.endswith(".")
+                and not _SPEAKS_TO_SOMEONE.search(_fold(_unmarked(line, False))))
 
 
-def reads_as_list(text: str, reported: str) -> bool:
+# The ad's own sections, by kind, on short heading lines (2026-12-11). A page
+# with sections of two kinds, one of them its tasks or its profile, and a
+# heading that names the job is the ad, whatever list of titles it carries:
+# 4 of 1,191 saved real ads were read as a list of jobs, a block of similar
+# jobs after the ad, the trades a school internship can be done in, or
+# sentences with "Praktikant:in". The pages of 10 and 11 December and of
+# 30 November to 4 December that are lists have no such sections. A line of
+# an account menu or a link ("Mein Profil", "Company profile") is no
+# section.
+_OWN_SECTIONS = (
+    ("tasks", re.compile(
+        r"\b(?:aufgaben|aufgabengebiet|tatigkeiten|tasks|responsibilities|duties|what you will do"
+        r"|das erwartet dich|was dich erwartet|deine rolle|ihre rolle|your role|about the role"
+        r"|(?:deine|ihre|die) aufgabe|das erwartet sie|was sie erwartet|was sie bei uns tun|was du bei uns tust"
+        r"|uber die rolle|das lernst du bei uns|das lernen sie bei uns|hier sorgst du fur veranderung"
+        r"|hier sorgen sie fur veranderung)\b")),
+    ("profile", re.compile(
+        r"\b(?:profil|profile|was du mitbringst|was sie mitbringen|das bringst du mit|das bringen sie mit"
+        r"|anforderungen|qualifikation|qualifikationen|requirements|qualifications|what you bring|who you are"
+        r"|about you|what we are looking for|what you will bring|hiermit bringst du dich ein"
+        r"|hiermit bringen sie sich ein|dafur brauchen wir (?:dich|sie)|das zeichnet (?:dich|sie) aus"
+        r"|das uberzeugt uns)\b")),
+    ("offer", re.compile(r"\b(?:wir bieten|das bieten wir|we offer|what we offer|benefits"
+                         r"|was wir fur dich bereithalten|was wir fur sie bereithalten)\b")),
+)
+_OWN_SECTION_WORDS = 6          # a heading line of the ad's own sections has at most this many words
+_ACCOUNT_LINE = re.compile(r"(?:mein|meine|my|company|employer|view|edit)\b")
+
+
+def own_sections(text: str) -> bool:
+    """Headings of two kinds of the ad's own sections (tasks, profile, what
+    is offered), one of them its tasks or its profile."""
+    kinds = set()
+    for line in _fold(text).split("\n"):
+        line = _plain(line)
+        if not line or len(line.split()) > _OWN_SECTION_WORDS or _ACCOUNT_LINE.match(line):
+            continue
+        kinds.update(kind for kind, pattern in _OWN_SECTIONS if pattern.search(line))
+    return len(kinds) >= 2 and bool(kinds & {"tasks", "profile"})
+
+
+def reads_as_list(text: str, reported: str, headed: bool = False) -> bool:
     """Three or more different short lines with a gender mark, or six or more
-    short job-title lines, that do not name the reported job."""
+    short job-title lines, that do not name the reported job. With `headed`
+    (a heading or JobPosting of the page names the job) a text with its own
+    sections (own_sections) is the ad and no list."""
+    if headed and own_sections(text):
+        return False
     words, kinds = title_tokens(reported)
     marked, titles = set(), set()
     for line in str(text or "").split("\n"):
@@ -282,14 +373,32 @@ _SECTION_WORD = re.compile(
     r"\b(?:aufgaben|aufgabengebiet|tatigkeiten|anforderungen|qualifikation|qualifikationen|profil"
     r"|responsibilities|requirements|qualifications|duties|benefits|wir bieten|we offer|deine rolle|ihre rolle"
     r"|your role|about you)\b")
+# Headings that mark a section only on a heading line (2026-12-11): 21 of
+# 1,191 saved real ads did not read as an ad, among them headings in the
+# Sie form ("Das erwartet Sie"), "Das ist die Aufgabe", "Tasks", "What
+# you'll bring", "Über die Rolle", "Voraussetzungen" and the headings of the
+# Fraunhofer ads ("Hier sorgst Du für Veränderung", "Hiermit bringst Du Dich
+# ein", "Was wir für Dich bereithalten"). "Why join" stays out: it is the
+# site header of a career portal read on 10 December, not the ad.
+_SECTION_HEADING = re.compile(
+    r"\b(?:tasks|(?:deine|ihre|die) aufgabe|das erwartet sie|was sie erwartet|was sie bei uns tun"
+    r"|was du bei uns tust|what you will bring|what you will need|uber die rolle|voraussetzungen|arbeitsgebiet"
+    r"|das lernst du bei uns|das lernen sie bei uns|hier sorgst du fur veranderung|hier sorgen sie fur veranderung"
+    r"|hiermit bringst du dich ein|hiermit bringen sie sich ein|was wir fur dich bereithalten"
+    r"|was wir fur sie bereithalten|dafur brauchen wir (?:dich|sie)|das zeichnet (?:dich|sie) aus"
+    r"|das uberzeugt uns)\b")
 _AD_PHRASE = re.compile(
     r"\b(wir suchen|we are looking for|you will|du wirst|sie werden|bewirb dich|jetzt bewerben|apply now|apply"
     r"|bewerbung|kenntnisse|experience|erfahrung|studium|student|enrolled|eingeschrieben|skills|you have|du hast"
-    r"|sie haben)\b")
+    r"|sie haben|bewerbungsfrist|bewerbungsschluss)\b")
+# "you'll" and "we're" are read as "you will" and "we are" (2026-12-11):
+# the apostrophe became a space, and "you ll" was no ad phrase.
+_CONTRACTED = re.compile(r"\b(you|we|they) (ll|re)\b")
 
 
 def _plain(text: str) -> str:
-    return " ".join(re.sub(r"[^a-z0-9]+", " ", text).split())
+    plain = " ".join(re.sub(r"[^a-z0-9]+", " ", text).split())
+    return _CONTRACTED.sub(lambda m: m.group(1) + (" will" if m.group(2) == "ll" else " are"), plain)
 
 
 def reads_as_ad(text: str) -> bool:
@@ -301,7 +410,8 @@ def reads_as_ad(text: str) -> bool:
         return True
     for line in folded.split("\n"):
         line = _plain(line)
-        if line and (_SECTION_WORD.match(line) or (len(line) <= HEADING_LINE and _SECTION_WORD.search(line))):
+        if line and (_SECTION_WORD.match(line) or (len(line) <= HEADING_LINE and (
+                _SECTION_WORD.search(line) or _SECTION_HEADING.search(line)))):
             return True
     return len({m.group(1) for m in _AD_PHRASE.finditer(flat)}) >= 2
 
@@ -325,9 +435,9 @@ def verdict(reported: str, page: str, facts: dict | None, min_chars: int = MIN_C
         if len(text.strip()) >= min_chars:
             return text, ""
     heads = [h for h in facts.get("heads") or [] if isinstance(h, str) and h.strip()]
-    titled = (bool(named) or any(_matches(words, kinds, h) for h in heads)
-              or _matches(words, kinds, page[:HEAD_CHARS], text=True))
-    listed = reads_as_list(page, reported)
+    headed = bool(named) or any(_matches(words, kinds, h) for h in heads)
+    titled = headed or _matches(words, kinds, page[:HEAD_CHARS], text=True)
+    listed = reads_as_list(page, reported, headed)
     ad = reads_as_ad(page)
     if long_enough and titled and not listed and ad:
         return page, ""

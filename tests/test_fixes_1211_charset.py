@@ -173,6 +173,60 @@ class TestTheOrderOfTheSteps:
         assert scrapers._response_text(_Text()) == "<p>Köln</p>"
 
 
+class TestTheEdgesOfTheSteps:
+    """Found on 11 December in answers built the way requests builds them: the last step read every page
+    that was not clean UTF-8 as windows-1252, an XML feed's own declaration was not read, and a wrong
+    <meta charset="utf-16"> turned a UTF-8 page into CJK characters."""
+
+    def test_a_utf8_page_with_one_broken_byte_and_no_charset_keeps_its_umlauts(self):
+        body = AD.encode("utf-8").replace(b"Englisch", b"Engl\xffisch")
+        text = scrapers._response_text(_response(body))
+        assert "Du sprichst fließend Engl�isch" in text and "Köln" in text and "Ã" not in text
+        assert "Köln" in scrapers._utf8_text(_response(body))                # XING, E.ON and Personio read it so
+        with_mark = scrapers._response_text(_response(b"\xef\xbb\xbf" + body))
+        assert with_mark.startswith("<html>") and "fließend" in with_mark
+
+    def test_a_long_utf8_page_may_have_a_few_more_broken_bytes(self):
+        body = (AD.replace("</main>", "<p>" + "Wir freuen uns auf deine Bewerbung. " * 120 + "</p></main>")
+                .encode("utf-8").replace(b"Wir freuen", b"Wir \xfffreuen", 4))
+        assert len(body) > 4000
+        text = scrapers._response_text(_response(body))
+        assert text.count("�") == 4 and "fließend" in text
+
+    def test_a_real_latin1_page_with_few_umlauts_still_reads_as_windows_1252(self):
+        body = ("<html><body><p>" + "We are a small software company with a friendly team. " * 20
+                + "Office in Köln, two days a week from home.</p></body></html>").encode("latin-1")
+        assert "Office in Köln, two days a week from home." in scrapers._response_text(_response(body))
+
+    def test_a_windows_1252_page_with_many_umlauts_and_one_utf8_letter_stays_windows_1252(self):
+        body = ("<p>Größe, Länge, Höhe und Breite: Prüfung im Labor in Köln.</p>".encode("cp1252")
+                + "<p>Grüße</p>".encode("utf-8"))
+        text = scrapers._response_text(_response(body))
+        assert "Größe, Länge, Höhe und Breite: Prüfung im Labor in Köln." in text
+
+    def test_an_xml_declaration_names_the_charset_of_a_feed(self):
+        body = ('<?xml version="1.0" encoding="ISO-8859-2"?><rss><item><title>Praktikum in Łódź</title>'
+                "<description>Werkstudent Data Science, Gdańsk oder Łódź</description></item></rss>").encode("iso-8859-2")
+        text = scrapers._response_text(_response(body, "application/xml"))
+        assert "Praktikum in Łódź" in text and "Gdańsk oder Łódź" in text
+        broken = ('<?xml version="1.0" encoding="UTF-8"?><feed><entry>Fließend führend</entry></feed>'
+                  .encode("utf-8").replace(b"<entry>", b"<entry>\xc3"))
+        assert "Fließend führend" in scrapers._response_text(_response(broken, "text/xml"))
+
+    def test_a_meta_charset_beats_an_xml_declaration(self):
+        body = ('<?xml version="1.0" encoding="ISO-8859-1"?><html><head><meta charset="ISO-8859-15"></head>'
+                "<body>Zuschuss: 30 € im Monat</body></html>").encode("iso-8859-15")
+        assert "Zuschuss: 30 € im Monat" in scrapers._response_text(_response(body))
+
+    def test_a_meta_charset_naming_utf16_is_read_as_utf8(self):
+        body = AD.replace("<head>", '<head><meta charset="utf-16">').encode("utf-8")
+        body += b" " * (len(body) % 2)                                      # UTF-16 decodes any even length
+        assert "Du sprichst fließend Englisch" in scrapers._response_text(_response(body))
+        assert "Du sprichst fließend Englisch" in scrapers._utf8_text(_response(body))
+        wide = AD.encode("utf-16")                                          # a real UTF-16 page has its mark
+        assert "Du sprichst fließend Englisch" in scrapers._response_text(_response(wide))
+
+
 class TestTheOtherReadersAndTheSwitch:
     def test_xing_eon_and_personio_read_the_same(self):
         # _utf8_text (XING pages, E.ON, the Personio feeds) now also reads a
