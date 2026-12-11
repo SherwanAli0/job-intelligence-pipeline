@@ -4832,6 +4832,43 @@ def _linkedin_lane_stats() -> dict:
         return {}
 
 
+def _workday_legacy_stats() -> dict:
+    """What the employers of the older Workday source answered in this run (run
+    stats, 2026-12-11): employers asked and with jobs, how each read ended
+    ("read", "refused", "no data centre", "not asked"), the answers by status and
+    the employers that refused. Empty when the source did not run, or with
+    JOBHUNTER_WORKDAY_LEGACY_REFUSALS=off."""
+    try:
+        import scrapers as _scrapers
+        report = dict(_scrapers.WORKDAY_LEGACY_REPORT)
+    except Exception:
+        return {}
+    ends: dict = {}
+    answers: dict = {}
+    refused: list = []
+    with_jobs = 0
+    for name, note in report.items():
+        if not isinstance(note, dict):
+            continue
+        end = str(note.get("end") or "")
+        kind = "not asked" if end.startswith("not asked") else (end or "read")
+        ends[kind] = ends.get(kind, 0) + 1
+        if end == "refused":
+            refused.append(str(name))
+        if note.get("jobs"):
+            with_jobs += 1
+        for per in (note.get("answers") or {}).values():
+            for status, n in (per or {}).items():
+                try:
+                    answers[str(status)] = answers.get(str(status), 0) + int(n)
+                except (TypeError, ValueError):
+                    continue
+    if not ends:
+        return {}
+    return {"employers": sum(ends.values()), "with_jobs": with_jobs, "ends": ends,
+            "answers": dict(sorted(answers.items())), "refused": sorted(refused)}
+
+
 def _detect_platform() -> str:
     """Which compute platform produced this run. Both runtimes set these vars
     themselves, so no configuration is needed. Recorded in run_stats.jsonl so
@@ -6153,6 +6190,9 @@ def node_persist(state: dict) -> dict:
             # back in this run and how many got their text, rows kept for the
             # next runs, rows listed by hand, and what the text fetch waited for.
             "text_retry": _text_retry_stats(state),
+            # What each employer of the older Workday source answered, and those
+            # that refused and were left alone for the run (2026-12-11).
+            "workday_legacy": _workday_legacy_stats(),
         })
 
         # CloudWatch (no-op unless JOBHUNTER_METRICS=1)
