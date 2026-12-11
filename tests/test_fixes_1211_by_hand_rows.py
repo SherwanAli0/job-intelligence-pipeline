@@ -7,7 +7,8 @@
    by_hand_listed.jsonl. A later row of the role with its ad text is judged as usual. A failed email or
    a dry run records nothing. Follow-up of the same day: the key holds the employer's whole name and
    the words of a bracket with a slash, the file keeps the towns of each row and the same title of
-   one employer in another town is another role, and an old line without towns is still read.
+   one employer in another town is another role, an old line without towns is still read, and the
+   memory counts UTC days when it reads as when it writes.
 3. A town named after "bei" is a place of the ad for the emailed memory: an internship emailed for
    München is not emailed again for "Unterföhring (bei München), Germany", while a real second site
    (Köln) still goes on.
@@ -18,6 +19,7 @@ No test asks the model or a job site: the real graph runs over storage in memory
 test_fixes_1209_text_fetch), the model is a fake and every page answers from a script. Employers,
 titles and addresses are invented.
 """
+import datetime as datetime_module
 import json
 import os
 from datetime import date, datetime, timedelta, timezone
@@ -97,7 +99,9 @@ def _listed(world) -> list:
 
 
 def _utc_today() -> str:
-    """The day the memory of roles listed by hand stamps a listing with: the UTC day."""
+    """The day the memory of roles listed by hand counts in: the UTC day, for its stamps and for its
+    window (2026-12-11, follow-up). date.today() is the local day, a day ahead on a machine in Germany
+    between midnight and 01:00."""
     return datetime.now(timezone.utc).date().isoformat()
 
 
@@ -256,23 +260,26 @@ class TestOneRoleIsListedOnce:
         assert rec["hand_key"] == main._hand_key({"title": SPELLINGS[0][0], "company": SPELLINGS[0][1]})
         assert rec["url_hash"] == main._url_hash({"url": f"https://{OTHER}/vacancies/s0"})
         assert rec["host"] == OTHER and rec["note"] == WEB_NOTE and rec["company"] == "EXCC"
-        assert rec["listed_at"][:10] == date.today().isoformat()
+        # The stamp is the UTC day (it was compared with date.today(), the local day, which fails on a
+        # machine in Germany between midnight and 01:00: 2026-12-11, follow-up). So below.
+        assert rec["listed_at"][:10] == _utc_today()
         same_link = _hand("s9", "Internship Climate Data Reporting", "Muster Klima",
                           url=f"https://{OTHER}/vacancies/s0")
         assert world([_spelling("s1", 1), same_link]) is None               # nothing new to list: no email
         why = {r["id"]: r["why"] for r in _audit(world) if r.get("filter") == "By-hand memory"}
-        assert why == {"s1": f"listed by hand on {date.today().isoformat()}",
-                       "s9": f"listed by hand on {date.today().isoformat()}"}
+        assert why == {"s1": f"listed by hand on {_utc_today()}",
+                       "s9": f"listed by hand on {_utc_today()}"}
         assert {"s1", "s9"} <= set(world.seen()) and len(_listed(world)) == 1
 
     def test_a_listing_older_than_sixty_days_no_longer_counts_and_leaves_the_file(self, world):
-        old = (date.today() - timedelta(days=main._BY_HAND_LISTED_DAYS + 1)).isoformat()
+        # UTC days, as the memory counts them (was date.today(): 2026-12-11, follow-up).
+        old = (date.fromisoformat(_utc_today()) - timedelta(days=main._BY_HAND_LISTED_DAYS + 1)).isoformat()
         key = main._hand_key({"title": SPELLINGS[0][0], "company": SPELLINGS[0][1]})
         world.store[LISTED] = json.dumps({"hand_key": key, "url_hash": "x",
                                           "listed_at": old + "T08:00:00+00:00"}) + "\n"
         mail = world([_spelling("s1", 1)])
         assert mail["by_hand"] == ["s1"]
-        assert [r["listed_at"][:10] for r in _listed(world)] == [date.today().isoformat()]
+        assert [r["listed_at"][:10] for r in _listed(world)] == [_utc_today()]
 
     def test_a_later_row_of_the_role_with_its_ad_text_is_still_judged(self, world):
         world([_spelling("s0", 0)])
@@ -297,7 +304,7 @@ class TestOneRoleIsListedOnce:
 
     def test_a_file_that_cannot_be_read_is_not_written_over(self, world, monkeypatch, capsys):
         world.store[LISTED] = json.dumps({"hand_key": "k", "url_hash": "u",
-                                          "listed_at": date.today().isoformat()}) + "\n"
+                                          "listed_at": _utc_today()}) + "\n"
         before = world.store[LISTED]
         real = main.storage.read_text
 
@@ -314,7 +321,7 @@ class TestOneRoleIsListedOnce:
         assert "the 1 roles of this email are not remembered" in out
 
 
-# -- 2b. the follow-up: the employer's whole name, brackets with a slash, the towns ----------------------
+# -- 2b. the follow-up: the employer's whole name, brackets with a slash, the towns, one clock -----------
 # Two employers whose names start alike: the key of their first words joined each pair (invented names
 # in the shapes of public employers near Bonn), the title both rows of a pair had and their places.
 SAME_START = (
@@ -474,6 +481,53 @@ class TestTwoSitesThroughTheGraph:
         assert world([_hand("k2", *TWO_SITES, location="Cologne, North Rhine-Westphalia, Germany")]) is None
         assert [r["why"] for r in _audit(world) if r["id"] == "k2"] == [f"listed by hand on {_utc_today()}"]
         assert [r["places"] for r in _listed(world)] == [["koln"], ["bonn"]]
+
+
+# A clock at 23:30 UTC on 11 December 2026: on a machine in Germany it is 00:30 on 12 December.
+_LATE = datetime(2026, 12, 11, 23, 30, tzinfo=timezone.utc)
+
+
+class _LateClock(datetime):
+    @classmethod
+    def now(cls, tz=None):
+        return _LATE.astimezone(tz) if tz else _LATE.astimezone(timezone(timedelta(hours=1))).replace(tzinfo=None)
+
+
+class _LocalDay(date):
+    @classmethod
+    def today(cls):
+        return date(2026, 12, 12)
+
+
+class TestOneClock:
+    def _at_half_past_midnight(self, monkeypatch, call):
+        with monkeypatch.context() as m:
+            m.setattr(datetime_module, "datetime", _LateClock)
+            m.setattr(datetime_module, "date", _LocalDay)
+            return call()
+
+    def test_the_memory_counts_utc_days_when_it_reads_as_when_it_writes(self, memory, monkeypatch):
+        key = main._hand_key({"title": TWO_SITES[0], "company": TWO_SITES[1]})
+        # Listed 60 UTC days before 11 December: still inside the window on that UTC day.
+        memory[LISTED] = json.dumps({"hand_key": key, "url_hash": "u0", "places": ["bonn"],
+                                     "listed_at": "2026-10-12T21:00:00+00:00"}) + "\n"
+        listed = self._at_half_past_midnight(monkeypatch, main._by_hand_listed)
+        assert listed["keys"] == {key: [(frozenset({"bonn"}), "2026-10-12")]}
+        assert _ids(main._by_hand_once([_hand("b1", *TWO_SITES)], listed)) == []
+        assert _why("b1") == ["listed by hand on 2026-10-12"]
+        # The writer keeps that line on the same clock, and stamps the UTC day.
+        self._at_half_past_midnight(monkeypatch, lambda: main._by_hand_listed_save([_hand("k1", *TWO_SITES,
+                                                                                           location="Köln")]))
+        lines = [json.loads(line) for line in memory[LISTED].splitlines()]
+        assert [r["listed_at"] for r in lines] == ["2026-10-12T21:00:00+00:00", "2026-12-11T23:30:00+00:00"]
+
+    def test_a_line_older_than_the_window_goes_from_both(self, memory, monkeypatch):
+        memory[LISTED] = json.dumps({"hand_key": "k::x", "url_hash": "u0", "places": [],
+                                     "listed_at": "2026-10-11T23:59:59+00:00"}) + "\n"
+        assert self._at_half_past_midnight(monkeypatch, main._by_hand_listed) == {"keys": {}, "urls": {}}
+        self._at_half_past_midnight(monkeypatch, lambda: main._by_hand_listed_save([_hand("k1", *TWO_SITES)]))
+        assert [json.loads(line)["hand_key"] for line in memory[LISTED].splitlines()] == [
+            main._hand_key({"title": TWO_SITES[0], "company": TWO_SITES[1]})]
 
 
 # -- 3. a town named after "bei" ----------------------------------------------------------------------

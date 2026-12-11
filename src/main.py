@@ -3327,7 +3327,7 @@ def _text_retry_stats(state: dict) -> dict:
 # (_hand_employer) and cuts only bracket groups that hold a digit; the file keeps the towns
 # of each row (_hand_places), and a row of the same key is left out only when the towns
 # overlap or one side names none, as the emailed memory decides (_site_verdict). The same
-# link is the same role wherever it is.
+# link is the same role wherever it is. The memory reads and writes by one clock, UTC.
 # Nothing is asked of any site for this. JOBHUNTER_BY_HAND_MEMORY=off lists by hand as before.
 _BY_HAND_LISTED_FILE = "by_hand_listed.jsonl"
 _BY_HAND_LISTED_DAYS = 60
@@ -3463,9 +3463,18 @@ def _hand_same_site(earlier: frozenset, here: frozenset) -> bool:
     return not earlier or not here or bool(earlier & here)
 
 
+def _by_hand_now():
+    """The one clock of the memory (2026-12-11, follow-up): UTC, for the day a role
+    is listed and for the days that count. The reader took the local day and the
+    writer the UTC one, so on a machine in Germany between midnight and 01:00 the
+    two disagreed about a listing at the edge of the window."""
+    from datetime import datetime, timezone
+    return datetime.now(timezone.utc)
+
+
 def _by_hand_listed() -> dict:
-    """The roles listed by hand in the last _BY_HAND_LISTED_DAYS days, read
-    beside the emailed memory (node_filter): {"keys": {hand key: [(towns,
+    """The roles listed by hand in the last _BY_HAND_LISTED_DAYS days (UTC days),
+    read beside the emailed memory (node_filter): {"keys": {hand key: [(towns,
     day)]}, "urls": {link hash: day}}, every listing of a key with the towns of
     its row (2026-12-11, follow-up) and the first day each link was listed. A line
     written before the follow-up names no town and holds the key of the employer's
@@ -3473,7 +3482,7 @@ def _by_hand_listed() -> dict:
     employer give now, wherever the new row is. A file that cannot be read gives
     none and the run says so: a role may then be listed by hand again, which costs
     less than a run that stops."""
-    from datetime import date, timedelta
+    from datetime import timedelta
     out: dict = {"keys": {}, "urls": {}}
     try:
         raw = storage.read_text(str(_by_hand_listed_file()))
@@ -3481,7 +3490,7 @@ def _by_hand_listed() -> dict:
         print(f"[By hand] {_BY_HAND_LISTED_FILE} could not be read ({type(e).__name__}): a role listed by hand "
               "before may be listed again in this run")
         return out
-    oldest = (date.today() - timedelta(days=_BY_HAND_LISTED_DAYS)).isoformat()
+    oldest = (_by_hand_now().date() - timedelta(days=_BY_HAND_LISTED_DAYS)).isoformat()
     roles = 0
     for line in (raw or "").splitlines():
         try:
@@ -3557,16 +3566,16 @@ def _by_hand_once(by_hand: list[dict], listed: dict) -> list[dict]:
 def _by_hand_listed_save(rows: list[dict]) -> None:
     """Remember the roles a delivered email listed by hand (node_persist,
     2026-12-11): hand key, link hash, the towns of the row (since the follow-up of
-    2026-12-11, _hand_places), title, company, host, the row's note and when. The
-    file keeps the last _BY_HAND_LISTED_DAYS days. One that cannot be read is not
-    written over: the roles of this email are then not remembered, and the log
-    says so."""
+    2026-12-11, _hand_places), title, company, host, the row's note and when (UTC,
+    _by_hand_now). The file keeps the last _BY_HAND_LISTED_DAYS days. One that
+    cannot be read is not written over: the roles of this email are then not
+    remembered, and the log says so."""
     rows = [j for j in rows or [] if isinstance(j, dict)]
     if not rows:
         return
     import urllib.parse
-    from datetime import datetime, timedelta, timezone
-    now = datetime.now(timezone.utc)
+    from datetime import timedelta
+    now = _by_hand_now()
     path = str(_by_hand_listed_file())
     try:
         raw = storage.read_text(path) or ""
@@ -3574,7 +3583,7 @@ def _by_hand_listed_save(rows: list[dict]) -> None:
         print(f"  [By hand] {_BY_HAND_LISTED_FILE} could not be read ({type(e).__name__}): the {len(rows)} roles "
               "of this email are not remembered")
         return
-    oldest = (now - timedelta(days=_BY_HAND_LISTED_DAYS)).date().isoformat()
+    oldest = (now.date() - timedelta(days=_BY_HAND_LISTED_DAYS)).isoformat()      # as _by_hand_listed reads it
     kept = []
     for line in raw.splitlines():
         try:
