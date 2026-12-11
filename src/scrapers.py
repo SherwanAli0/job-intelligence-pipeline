@@ -2290,6 +2290,12 @@ def scrape_arbeitsagentur() -> list[dict]:
 # -- 8. Workday API (used by BMW, Siemens, Bosch, Telekom, SAP, etc.) ----------
 
 # Companies using Workday - format: (tenant, site, display_name)
+# 2026-12-11: the source below asks wd3 first, then wd5 and wd1, and a refusal
+# (429, 403, 451 or 503) from the first host it asks leaves the employer alone
+# for the run: an employer that lives on wd5 or wd1 is not read in a run in
+# which wd3 refuses it. The three below live on wd3 (their saved job links).
+# Before adding one that lives on wd5 or wd1, read its first log lines: "answers:
+# 403 x1 on <tenant>.wd3; left alone for the run" means it was not read at all.
 WORKDAY_TENANTS = [
     # -- Bonn commute belt (2026-08-15 regional sweep, verified live) ---------
     # Koblenz is 32-47 min from Bonn Hbf, and these two are the densest
@@ -2326,9 +2332,17 @@ WORKDAY_KEYWORDS = [
 # other keyword and no other data centre, and goes to the later text fetch
 # (_wd_refuse), which then asks none of its pages. Any other answer (404, 400,
 # 422, ...) moves on to the next data centre while none has answered 200, and
-# with none left the employer ends; a 500, 502 or 504 ends only that keyword. An
-# employer one of whose hosts asked the Workday reader for a longer wait in this
-# run is not asked at all (_wd_asked_to_wait), as in both passes of the reader.
+# with none left the employer ends. A 500, 502 or 504 moves on to the next data
+# centre for that keyword as well while none has answered 200 (second check of
+# 2026-12-11: it ended the keyword, so an employer on wd5 or wd1 whose wd3
+# answered a server error got no job at all), but it says nothing about where
+# the board is: its data centre is asked again for the next keyword, and a 200
+# right behind it decides the data centre only when it brings postings (what a
+# data centre that is not the employer's answers was never seen). Once one has
+# answered 200, a server error ends only that keyword. For the same answers the
+# source never asks more than the code of 10 December did. An employer one of
+# whose hosts asked the Workday reader for a longer wait in this run is not
+# asked at all (_wd_asked_to_wait), as in both passes of the reader.
 # What each employer answered is counted per host and status, said in its log
 # line and kept in WORKDAY_LEGACY_REPORT. JOBHUNTER_WORKDAY_LEGACY_REFUSALS=off
 # asks as before; with JOBHUNTER_REFUSALS_LEFT_ALONE=off a refusal counts as any
@@ -2404,6 +2418,7 @@ def _wd_legacy_tenant(tenant: str, site: str, company_name: str) -> list[dict]:
     found = ""                               # the data centre that answered 200
     gone: set = set()                        # data centres whose answer said the board is not there
     for keyword in WORKDAY_KEYWORDS:
+        erred = False                        # a server error moved this keyword on (2026-12-11)
         for dc in ((found,) if found else tuple(d for d in _WD_LEGACY_DCS if d not in gone)):
             payload = {"appliedFacets": {}, "limit": 20, "offset": 0, "searchText": keyword}
             try:
@@ -2415,18 +2430,23 @@ def _wd_legacy_tenant(tenant: str, site: str, company_name: str) -> list[dict]:
             status = r.status_code
             count(dc, status)
             if status == 200:
-                found = dc
+                before = len(results)
                 try:
                     _wd_legacy_postings(r.json(), tenant, site, company_name, dc, results)
                 except Exception:
                     pass
+                if not erred or len(results) > before:
+                    found = dc               # behind a server error only with postings (see above)
                 break
             if left_alone and status in _WD_LEGACY_REFUSED:
                 _wd_refuse(hosts[dc])        # the later text fetch asks none of its pages
                 note["end"] = "refused"
                 return results
-            if found or status in _WD_LEGACY_KEYWORD_ONLY:
+            if found:
                 break                        # ends only this keyword
+            if status in _WD_LEGACY_KEYWORD_ONLY:
+                erred = True                 # the next data centre; this one is asked again for the next keyword
+                continue
             gone.add(dc)                     # not here: the next data centre
         if not found and len(gone) == len(_WD_LEGACY_DCS):
             note["end"] = "no data centre"
