@@ -5682,6 +5682,32 @@ def linkedin_handover_on() -> bool:
     return os.environ.get("JOBHUNTER_LINKEDIN_HANDOVER", "on").strip().lower() != "off"
 
 
+# -- The full lists, read only when due (2026-12-11) -----------------------------
+# With the runs back to back (about 50 minutes apart on 10 to 11 December), every
+# read of the two NRW lists asked for three hours (the hours since the last read
+# rounded up, plus sweep.SLACK_HOURS), so two thirds of each list read repeated
+# the read before. In the 12 runs the lists took 91 answered search pages and
+# found 3 cards no other search found (0.03 a page); the keyword searches took 93
+# pages and found 306 (3.29 a page), and only one keyword search got a turn in a
+# run. A list is now asked only when its last read (its sweep "covered" or
+# "from" mark) is at least JOBHUNTER_LINKEDIN_LIST_GAP_MIN minutes old, 100 by
+# default. A list never read before, a catch-up run, and a list with hours owed
+# or given up are asked as before. A list that is not due keeps its marks and
+# owes nothing: its next read asks for the hours since its last read plus the
+# same two hours of slack (about four), so the lists still cover every hour. The
+# order is unchanged (_li_order): the requests the lists do not use go to the
+# hours given up before and then to the keyword searches, the ones going on
+# first. The five usual runs are at least 3.5 hours apart, so then the lists are
+# always due. JOBHUNTER_LINKEDIN_LIST_GAP_MIN=0 asks the lists in every read, as
+# before.
+_LI_LIST_GAP_MIN = 100
+
+
+def _li_list_gap_min() -> float:
+    gap = _seconds_setting("JOBHUNTER_LINKEDIN_LIST_GAP_MIN", _LI_LIST_GAP_MIN)
+    return gap if gap < float("inf") else float(_LI_LIST_GAP_MIN)
+
+
 def linkedin_lane_on() -> bool:
     """The paced lane reads LinkedIn, unless JOBHUNTER_LINKEDIN_LANE=legacy asks
     for the two lanes it replaced (python-jobspy and the guest lane)."""
@@ -6038,6 +6064,8 @@ def scrape_linkedin(with_inbox: bool = True) -> list[dict]:
     stamp = now.isoformat(timespec="seconds")
     owed: dict[str, list] = {}                  # list key -> its stretches given up, as kept
     given_up: dict[str, int] = {}               # list -> hours given up in this read
+    gap = _li_list_gap_min() if keep else 0.0   # a list is due this many minutes after its last read (2026-12-11)
+    not_due: dict[str, int] = {}                # list key -> minutes since its last read, when not due
     for s in plan:
         going_on = None
         if catchup:
@@ -6048,6 +6076,12 @@ def scrape_linkedin(with_inbox: bool = True) -> list[dict]:
             cap = max(base, _LI_POOL_HOURS)
             if keep:
                 hours = _li_list_window(s, base, cap, now, owed, given_up)
+                # Not due (2026-12-11): read less than `gap` minutes ago, and
+                # nothing owed or given up, now or before.
+                last = (sweep.resume_from(s["key"])
+                        if gap and not owed.get(s["key"]) and s["key"].split("|", 1)[1] not in given_up else None)
+                if last is not None and 0 <= (now - last).total_seconds() < gap * 60:
+                    not_due[s["key"]] = round((now - last).total_seconds() / 60)
             else:
                 hours = min(sweep.window_hours(s["key"], base), cap)
         else:
@@ -6075,6 +6109,15 @@ def scrape_linkedin(with_inbox: bool = True) -> list[dict]:
                 unread = min(unread, max(0.0, round((now - looked).total_seconds() / 3600, 2)))
         s.update(hours=int(hours), unread=unread, offset=0, ids=set(), errors=0, status="",
                  continued=bool(going_on))
+    if not_due:
+        # Out of this read's plan (2026-12-11): not asked, not recorded, its
+        # marks stay as they are, and it owes nothing.
+        plan = [s for s in plan if s["key"] not in not_due]
+        for key in not_due:
+            owed.pop(key, None)
+        print("  [LinkedIn] lists not due: " + ", ".join(
+            f"{key.split('|', 1)[1]} last read {minutes} min ago" for key, minutes in not_due.items())
+            + f" (a list is asked again {gap:g} min after its last read)")
     again = [a for a in (_li_again_plan(s, owed.get(s["key"]) or [], now, max(base, _LI_POOL_HOURS))
                          for s in plan if keep and s["pool"]) if a]
 
@@ -6464,6 +6507,10 @@ def scrape_linkedin(with_inbox: bool = True) -> list[dict]:
         # waited out (0 after an answer), so that the text fetch's next refusal
         # is the lane's next step.
         LINKEDIN_REPORT["ladder_end"] = streak
+    if gap:
+        # The lists left out of this read, not due yet (2026-12-11).
+        LINKEDIN_REPORT.update(lists_skipped=len(not_due), lists_not_due_min={
+            key.split("|", 1)[1]: minutes for key, minutes in not_due.items()})
 
     why = ", ".join(f"{_LI_WHY.get(reason, reason)}: {n}" for reason, n in reasons.most_common())
     print(f"  [LinkedIn] {len(plan)} searches: {len(plan) - len(cut)} read as far as planned"
@@ -6488,9 +6535,10 @@ def scrape_linkedin(with_inbox: bool = True) -> list[dict]:
         if given_up:
             print("  [LinkedIn] full lists gave up hours in this read, kept to be read again: " + "; ".join(
                 f"{name} {hours} h" for name, hours in given_up.items()))
-    print("  [LinkedIn] full lists: " + "; ".join(
-        f"{name} {p['read']} in {p['hours']}h ({p['status']})"
-        for name, p in LINKEDIN_REPORT["pools"].items()))
+    if LINKEDIN_REPORT["pools"] or not not_due:          # none read: the "not due" line says why
+        print("  [LinkedIn] full lists: " + "; ".join(
+            f"{name} {p['read']} in {p['hours']}h ({p['status']})"
+            for name, p in LINKEDIN_REPORT["pools"].items()))
     print(f"  [LinkedIn] {counts['cards']} cards read, {len(results) - len(waiting)} postings kept "
           f"({counts['pool_other']} from the full lists left out, no tech work in the title), "
           f"{counts['known']} already seen; descriptions: {tally[0]}/{tally[1]} fetched, "
