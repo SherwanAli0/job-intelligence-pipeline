@@ -24,6 +24,7 @@ from pathlib import Path
 import requests
 
 BANK_FILE = Path("answers.json")  # gitignored - persisted via Actions cache, never committed
+# Sent only with JOBHUNTER_GUARD_ALL_REQUESTS=off; otherwise the scrapers' user agent (2026-12-11).
 HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/126"}
 MAX_KIT_JOBS = 12  # only build kits for the top digest jobs (bounded cost)
 
@@ -122,6 +123,26 @@ def save_bank(bank: dict) -> None:
     storage.write_text(str(BANK_FILE), json.dumps(bank, indent=2, ensure_ascii=False))
 
 
+# -- Questions through the robots guard (2026-12-11) ---------------------------
+# The question request skipped the scrapers' robots guard and sent its own
+# user agent. It now goes through scrapers._guarded_get with the scrapers'
+# user agent: boards-api.greenhouse.io is a documented API and stays exempt
+# there, so its answers do not change, and the guard takes over if the exempt
+# list ever changes. The API host is not asked when it refused in this run
+# (scrapers.refused_hosts, or the liveness check just before: liveness.
+# LAST_LEFT_ALONE), nor after it refused a question request of this kit (429,
+# 451 or 503, as the scrapers count them): the remaining jobs go without a
+# kit, and one log line says so. JOBHUNTER_GUARD_ALL_REQUESTS=off (or 0) asks
+# with requests.get as before.
+_GH_API_HOST = "boards-api.greenhouse.io"
+_REFUSALS = (429, 451, 503)
+_KIT_REFUSED: set = set()            # API hosts left alone for the rest of this kit
+
+
+def _guard_all_requests() -> bool:
+    return os.environ.get("JOBHUNTER_GUARD_ALL_REQUESTS", "on").strip().lower() not in ("off", "0")
+
+
 def _greenhouse_questions(url: str) -> list[str]:
     """Return the substantive (non-boilerplate) custom question labels, or []."""
     m = _GH_URL_RE.search(url or "")
@@ -129,10 +150,28 @@ def _greenhouse_questions(url: str) -> list[str]:
         return []
     board, jid = m.group(1), m.group(2)
     try:
-        r = requests.get(
-            f"https://boards-api.greenhouse.io/v1/boards/{board}/jobs/{jid}",
-            params={"questions": "true"}, headers=HEADERS, timeout=12,
-        )
+        if _guard_all_requests():
+            import liveness
+            import scrapers
+            if _GH_API_HOST in _KIT_REFUSED:
+                return []
+            if _GH_API_HOST in scrapers.refused_hosts() or _GH_API_HOST in liveness.LAST_LEFT_ALONE:
+                _KIT_REFUSED.add(_GH_API_HOST)
+                print(f"  [AppKit] {_GH_API_HOST} refused in this run: no questions asked")
+                return []
+            r = scrapers._guarded_get(
+                f"https://{_GH_API_HOST}/v1/boards/{board}/jobs/{jid}",
+                params={"questions": "true"}, headers=scrapers.HEADERS, timeout=12,
+            )
+            if r.status_code in _REFUSALS:
+                _KIT_REFUSED.add(_GH_API_HOST)
+                print(f"  [AppKit] {_GH_API_HOST} answered {r.status_code}: "
+                      "no more questions asked in this run")
+        else:
+            r = requests.get(
+                f"https://boards-api.greenhouse.io/v1/boards/{board}/jobs/{jid}",
+                params={"questions": "true"}, headers=HEADERS, timeout=12,
+            )
         if r.status_code != 200:
             return []
         out = []
@@ -228,6 +267,7 @@ def enrich_with_kits(jobs: list[dict], persist: bool = True) -> None:
     bank = load_bank()
     # Collect questions per job + the set of unknowns to draft.
     per_job, unknown = {}, {}
+    _KIT_REFUSED.clear()                # a new kit: no API host has refused it yet (2026-12-11)
     for j in targets:
         qs = _greenhouse_questions(j["url"])
         if not qs:
