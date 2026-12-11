@@ -995,6 +995,11 @@ def _text_fetch_waiting(need: list[dict]) -> list[dict]:
         step of the lane's waits."""
         owed = LINKEDIN_REPORT.get("wait_owed")
         owed = owed if isinstance(owed, dict) else {}
+        # The wait still owed counts from now, when LinkedIn's entry is made, not
+        # from this fetch's start (2026-12-11, after the check of that day): an
+        # entry made late, when a board row goes on to its apply link on LinkedIn,
+        # had LinkedIn asked before the lane's wait was over.
+        now = clock.now()
         try:
             # on the lane's clock: time.monotonic, as the lane kept it
             left_s = max(0.0, float(owed["until_mono"]) - _li_clock()) if owed else 0.0
@@ -1003,20 +1008,21 @@ def _text_fetch_waiting(need: list[dict]) -> list[dict]:
         step = owed.get("ladder") if owed else LINKEDIN_REPORT.get("ladder_end")
         if not isinstance(step, int) or isinstance(step, bool) or step < 0:
             step = 0
-        report["linkedin_owed_s"] = round(min(left_s, 86400.0))
+        # what was still owed when this fetch began, as its first ask is counted
+        report["linkedin_owed_s"] = round(min(left_s + (now - begun) if left_s else 0.0, 86400.0))
         report["linkedin_first_ask_s"] = None
         if owed.get("gave_up"):
             h["lane_left"] = True
             leave(h, f"LinkedIn refused the lane after {_LI_GIVE_UP_AFTER} waits without an answer in this run")
             return
-        until = begun + left_s
+        until = now + left_s
         if until > deadline:
             h["lane_left"] = True
             leave(h, "the wait LinkedIn was owed ends after the text fetch's time")
             return
         h["carried"] = h["refusals"] = min(step, _TEXT_LEFT_AFTER - 1)
         h["until"] = until
-        h["next"] = max(until, begun + pace[0])
+        h["next"] = max(until, now + pace[0])
 
     def onward(item: dict) -> None:
         """On from the page just ended to the employer's own page, but only where
