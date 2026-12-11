@@ -945,7 +945,8 @@ def _text_fetch_waiting(need: list[dict]) -> list[dict]:
     the description of each row that gets a text and marks each row
     `_text_unasked` when no request for it was answered other than with a
     refusal (main._body_retry_update then keeps its count). Returns the rows
-    that got a text."""
+    that got a text. Since 2026-12-11 LinkedIn first waits out what the lane
+    still owed it (linkedin_handover_on)."""
     from collections import deque
     from concurrent.futures import FIRST_COMPLETED
     from concurrent.futures import wait as _wait_for
@@ -961,6 +962,7 @@ def _text_fetch_waiting(need: list[dict]) -> list[dict]:
     report = {"pages": len(need), "waits": 0, "waited_s": 0, "left_alone": {}, "time_left": 0,
               "linkedin_pace": round(pace[0], 1)}
     TEXT_FETCH_REPORT.clear()
+    handover = linkedin_handover_on()    # the wait the LinkedIn lane still owed (2026-12-11)
 
     def host_of(url: str) -> dict:
         name = _url_host(url)
@@ -976,9 +978,45 @@ def _text_fetch_waiting(need: list[dict]) -> list[dict]:
                               "started": float("-inf")}
             if _wd_refused_run(name):
                 h["left"] = report["left_alone"][name] = "it refused the Workday reader in this run"
+            elif li and handover:
+                take_over(h)
         else:
             h["names"].add(name)
+            if h.get("lane_left"):
+                with _BODY_LOCK:
+                    _TEXT_REFUSED.add(name)          # every LinkedIn name, as when it is left alone later
         return h
+
+    def take_over(h: dict) -> None:
+        """LinkedIn's entry takes over what the lane left (2026-12-11): a lane
+        that gave up leaves LinkedIn alone; the wait it still owed is waited out
+        before the first LinkedIn page (or LinkedIn is left alone when that wait
+        ends after this fetch's time), and LinkedIn's next refusal is the next
+        step of the lane's waits."""
+        owed = LINKEDIN_REPORT.get("wait_owed")
+        owed = owed if isinstance(owed, dict) else {}
+        try:
+            # on the lane's clock: time.monotonic, as the lane kept it
+            left_s = max(0.0, float(owed["until_mono"]) - _li_clock()) if owed else 0.0
+        except (KeyError, TypeError, ValueError):
+            left_s = 0.0
+        step = owed.get("ladder") if owed else LINKEDIN_REPORT.get("ladder_end")
+        if not isinstance(step, int) or isinstance(step, bool) or step < 0:
+            step = 0
+        report["linkedin_owed_s"] = round(min(left_s, 86400.0))
+        report["linkedin_first_ask_s"] = None
+        if owed.get("gave_up"):
+            h["lane_left"] = True
+            leave(h, f"LinkedIn refused the lane after {_LI_GIVE_UP_AFTER} waits without an answer in this run")
+            return
+        until = begun + left_s
+        if until > deadline:
+            h["lane_left"] = True
+            leave(h, "the wait LinkedIn was owed ends after the text fetch's time")
+            return
+        h["carried"] = h["refusals"] = min(step, _TEXT_LEFT_AFTER - 1)
+        h["until"] = until
+        h["next"] = max(until, begun + pace[0])
 
     def onward(item: dict) -> None:
         """On from the page just ended to the employer's own page, but only where
@@ -1024,7 +1062,9 @@ def _text_fetch_waiting(need: list[dict]) -> list[dict]:
         if h["li"]:
             pace[0], clean[0] = min(pace[0] * _LI_SLOWER, max(_LI_PACE, _LI_PACE_MAX)), 0
         if h["refusals"] >= _TEXT_LEFT_AFTER:
-            leave(h, f"it refused {h['refusals']} times")
+            carried = h.get("carried") or 0          # refusals taken over from the LinkedIn lane (2026-12-11)
+            leave(h, f"it refused {h['refusals']} times"
+                  + (f", {carried} of them in the LinkedIn lane" if carried else ""))
             return
         # A host that asks for a longer wait than this run gives (2026-12-10):
         # asked again after 240 s it would be asked before it said it may be.
@@ -1062,6 +1102,8 @@ def _text_fetch_waiting(need: list[dict]) -> list[dict]:
         left = _text_most(url) - item["made"][url]
         if h["li"]:
             h["next"] = float("inf")                  # one LinkedIn page at a time
+            if "linkedin_first_ask_s" in report and report["linkedin_first_ask_s"] is None:
+                report["linkedin_first_ask_s"] = round(now - begun, 1)    # 2026-12-11
         if h["li"] or item["calls"][url] > 1:
             left = min(left, 1)                       # every LinkedIn request at the pace; a second ask one request
         return item, url, (left, item["calls"][url] > 1), h["epoch"]
@@ -1198,6 +1240,14 @@ def _text_fetch_waiting(need: list[dict]) -> list[dict]:
               + (", ".join(f"{name} ({why})" for name, why in report["left_alone"].items()) or "none")
               + (f"; {report['time_left']} pages not asked in the text fetch's {limit:.0f}s"
                  if report["time_left"] else ""))
+    li = hosts.get("linkedin.com")
+    if li is not None and (report.get("linkedin_owed_s") or li.get("carried")):
+        # What the text fetch took over from the LinkedIn lane (2026-12-11).
+        first = report.get("linkedin_first_ask_s")
+        print(f"  [Body fetch] LinkedIn: {report.get('linkedin_owed_s') or 0}s of the lane's wait were still to run"
+              + (f", {li['carried']} refusals in a row taken over" if li.get("carried") else "")
+              + "; " + (f"its first page was asked {first:.0f}s after the text fetch began" if first is not None
+                        else "none of its pages was asked"))
     return got
 
 
@@ -5496,6 +5546,28 @@ TITLE_IS_TECH = None
 LINKEDIN_REPORT: dict = {}
 
 
+# -- The wait the lane still owes LinkedIn, taken over by the text fetch (2026-12-11) --
+# In 10 of the 12 runs of 10 to 11 December the lane ended on a refusal whose next
+# wait (60, 120 or 240 s) no longer fitted its time. That refusal went unlogged and
+# nothing kept when LinkedIn might be asked again, so the later text fetch began
+# LinkedIn afresh, after only the lane's pace: in all ten runs LinkedIn refused it
+# again 25 to 105 s after the lane had ended. Now the lane keeps, at such an end,
+# what it still owes LinkedIn (LINKEDIN_REPORT["wait_owed"]: the wait, when it ends,
+# the step of the waits it was on, and whether the lane gave up after four waits
+# without an answer) and says in the log when LinkedIn may be asked again; it asks no
+# job page in that wait either. The text fetch (_text_fetch_waiting) then asks
+# LinkedIn nothing before that wait has passed, carries on with the lane's steps (a
+# lane that ended on its second wait has the text fetch's first refusal wait 240 s,
+# not 60, and the fourth refusal in the run leaves LinkedIn alone), and leaves
+# LinkedIn alone for the run when the lane gave up or when the wait ends after the
+# text fetch's own time. A lane that ended owing nothing keeps the step it ended on
+# (LINKEDIN_REPORT["ladder_end"], 0 after an answer) and the text fetch starts at the
+# lane's pace, as before. JOBHUNTER_LINKEDIN_HANDOVER=off takes over only the lane's
+# pace, as before.
+def linkedin_handover_on() -> bool:
+    return os.environ.get("JOBHUNTER_LINKEDIN_HANDOVER", "on").strip().lower() != "off"
+
+
 def linkedin_lane_on() -> bool:
     """The paced lane reads LinkedIn, unless JOBHUNTER_LINKEDIN_LANE=legacy asks
     for the two lanes it replaced (python-jobspy and the guest lane)."""
@@ -5911,6 +5983,29 @@ def scrape_linkedin(with_inbox: bool = True) -> list[dict]:
     # pause still to come after the page just read (2026-12-04).
     slept, paged, pending = [0.0, 0.0], [0, 0.0], [0.0]
     silent = [0]                         # refusals since LinkedIn last answered anything
+    handover = linkedin_handover_on()    # what the lane still owes LinkedIn at its end (2026-12-11)
+
+    def owe(what: str, wait: int, step: int, gave_up: bool) -> None:
+        """The lane ends on a refusal (2026-12-11, see above): its wait no longer
+        fits the lane's time, or LinkedIn refused after four waits without an
+        answer. What LinkedIn is still owed is kept for the later text fetch,
+        and the log says when LinkedIn may be asked again."""
+        if not handover:
+            return
+        from datetime import datetime, timezone
+        at = datetime.now(timezone.utc)
+        until = at + timedelta(seconds=wait)
+        LINKEDIN_REPORT["wait_owed"] = {
+            "wait_s": wait, "ladder": step, "gave_up": bool(gave_up),
+            # on the lane's clock (time.monotonic outside the tests), for the text fetch
+            "until_mono": _li_clock() + wait,
+            "at": at.isoformat(timespec="seconds"), "until": until.isoformat(timespec="seconds")}
+        if gave_up:
+            print(f"  [LinkedIn] {what} after {_LI_GIVE_UP_AFTER} waits without an answer: "
+                  "LinkedIn is asked nothing more in this run")
+        else:
+            print(f"  [LinkedIn] {what}: the {wait}s wait no longer fits the lane's time; "
+                  f"LinkedIn is not asked again before {until:%H:%M:%S} UTC")
 
     def page_text(j: dict, owner: dict) -> bool:
         """The job page of one new card, asked like a search page (2026-12-04):
@@ -5962,6 +6057,7 @@ def scrape_linkedin(with_inbox: bool = True) -> list[dict]:
                 # shorten the next one (only an answered search page does)
                 wait = _LI_WAITS[min(streak, len(_LI_WAITS) - 1)]
                 if silent[0] >= _LI_GIVE_UP_AFTER or _li_clock() - started + wait > _LI_SECONDS:
+                    owe("job page refused", wait, streak + 1, silent[0] >= _LI_GIVE_UP_AFTER)
                     halt = "refused"
                     return False
                 streak += 1
@@ -5988,7 +6084,11 @@ def scrape_linkedin(with_inbox: bool = True) -> list[dict]:
             return True
         unseen = [j for j in batch if j["id"] not in KNOWN_JOB_IDS]
         counts["known"] += len(batch) - len(unseen)
-        going = True
+        # Once the lane has ended on a refusal it owes LinkedIn that wait
+        # (2026-12-11): the cards still without a text are handed over without
+        # one, and the later text fetch asks their pages after the wait.
+        owing = handover and halt == "refused"
+        going = not owing
         for j in unseen:
             if on:
                 if going:
@@ -5999,7 +6099,7 @@ def scrape_linkedin(with_inbox: bool = True) -> list[dict]:
             # The lane's time counts the texts too: past it they are left for
             # the email run's own fetch (main._fill_missing_bodies), which asks
             # only for the postings that passed the checks before it.
-            if _li_clock() - started > _LI_SECONDS:
+            if owing or _li_clock() - started > _LI_SECONDS:
                 counts["texts_left"] += 1
                 continue
             _enrich_jobspy_descriptions([j], quiet=True, stats=tally,
@@ -6029,6 +6129,8 @@ def scrape_linkedin(with_inbox: bool = True) -> list[dict]:
             refusals += 1
             part["refused"] += 1
             if streak >= _LI_GIVE_UP_AFTER or _li_clock() - started + wait > _LI_SECONDS:
+                owe(f"refused at request {counts['requests']} ('{s['words']}')", wait, streak + 1,
+                    streak >= _LI_GIVE_UP_AFTER)
                 halt = "refused"         # LinkedIn lets nothing through in this run
                 break
             streak += 1
@@ -6243,6 +6345,11 @@ def scrape_linkedin(with_inbox: bool = True) -> list[dict]:
         "texts": {k: texts[k] for k in ("asked", "refused", "failed", "waited_s")} if on else {},
         "owed": said, "only_here": only_here, "unread_h": unread_h,
     })
+    if handover and "wait_owed" not in LINKEDIN_REPORT:
+        # Nothing owed (2026-12-11): the refusals in a row the lane ended on, each
+        # waited out (0 after an answer), so that the text fetch's next refusal
+        # is the lane's next step.
+        LINKEDIN_REPORT["ladder_end"] = streak
 
     why = ", ".join(f"{_LI_WHY.get(reason, reason)}: {n}" for reason, n in reasons.most_common())
     print(f"  [LinkedIn] {len(plan)} searches: {len(plan) - len(cut)} read as far as planned"
