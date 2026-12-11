@@ -995,6 +995,11 @@ def _text_fetch_waiting(need: list[dict]) -> list[dict]:
         step of the lane's waits."""
         owed = LINKEDIN_REPORT.get("wait_owed")
         owed = owed if isinstance(owed, dict) else {}
+        # The wait still owed counts from now, when LinkedIn's entry is made, not
+        # from this fetch's start (2026-12-11, after the check of that day): an
+        # entry made late, when a board row goes on to its apply link on LinkedIn,
+        # had LinkedIn asked before the lane's wait was over.
+        now = clock.now()
         try:
             # on the lane's clock: time.monotonic, as the lane kept it
             left_s = max(0.0, float(owed["until_mono"]) - _li_clock()) if owed else 0.0
@@ -1003,20 +1008,21 @@ def _text_fetch_waiting(need: list[dict]) -> list[dict]:
         step = owed.get("ladder") if owed else LINKEDIN_REPORT.get("ladder_end")
         if not isinstance(step, int) or isinstance(step, bool) or step < 0:
             step = 0
-        report["linkedin_owed_s"] = round(min(left_s, 86400.0))
+        # what was still owed when this fetch began, as its first ask is counted
+        report["linkedin_owed_s"] = round(min(left_s + (now - begun) if left_s else 0.0, 86400.0))
         report["linkedin_first_ask_s"] = None
         if owed.get("gave_up"):
             h["lane_left"] = True
             leave(h, f"LinkedIn refused the lane after {_LI_GIVE_UP_AFTER} waits without an answer in this run")
             return
-        until = begun + left_s
+        until = now + left_s
         if until > deadline:
             h["lane_left"] = True
             leave(h, "the wait LinkedIn was owed ends after the text fetch's time")
             return
         h["carried"] = h["refusals"] = min(step, _TEXT_LEFT_AFTER - 1)
         h["until"] = until
-        h["next"] = max(until, begun + pace[0])
+        h["next"] = max(until, now + pace[0])
 
     def onward(item: dict) -> None:
         """On from the page just ended to the employer's own page, but only where
@@ -5941,24 +5947,25 @@ LINKEDIN_REPORT: dict = {}
 # main drops many rows on their title alone later: of the 269 LinkedIn rows of
 # those runs in the audit, 72 fell to the Full-time title filter and 17 to the
 # Employment-form filter. Now the lane asks no page for a card main drops on its
-# title alone, by main's own checks (the hooks below, set by main.node_scrape and
-# main.read_linkedin_only like TITLE_IS_TECH): a form that is no job here (a
-# thesis, an Ausbildung, a PhD, freelance work), and a title with no student,
-# internship or part-time word and no tech work that names a non-tech role (the
-# Full-time title filter's words) or a lead, head, manager or consultant one.
-# Such a card counts as skipped on title and goes on without text; main drops it
-# under the same filter, and the later text fetch never asks it, as those filters
-# run before it. The Full-time title filter as a whole is not used: "IT-Service-
-# Mitarbeiter (m/w/d)" and "Research assistant with a bachelor's degree" got
-# their student or part-time form from the ad text alone. Without the hooks (a
-# test without main) every page is asked as before. JOBHUNTER_LINKEDIN_TEXT_GATE=off
+# title whatever its ad says, by main's own check (the hook below, set by
+# main.node_scrape and main.read_linkedin_only like TITLE_IS_TECH): a form that is
+# no job here (a thesis, an Ausbildung, a PhD, freelance work), which main's
+# Employment-form filter reads from the title alone. Such a card counts as skipped
+# on title and goes on without text; main drops it under the same filter, and the
+# later text fetch never asks it, as that filter runs before it. The Full-time
+# title filter is not used: it drops a row only as a full-time one, and main takes
+# the form from the ad text too ("IT-Service-Mitarbeiter (m/w/d)" and "Research
+# assistant with a bachelor's degree" got their student or part-time form from it
+# alone). A first version also skipped a title without a student, part-time or
+# tech word that named a non-tech, lead, manager or consultant role. The check of
+# 2026-12-11 found "IT Support (m/w/d)" and "Junior IT Consultant (m/w/d)" among
+# those, which main keeps once their ad says Werkstudent, so such a card was
+# dropped on its title and lost. Kept to titles that say full-time themselves,
+# which no ad text can change, that part would have spared no page of the 921
+# LinkedIn rows of 10 and 11 December, so it is gone. Without the hook (a test
+# without main) every page is asked as before. JOBHUNTER_LINKEDIN_TEXT_GATE=off
 # asks a page for every unseen card, as before.
 TITLE_FORM_OK = None          # title -> does main's Employment-form filter let it through?
-TITLE_FULLTIME_OUT = None     # title -> does main's Full-time title filter drop it without its ad text? (narrow)
-# The words of a lead, head, manager or consultant role (TITLE_FULLTIME_OUT), as
-# whole words: "Projektmanager" or "Halbleiter" is none of them.
-LI_LEAD_TITLE = re.compile(r"\b(?:lead(?:er)?s?|head|manager(?:in)?|consultant|leiter(?:in)?|berater(?:in)?)\b",
-                           re.IGNORECASE)
 
 
 def linkedin_text_gate_on() -> bool:
@@ -5967,13 +5974,12 @@ def linkedin_text_gate_on() -> bool:
 
 def _li_title_skips(title: str) -> bool:
     """Does the lane leave the job page of a card with this title unasked (the
-    text gate, 2026-12-11)? Only on main's word: a hook that fails asks the page."""
+    text gate, 2026-12-11)? Only on main's word, for a title main drops whatever
+    its ad says: a hook that fails asks the page."""
     if not linkedin_text_gate_on():
         return False
     try:
-        if TITLE_FORM_OK is not None and not TITLE_FORM_OK(title):
-            return True
-        return TITLE_FULLTIME_OUT is not None and bool(TITLE_FULLTIME_OUT(title))
+        return TITLE_FORM_OK is not None and not TITLE_FORM_OK(title)
     except Exception:
         return False
 
@@ -6016,12 +6022,16 @@ def linkedin_handover_on() -> bool:
 # order is unchanged (_li_order): the requests the lists do not use go to the
 # hours given up before and then to the keyword searches, the ones going on
 # first. The five usual runs are at least 3.5 hours apart, so then the lists are
-# always due. JOBHUNTER_LINKEDIN_LIST_GAP_MIN=0 asks the lists in every read, as
-# before.
+# always due. JOBHUNTER_LINKEDIN_LIST_GAP_MIN=0 (or off) asks the lists in every
+# read, as before.
 _LI_LIST_GAP_MIN = 100
 
 
 def _li_list_gap_min() -> float:
+    # "off" reads as 0, the lists in every read, as every other switch of this change
+    # goes off with "off" (2026-12-11, after the check of that day: it kept the 100).
+    if os.environ.get("JOBHUNTER_LINKEDIN_LIST_GAP_MIN", "").strip().lower() == "off":
+        return 0.0
     gap = _seconds_setting("JOBHUNTER_LINKEDIN_LIST_GAP_MIN", _LI_LIST_GAP_MIN)
     return gap if gap < float("inf") else float(_LI_LIST_GAP_MIN)
 

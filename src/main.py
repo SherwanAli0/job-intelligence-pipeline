@@ -5385,18 +5385,13 @@ def node_scrape(state: dict) -> dict:
     import sweep as _sweep
     _sweep.begin()
     _scrapers.TITLE_IS_TECH = lambda title: _is_tech_relevant({"title": title, "description": ""})
-    # It asks no job page for a card that node_filter drops on its title alone
-    # (2026-12-11, scrapers' text gate): the Employment-form filter, and a title
-    # with no student, internship or part-time word and no tech work that names
-    # a non-tech role (the Full-time title filter's words) or a lead, head,
-    # manager or consultant one (read_linkedin_only sets the same).
+    # It asks no job page for a card that node_filter drops on its title alone,
+    # whatever its ad says (2026-12-11, scrapers' text gate): the Employment-form
+    # filter (read_linkedin_only sets the same). Since the check of 2026-12-11 no
+    # longer a non-tech, lead, manager or consultant title as well: the Full-time
+    # title filter drops such a row only as a full-time one, and its ad can say
+    # Werkstudent or Teilzeit ("IT Support (m/w/d)").
     _scrapers.TITLE_FORM_OK = lambda title: _is_eligible_form({"title": title, "source": "linkedin"})
-    _scrapers.TITLE_FULLTIME_OUT = lambda title: not (
-        _RE_FORM_TITLE_STUDENT.search(title) or _RE_FORM_TITLE_PART.search(title)
-        or _RE_FULLTIME_TECH_TITLE.search(title)
-        or (_RE_IT_WORD.search(title) and _RE_TRAINEE_PROGRAMME.search(title))
-        or (_RE_DATA_COMPOUND.search(title) and _RE_ANALYST_OR_ENGINEER.search(title))
-    ) and bool(_RE_FULLTIME_NON_TECH_TITLE.search(title) or _scrapers.LI_LEAD_TITLE.search(title))
     _scrapers.LINKEDIN_REPORT.clear()
     # The web search's figures and the sources left out on purpose are this
     # run's alone (2026-12-04, web_search.py, source_cadence.py).
@@ -6463,15 +6458,9 @@ def read_linkedin_only(dry_run: bool = False) -> dict:
                                             if len(r.get("description") or "") >= 400}
     _sweep.begin()
     _scrapers.TITLE_IS_TECH = lambda title: _is_tech_relevant({"title": title, "description": ""})
-    # No job page for a card the next email run drops on its title alone, as
-    # set in node_scrape (2026-12-11, scrapers' text gate).
+    # No job page for a card the next email run drops on its title alone, whatever
+    # its ad says, as set in node_scrape (2026-12-11, scrapers' text gate).
     _scrapers.TITLE_FORM_OK = lambda title: _is_eligible_form({"title": title, "source": "linkedin"})
-    _scrapers.TITLE_FULLTIME_OUT = lambda title: not (
-        _RE_FORM_TITLE_STUDENT.search(title) or _RE_FORM_TITLE_PART.search(title)
-        or _RE_FULLTIME_TECH_TITLE.search(title)
-        or (_RE_IT_WORD.search(title) and _RE_TRAINEE_PROGRAMME.search(title))
-        or (_RE_DATA_COMPOUND.search(title) and _RE_ANALYST_OR_ENGINEER.search(title))
-    ) and bool(_RE_FULLTIME_NON_TECH_TITLE.search(title) or _scrapers.LI_LEAD_TITLE.search(title))
     _scrapers.LINKEDIN_REPORT.clear()
     # The keyword searches ask for the time since LinkedIn was last read, like
     # the second email run of the day, not for a whole day or an internship week.

@@ -252,6 +252,53 @@ class TestTheTextFetchTakesItOver:
         main._fill_missing_bodies([_row("li1", _li(1))])
         assert sites.times() == [3.0]
 
+    # LinkedIn's entry made late (2026-12-11, after the check of that day): no LinkedIn row
+    # waits at the start, and a board row goes on to its apply link on LinkedIn only once its
+    # board has refused once (a 60 s wait) and then given no text. The wait still owed at that
+    # moment counts from that moment, not from the text fetch's start: counted from the start,
+    # LinkedIn was asked at 140 s while the lane's wait ran to 200 s.
+    @staticmethod
+    def _late(monkeypatch):
+        sites = Sites(monkeypatch, {_board(1): [429, "empty"]})
+        # the lane's clock runs on with the text fetch's: the wait ends 200 s after its start
+        monkeypatch.setattr(scrapers, "_li_clock", lambda: 1000.0 + sites.clock.t)
+        monkeypatch.setattr(scrapers, "LINKEDIN_REPORT", {"pace_end": 3.0, "wait_owed": {
+            "wait_s": 240, "ladder": 3, "gave_up": False, "until_mono": 1200.0}})
+        row = _row("b1", _board(1), "Indeed")
+        row["apply_url"] = _li(7)
+        return sites, row
+
+    def test_linkedin_reached_late_through_an_apply_link_waits_out_the_whole_wait(self, monkeypatch, capsys):
+        sites, row = self._late(monkeypatch)
+        assert main._fill_missing_bodies([row]) == []
+        assert sites.asked == [(0.0, _board(1), 429), (60.0, _board(1), "empty"), (200.0, _li(7), 200)]
+        report = scrapers.TEXT_FETCH_REPORT
+        assert report["linkedin_owed_s"] == 200 and report["linkedin_first_ask_s"] == 200.0
+        # counted from the text fetch's start, as its first ask is
+        assert ("[Body fetch] LinkedIn: 200s of the lane's wait were still to run, 3 refusals in a row taken over; "
+                "its first page was asked 200s after the text fetch began") in capsys.readouterr().out
+
+    def test_a_late_entry_whose_wait_ends_after_the_limit_sends_linkedin_nothing(self, monkeypatch):
+        monkeypatch.setenv("JOBHUNTER_TEXT_FETCH_SECONDS", "180")
+        sites, row = self._late(monkeypatch)
+        assert main._fill_missing_bodies([row]) == ["b1"]
+        assert sites.links() == [_board(1), _board(1)]
+        assert scrapers.TEXT_FETCH_REPORT["left_alone"] == {
+            LI: "the wait LinkedIn was owed ends after the text fetch's time"}
+
+    def test_a_late_entry_with_nothing_owed_keeps_the_lanes_pace_from_when_it_is_made(self, monkeypatch):
+        sites, row = self._late(monkeypatch)
+        monkeypatch.setattr(scrapers, "LINKEDIN_REPORT", {"pace_end": 3.0, "ladder_end": 0})
+        main._fill_missing_bodies([row])
+        assert sites.times(LI) == [63.0]
+        assert scrapers.TEXT_FETCH_REPORT["linkedin_owed_s"] == 0
+
+    def test_with_the_switch_off_a_late_entry_is_asked_as_before(self, monkeypatch):
+        monkeypatch.setenv(SWITCH, "off")
+        sites, row = self._late(monkeypatch)
+        main._fill_missing_bodies([row])
+        assert sites.times(LI) == [60.0]                          # as on 10 December
+
     def test_the_log_says_what_was_taken_over(self, monkeypatch, capsys):
         Sites(monkeypatch)
         _owed(monkeypatch, 200)
