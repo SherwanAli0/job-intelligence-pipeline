@@ -3143,6 +3143,10 @@ def _body_retry_rows(seen: dict, jobs: list[dict], report: dict | None = None,
         held = hand and _by_hand_memory_on()
         plain = held and bool(r.get("_hand_held")) and not r.get("_text_note")
         hand_note = str(r.get("_hand_note") or "")
+        # ...and a web-search or Brave row whose page is not the ad its reason and the
+        # text its page gave, which the place checks read (2026-12-11, _with_page_text).
+        page = {k: r[k] for k in ("_page_not_ad", "_page_text")
+                if plain and isinstance(r.get(k), str) and r[k] and _page_check_on()}
         back.append(i)                                # back as its row or as a source's fresh row
         if i in listed:
             for j in listed[i] if hand else ():
@@ -3156,6 +3160,9 @@ def _body_retry_rows(seen: dict, jobs: list[dict], report: dict | None = None,
                     else:
                         j.update(_by_hand=True, _text_note=note, _body_kept=True)
                     to_hand += 1
+                # A fresh row without ad text whose page gave nothing this time keeps the text kept.
+                if page.get("_page_text") and not j.get("_page_text") and (j.get("_by_hand") or j.get("_page_not_ad")):
+                    j["_page_text"] = page["_page_text"]
             continue
         if not hand and counts is not None and i not in counts:
             uncounted += 1
@@ -3165,7 +3172,7 @@ def _body_retry_rows(seen: dict, jobs: list[dict], report: dict | None = None,
         row.update(id=i, score=0, reason="", _body_kept=True)
         if hand:
             if plain:
-                row.update(_by_hand=True, _hand_held=True)
+                row.update(_by_hand=True, _hand_held=True, **page)
                 if hand_note:
                     row["_hand_note"] = hand_note
             else:
@@ -3250,6 +3257,11 @@ def _body_retry_rows_update(state: dict, keep) -> None:
             rows[i] = dict(_body_row(j), _text_by_hand=True, _hand_held=True)
             if j.get("_hand_note"):
                 rows[i]["_hand_note"] = str(j["_hand_note"])
+            # ...a row whose page is not the ad with its reason and the text its page
+            # gave, which the place checks read when it comes back (_with_page_text).
+            for k in ("_page_not_ad", "_page_text"):
+                if isinstance(j.get(k), str) and j[k]:
+                    rows[i][k] = j[k]
     for i, r in old.items():
         if i not in rows and i in keep and i not in by_id and i not in seen and isinstance(r, dict):
             rows[i] = r                  # its count was carried: its source was not read
@@ -3950,8 +3962,9 @@ def _web_text_too_short(j: dict) -> bool:
 # nine runs of 30 November to 4 December the English filter dropped 44 Brave rows
 # and the experience filter 5, against 19 scored). Now the row carries the reason
 # (_page_not_ad) and its note (_hand_note) and takes every check on its snippet or
-# summary, with two differences: no step asks its page again
-# (_fill_missing_bodies_inner leaves it out, so no later run retries it either),
+# summary, with three differences: no step asks its page again
+# (_fill_missing_bodies_inner leaves it out, so no later run retries it either);
+# the place checks also read the text its page gave (_page_text, _with_page_text);
 # and the English filter keeps a snippet too short to judge but drops one that
 # demands German above the candidate's level, as these rows never meet the
 # scorer's German check (_page_not_ad_english). The rows that pass every check go
@@ -5538,6 +5551,57 @@ def _write_audit() -> None:
         print(f"  [Audit] could not write the audit file: {type(e).__name__}")
 
 
+# -- The place of a row whose page is not the ad (2026-12-11, follow-up) ----------------
+# The page check can read a real ad as a list of jobs (a block of similar jobs at its
+# end) or as a menu; the row then keeps its snippet only (_page_not_ad, see
+# _web_rows_by_hand). Judged on that snippet, an English working-student ad in Berlin
+# whose page says "100% remote within Germany" was dropped for good by the focus-area
+# rule and marked seen, while the same row with its page text was kept. The text read
+# from the page is kept on the row (_page_text) and read after the snippet by the place
+# checks: the Location filter keeps a row that passes on its snippet or on snippet and
+# page text (a foreign town that a list of other jobs names drops nothing), and the
+# remote, hybrid and North Rhine-Westphalia tags and the focus-area rule read both,
+# which can only keep more. Every other check reads the snippet alone: the page may well
+# be a list of other jobs. A row on the list to check by hand costs a look; a wanted job
+# dropped is lost. JOBHUNTER_WEB_AD_CHECK=off reads the snippet alone, as on 10 December.
+_WHERE_TAGS = ("_where", "_belt", "_nrw", "_where_rank", "_where_unknown", "_relocate")
+
+
+def _with_page_text(j: dict) -> dict:
+    """The row as the place checks read it (see above): with the text its page gave
+    after its snippet, when it has such a text; else the row itself."""
+    page = j.get("_page_text")
+    if not isinstance(page, str) or not page.strip() or not _page_check_on():
+        return j
+    return dict(j, description=f"{j.get('description') or ''}\n{page}")
+
+
+def _attendable_with_page(j: dict) -> bool:
+    """The Location filter on the snippet, or on snippet and page text (see above)."""
+    if _is_attendable_from_germany(j):
+        return True
+    view = _with_page_text(j)
+    return view is not j and _is_attendable_from_germany(view)
+
+
+def _tag_where_with_page(j: dict) -> dict:
+    """_tag_where on snippet and page text (see above). Mutates and returns j."""
+    view = _with_page_text(j)
+    _tag_where(view)
+    if view is not j:
+        j.update({k: view[k] for k in _WHERE_TAGS if k in view})
+    return j
+
+
+def _in_focus_with_page(j: dict) -> bool:
+    """_is_in_focus_area on snippet and page text (see above), j tagged before."""
+    view = _with_page_text(j)
+    ok = _is_in_focus_area(view)
+    if view is not j:
+        j.update({k: view[k] for k in ("_where_unknown", "_relocate") if k in view})
+    return ok
+
+
 def _page_not_ad_english(j: dict) -> bool:
     """The English filter for a row whose page is not the ad (see _web_rows_by_hand):
     its snippet or summary is judged as any text, except that one demanding German
@@ -5560,16 +5624,17 @@ def _by_hand_kept(rows: list[dict]) -> list[dict]:
     """The checks a title and a place can pass, for rows known by nothing
     else: tech work in the title, a place in Germany, and inside the focus
     area. A row without text counts as on-site, so that means North
-    Rhine-Westphalia and the Bonn belt."""
+    Rhine-Westphalia and the Bonn belt. Since 2026-12-11 the place checks also
+    read the text a page gave that is not the ad (_with_page_text)."""
     kept = []
     for j in rows:
         if not _is_tech_relevant(j):
             why = "Tech-relevance filter"
-        elif not _is_attendable_from_germany(j):
+        elif not _attendable_with_page(j):
             why = "Location filter"
         else:
-            _tag_where(j)
-            why = "" if _is_in_focus_area(j) else "Focus-area filter"
+            _tag_where_with_page(j)
+            why = "" if _in_focus_with_page(j) else "Focus-area filter"
         if why:
             _RUN_AUDIT.append(_audit_row(j, "filter", filter=why, why="known by title only"))
         else:
@@ -5783,13 +5848,16 @@ def node_filter(state: dict) -> dict:
     waits = _rows_wait_for_text_on()
     new_jobs = _apply_filter(new_jobs, lambda j: (waits and j.get("_body_unresolved")) or _is_tech_relevant(j),
                              "Tech-relevance filter (CV keywords)")
-    new_jobs = _apply_filter(new_jobs, _is_attendable_from_germany, "Location filter (Germany-attendable)")
+    # A row whose page is not the ad is judged on its snippet and on the text its
+    # page gave as well (2026-12-11, _with_page_text): a real ad read as a list
+    # of jobs is not dropped for its place.
+    new_jobs = _apply_filter(new_jobs, _attendable_with_page, "Location filter (Germany-attendable)")
     # Every job is labelled REMOTE / HYBRID / ON-SITE plus belt/NRW here, then
     # the focus-area rule keeps remote + hybrid anywhere in Germany and
     # on-site only in NRW or the Bonn belt (owner, 2026-09-07).
     for j in new_jobs:
-        _tag_where(j)
-    new_jobs = _apply_filter(new_jobs, lambda j: (waits and j.get("_body_unresolved")) or _is_in_focus_area(j),
+        _tag_where_with_page(j)
+    new_jobs = _apply_filter(new_jobs, lambda j: (waits and j.get("_body_unresolved")) or _in_focus_with_page(j),
                              "Focus-area filter (remote/hybrid DE, on-site NRW+Bonn)")
     by_hand = _by_hand_kept(by_hand)
     # The email lists the first 15 of them (notifier._BY_HAND_MAX). The rest

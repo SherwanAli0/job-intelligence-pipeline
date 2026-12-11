@@ -569,15 +569,16 @@ AD_POSTING = _posting(URL_LAB, title=LAB_TITLE, company="Beispiel Versicherung",
 
 
 class TestWebSearchRows:
-    # Follow-up of 11 December: a row whose page is not the ad carries its reason (_page_not_ad), not _by_hand,
-    # which took it past the English, experience, senior-title and master's filters; main judges it on its
-    # summary and lists it by hand at the end (tests/test_fixes_1211_rows_not_ad.py). These tests pinned
-    # _by_hand and now pin the new mark.
+    # Follow-up of 11 December: a row whose page is not the ad carries its reason (_page_not_ad) and the text
+    # its page gave (_page_text), not _by_hand, which took it past the English, experience, senior-title and
+    # master's filters; main judges it on its summary and lists it by hand at the end
+    # (tests/test_fixes_1211_rows_not_ad.py). These tests pinned _by_hand and now pin the new mark.
     def test_the_list_goes_by_hand_with_its_note_and_the_ad_is_scored(self, web, capsys):
         listed, scored = web(LIST_POSTING, AD_POSTING)
         assert listed["_page_not_ad"] == ad_page.WHY_LIST and "_by_hand" not in listed
         assert listed["_hand_note"] == "Its page is a list of jobs, not the ad, so it has no score."
         assert listed["description"] == LIST_POSTING["summary"]
+        assert listed["_page_text"].startswith("Stellenangebote")            # for the place checks only
         assert not scored.get("_by_hand") and not {"_hand_note", "_page_not_ad", "_page_text"} & set(scored)
         assert "Was du mitbringst" in scored["description"]
         assert web_search.REPORT["rows_by_hand"] == 1
@@ -594,6 +595,7 @@ class TestWebSearchRows:
         assert web_search.REPORT["by_hand_why"] == {ad_page.WHY_MENU: 3, ad_page.WHY_LIST: 1, ad_page.WHY_SHORT: 1}
         assert ("(5 by hand: 3 a menu or home page, 1 a list of jobs, 1 too little text)"
                 in capsys.readouterr().out)
+        assert "_page_text" not in rows[-1]                                   # the page that failed gave none
 
     def test_a_page_past_the_time_limit_is_not_read_and_says_so(self, site):
         shared = web_search._Shared([])
@@ -644,14 +646,15 @@ def brave(monkeypatch, site):
 
 
 class TestBraveRows:
-    # Follow-up of 11 December: the row whose page is not the ad carries _page_not_ad, not _by_hand (see
-    # TestWebSearchRows); this test pinned _by_hand and now pins the new mark.
+    # Follow-up of 11 December: the row whose page is not the ad carries _page_not_ad and _page_text, not
+    # _by_hand (see TestWebSearchRows); this test pinned _by_hand and now pins the new mark.
     def test_brave_rows_get_the_same_check(self, brave, site):
         rows = brave()
         listed, scored = rows[URL_STAFFING], rows[URL_LAB]
         assert listed["_page_not_ad"] == ad_page.WHY_LIST and "_by_hand" not in listed
         assert listed["_hand_note"] == ad_page.hand_note(ad_page.WHY_LIST)
         assert listed["description"] == "Werkstudent AI Engineering in Köln, 20 Stunden die Woche."
+        assert listed["_page_text"].startswith("Stellenangebote")
         assert not scored.get("_by_hand") and "Was du mitbringst" in scored["description"]
         assert not {"_page_not_ad", "_page_text", "_hand_note"} & set(scored)
         assert site.asked == [BRAVE_API, URL_STAFFING, URL_LAB]         # each page once, nothing more

@@ -29,8 +29,9 @@ Since 11 December a page gives ad text only when it is the ad (ad_page.verdict:
 not a list of jobs, a search page, a home page or a site's header, and the
 reported title on it); a row listed by hand says why in one sentence
 (_hand_note), and the run counts the reasons (REPORT["by_hand_why"]). Such a
-row carries its reason (_page_not_ad), not the mark of a row known by title
-only: it takes every check on its summary and goes to the list at the end
+row carries its reason (_page_not_ad) and the text read from its page
+(_page_text, for the place checks), not the mark of a row known by title only:
+it takes every check on its summary and goes to the list at the end
 (main._web_rows_by_hand). The rows then take the pipeline's own web-search
 checks (main._WEB_SEARCH_SOURCES).
 
@@ -108,6 +109,8 @@ MIN_PAGE_CHARS = 500                # less page text than this: listed by hand (
 # A page not read because the time for web search in this run was up (2026-12-11).
 NOT_READ = "not read in this run's time"
 NOT_READ_NOTE = "Its page was not read in this run's time, so it has no score."
+# The text kept from a page that is not the ad, for the place checks (2026-12-11, _row).
+PAGE_TEXT_CHARS = 5000
 REFUSALS_PER_SEARCHER = 2
 KEEP_DAYS = 14
 # The usual end of a run that sent requests: not a fault, so not in the email line.
@@ -1050,9 +1053,14 @@ def _row(posting, links: dict, shared: _Shared, now: datetime, started: float):
         # known by title only. It carries the reason (_page_not_ad) and its
         # note, takes the pipeline's checks on its summary, and goes to the
         # list to check by hand after all of them (main._web_rows_by_hand); its
-        # page is not asked again.
+        # page is not asked again. The text read from the page is kept beside
+        # it (_page_text, PAGE_TEXT_CHARS at most) for the place checks only:
+        # a real ad read as a list of jobs said "100% remote within Germany"
+        # there, and its snippet named Berlin alone.
         row["_page_not_ad"] = why
         row["_hand_note"] = NOT_READ_NOTE if why == NOT_READ else ad_page.hand_note(why)
+        if page.strip():
+            row["_page_text"] = page.strip()[:PAGE_TEXT_CHARS]
         shared.by_hand(why)
     elif by_hand:
         row["_by_hand"] = True                  # JOBHUNTER_WEB_AD_CHECK=off: the 500-character rule

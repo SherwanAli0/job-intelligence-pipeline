@@ -2705,7 +2705,9 @@ def scrape_brave_search() -> list[dict]:
                 # senior-title and master's filters). It carries the reason
                 # (_page_not_ad): main asks its page no second time, judges it
                 # on its snippet like any row and lists it by hand after every
-                # check (main._web_rows_by_hand).
+                # check (main._web_rows_by_hand). The page text read is kept
+                # beside it (_page_text, 5,000 characters at most, as
+                # web_search.PAGE_TEXT_CHARS) for the place checks only.
                 import ad_page
                 hand_why = ""
                 if ad_page.check_on():
@@ -2732,6 +2734,8 @@ def scrape_brave_search() -> list[dict]:
                 if hand_why:
                     row["_page_not_ad"] = hand_why
                     row["_hand_note"] = ad_page.hand_note(hand_why)
+                    if (full_desc or "").strip():
+                        row["_page_text"] = full_desc.strip()[:5000]
                 results.append(row)
             time.sleep(1.1)
         except Exception as e:
