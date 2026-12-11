@@ -2897,7 +2897,8 @@ def _fetch_full_description(url: str, once: list | None = None, facts: dict | No
             facts["kind"] = "page"
             try:
                 soup = BeautifulSoup(html, "html.parser")
-                facts.update(heads=_page_heads(soup), postings=_page_postings(html, soup))
+                facts["heads"] = _page_heads(soup)
+                facts["postings"] = _page_postings(html, soup)
             except Exception:
                 pass                           # the text below does not depend on them
         # Second path: schema.org JobPosting. Script-rendered career pages
