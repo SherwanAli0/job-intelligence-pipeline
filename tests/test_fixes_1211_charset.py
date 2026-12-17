@@ -52,11 +52,16 @@ AD = _page("Laufendes Studium der Informatik, Statistik oder eines ähnlichen Fa
            "Gute Deutschkenntnisse in Wort und Schrift")
 
 
+@pytest.fixture(autouse=True)
+def _switch(monkeypatch):
+    """The default for every test here, whatever the environment says (2026-12-17: one test failed
+    where JOBHUNTER_PAGE_CHARSET=off was set)."""
+    monkeypatch.delenv("JOBHUNTER_PAGE_CHARSET", raising=False)
+
+
 @pytest.fixture
 def fetch(monkeypatch):
     """_fetch_full_description over one answer; robots are off in the tests (conftest)."""
-    monkeypatch.delenv("JOBHUNTER_PAGE_CHARSET", raising=False)
-
     def run(response, url=URL):
         monkeypatch.setattr(scrapers, "_guarded_get", lambda u, **kw: response)
         return scrapers._fetch_full_description(url)

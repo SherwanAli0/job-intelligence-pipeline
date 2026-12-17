@@ -8,17 +8,18 @@
    an employer that asked the Workday reader for a longer wait is not asked. The answers
    are counted per host and status and logged. JOBHUNTER_WORKDAY_LEGACY_REFUSALS=off asks
    as before.
-   Since the second check of the same day a 500, 502 or 504 before any data centre has
-   answered moves on to the next data centre for that keyword (it ended the keyword, and an
-   employer on wd5 or wd1 got nothing); after an answer it ends only that keyword. For steady
-   answers the source never asks more than the code of 10 December and finds the same jobs,
-   unless an employer refuses.
+   Since later that day a 500, 502 or 504 before any data centre has answered moves on to
+   the next data centre for that keyword (it ended the keyword, and an employer on wd5 or wd1
+   got nothing); after an answer it ends only that keyword. For steady answers the source
+   never asks more than the code of 10 December and finds the same jobs, unless an employer
+   refuses; for answers that change between keywords it can ask more, but never above 18.
 2. service.bund.de answered 404 to all 60 requests of the 12 runs: the first 404 now ends
    the source for the run. JOBHUNTER_BUND_STOP_ON_404=off asks all five searches.
 
 No test makes a connection: every answer comes from a script through the guarded calls.
 """
 import itertools
+import random
 
 import pytest
 
@@ -106,8 +107,8 @@ class TestTheOlderWorkdaySource:
 
     @pytest.mark.parametrize("status", [500, 502, 504])
     def test_a_server_error_before_any_answer_moves_on_for_that_keyword(self, monkeypatch, capsys, status):
-        # Changed on the second check of 11 December: this test held that a server error from wd3 ended the
-        # keyword without asking wd5 and wd1, so an employer on wd5 or wd1 whose wd3 answered 500 got nothing.
+        # Changed later on 11 December: this test held that a server error from wd3 ended the keyword
+        # without asking wd5 and wd1, so an employer on wd5 or wd1 whose wd3 answered 500 got nothing.
         # Now wd5 is asked for that keyword; its empty 200 behind the error does not make it the data centre,
         # so the next keyword asks wd3 again: 7 requests, as many as the code of 10 December sends here.
         wd = _Workday(monkeypatch, postings={_host("wd3"): [_posting("beispielwerk", 1)]},
@@ -125,7 +126,7 @@ class TestTheOlderWorkdaySource:
         assert _asked(wd) == [_host("wd3")] + [_host("wd5")] * 6
         assert len(rows) == 4
 
-    # -- a server error before any data centre has answered (second check of 11 December) ---------------------
+    # -- a server error before any data centre has answered (later on 11 December) ----------------------------
     @pytest.mark.parametrize("status", [500, 502, 504])
     def test_an_employer_on_wd5_whose_wd3_answers_a_server_error_is_read(self, monkeypatch, capsys, status):
         wd = _Workday(monkeypatch, postings={_host("wd5"): [_posting("beispielwerk", 1)]},
@@ -192,6 +193,38 @@ class TestTheOlderWorkdaySource:
         for combo in itertools.product(("jobs", 404, 500, 429, 403, 451, 503), repeat=3):
             seen = self._both_ways(monkeypatch, combo)
             assert seen["on"][0] <= seen["off"][0], (combo, seen)
+
+    def test_for_answers_that_change_between_keywords_never_more_than_eighteen_requests(self, monkeypatch):
+        # 17 December 2026: for such answers it can ask more than the code of 10 December. In the first script
+        # wd3 is left out after its 404, so the failed requests behind it no longer end a keyword there.
+        monkeypatch.setattr(scrapers.time, "sleep", lambda *_: None)
+        answers = ("jobs", 200, 404, 422, 500, 502, 504, "down")
+        rng = random.Random(1217)
+        scripts = [{"wd3": [404] + ["down"] * 5, "wd5": [502] * 6, "wd1": [200] * 6}]
+        scripts += [{dc: [rng.choice(answers) for _ in range(6)] for dc in ("wd3", "wd5", "wd1")} for _ in range(300)]
+        counts = []
+        for script in scripts:
+            seen = {}
+            for switch in ("on", "off"):
+                _new_run()
+                monkeypatch.setenv("JOBHUNTER_WORKDAY_LEGACY_REFUSALS", switch)
+                asked = []
+
+                def post(url, json=None, **kw):
+                    dc = url.split(".")[1]
+                    answer = script[dc][scrapers.WORKDAY_KEYWORDS.index(json["searchText"])]
+                    asked.append(dc)
+                    if answer == "down":
+                        raise ConnectionError("down")
+                    if answer == "jobs":
+                        return _Resp(200, {"jobPostings": [_posting("beispielwerk", len(asked))]})
+                    return _Resp(answer, {"jobPostings": []})
+                monkeypatch.setattr(scrapers, "_guarded_post", post)
+                _legacy(monkeypatch)
+                seen[switch] = len(asked)
+            counts.append((seen["on"], seen["off"]))
+        assert counts[0] == (13, 8)
+        assert max(on for on, _off in counts) <= 18 and max(off for _on, off in counts) <= 18
 
     def test_the_answers_are_counted_per_host_and_status(self, monkeypatch):
         _Workday(monkeypatch, postings={_host("wd5"): [_posting("beispielwerk", 1)]},

@@ -2339,16 +2339,20 @@ WORKDAY_KEYWORDS = [
 # (_wd_refuse), which then asks none of its pages. Any other answer (404, 400,
 # 422, ...) moves on to the next data centre while none has answered 200, and
 # with none left the employer ends. A 500, 502 or 504 moves on to the next data
-# centre for that keyword as well while none has answered 200 (second check of
-# 2026-12-11: it ended the keyword, so an employer on wd5 or wd1 whose wd3
-# answered a server error got no job at all), but it says nothing about where
+# centre for that keyword as well while none has answered 200 (2026-12-11,
+# follow-up: until then it ended the keyword, so an employer on wd5 or wd1 whose
+# wd3 answered a server error got no job at all), but it says nothing about where
 # the board is: its data centre is asked again for the next keyword, and a 200
 # right behind it decides the data centre only when it brings postings (what a
 # data centre that is not the employer's answers was never seen). Once one has
-# answered 200, a server error ends only that keyword. For the same answers the
-# source never asks more than the code of 10 December did. An employer one of
-# whose hosts asked the Workday reader for a longer wait in this run is not
-# asked at all (_wd_asked_to_wait), as in both passes of the reader.
+# answered 200, a server error ends only that keyword. When each data centre
+# answers the same for every keyword, the source never asks more than the code
+# of 10 December did. When an answer changes between keywords it can ask more (13
+# requests against 8 in one of 3,000 scripted cases, 2026-12-17), but the total is
+# never above 18, three data centres for each of six keywords, as with that code.
+# An employer one of whose hosts asked the Workday reader for a longer wait in
+# this run is not asked at all (_wd_asked_to_wait), as in both passes of the
+# reader.
 # What each employer answered is counted per host and status, said in its log
 # line and kept in WORKDAY_LEGACY_REPORT. JOBHUNTER_WORKDAY_LEGACY_REFUSALS=off
 # asks as before; with JOBHUNTER_REFUSALS_LEFT_ALONE=off a refusal counts as any
@@ -6049,7 +6053,7 @@ _LI_LIST_GAP_MIN = 100
 
 def _li_list_gap_min() -> float:
     # "off" reads as 0, the lists in every read, as every other switch of this change
-    # goes off with "off" (2026-12-11, after the check of that day: it kept the 100).
+    # goes off with "off" (2026-12-11, follow-up: until then "off" kept the 100).
     if os.environ.get("JOBHUNTER_LINKEDIN_LIST_GAP_MIN", "").strip().lower() == "off":
         return 0.0
     gap = _seconds_setting("JOBHUNTER_LINKEDIN_LIST_GAP_MIN", _LI_LIST_GAP_MIN)
