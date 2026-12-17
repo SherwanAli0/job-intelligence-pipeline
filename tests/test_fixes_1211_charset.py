@@ -9,6 +9,10 @@ charset of the header (a Latin-1 name over UTF-8 bytes is read as UTF-8), a
 meta charset, strict UTF-8, then windows-1252. JOBHUNTER_PAGE_CHARSET=off reads
 r.text as before.
 
+Answers with a wrong charset name or with broken bytes read worse than before in
+six shapes; they are read right since 17 December 2026
+(TestWrongNamesAndBrokenBytes).
+
 Every response is built the way requests builds one (its encoding from
 requests.utils.get_encoding_from_headers); no test leaves the machine. The
 employers and ad lines are invented.
@@ -232,6 +236,153 @@ class TestTheEdgesOfTheSteps:
         assert "Du sprichst fließend Englisch" in scrapers._response_text(_response(wide))
 
 
+# A line with umlauts, and with quotes and a dash, which windows-1252 has and Latin-1 has not; and one without those.
+LINE = "Führend weltweit, fließend Deutsch – „Größe“ für Bürojobs. "
+LATIN = "Führend weltweit, fließend Deutsch, Größe für Bürojobs. "
+
+
+def _feed(charset: str, text: str = LINE) -> str:
+    return (f'<?xml version="1.0" encoding="{charset}"?><jobs><position><name>Werkstudent Prüfstand (m/w/d)</name>'
+            f"<office>Köln</office><value>{text}</value></position></jobs>")
+
+
+def _both(body: bytes, content_type: str | None = "text/html") -> list:
+    """The answer as the page reader reads it, and as XING, E.ON and the Personio feeds do."""
+    return [read(_response(body, content_type)) for read in (scrapers._response_text, scrapers._utf8_text)]
+
+
+def _broken(page: str, times: int) -> bytes:
+    """The page in UTF-8 with `times` bytes FF in it, spread evenly, each before a space."""
+    parts = page.encode("utf-8").split(b" ")
+    step = len(parts) // (times + 1)
+    for i in range(1, times + 1):
+        parts[i * step] += b"\xff"
+    return b" ".join(parts)
+
+
+class TestWrongNamesAndBrokenBytes:
+    """Answers that name a charset their bytes are not in, or hold broken bytes (17 December 2026): each read
+    worse than on 10 or 11 December, and a lost "ß" in "fließend" hides a German demand."""
+
+    @pytest.mark.parametrize("content_type", ["text/xml", "application/xml", "application/rss+xml", None])
+    def test_a_feed_that_says_utf8_over_single_bytes(self, content_type):
+        for feed, encoding in ((_feed("UTF-8"), "cp1252"), (_feed("UTF-8", LATIN), "latin-1")):
+            assert _both(feed.encode(encoding), content_type) == [feed, feed]
+
+    @pytest.mark.parametrize("meta", [
+        '<meta charset="utf-8">', '<meta http-equiv="Content-Type" content="text/html; charset=UTF-8">',
+        '<meta charset="utf-16">', '<meta charset="utf-16le">', '<meta charset="utf-32">'])
+    def test_a_page_that_says_utf8_or_utf16_over_single_bytes(self, meta):
+        for page, encoding in ((_page(LINE, head=meta), "cp1252"), (_page(LATIN, head=meta), "latin-1")):
+            assert _both(page.encode(encoding)) == [page, page]
+            assert _both(page.encode(encoding) + b" ") == [page + " "] * 2      # UTF-16 decodes any even length
+
+    def test_the_german_demand_of_such_a_page_is_found(self, fetch, monkeypatch):
+        monkeypatch.setitem(scorer.CANDIDATE_FACTS, "german_level", "B1")
+        page = _page("Laufendes Studium der Informatik", "Du sprichst fließend Deutsch",
+                     head='<meta charset="utf-8">')
+        text = fetch(_response(page.encode("cp1252")))
+        assert "Du sprichst fließend Deutsch" in text
+        assert scorer._requires_fluent_german(text.lower(), text)
+
+    @pytest.mark.parametrize("name", ["Shift_JIS", "ISO-8859-15", "ISO-8859-2", "windows-1250", "koi8-r", "gbk"])
+    def test_a_wrong_name_in_the_page_over_utf8_bytes(self, name):
+        feed = f'<?xml version="1.0" encoding="{name}"?><jobs><job>Größe für Bürojobs</job></jobs>'
+        assert _both(feed.encode("utf-8"), "text/xml") == [feed, feed]
+        page = f'<html><head><meta charset="{name}"></head><body>Größe für Bürojobs</body></html>'
+        assert _both(page.encode("utf-8")) == [page, page]
+
+    def test_an_iso_8859_15_header_over_utf8_bytes(self):
+        page = _page(LINE)
+        assert _both(page.encode("utf-8"), "text/html; charset=ISO-8859-15") == [page, page]
+        latin9 = _page("Vergütung: 15 € pro Stunde")                          # a page that is in it keeps it
+        assert _both(latin9.encode("iso-8859-15"), "text/html; charset=ISO-8859-15") == [latin9, latin9]
+
+    @pytest.mark.parametrize("head, content_type", [
+        ("", "text/html"), ('<meta charset="utf-8">', "text/html"), ("", "text/html; charset=utf-8"),
+        ('<meta charset="iso-8859-1">', "text/html; charset=utf-8"), ('<meta charset="iso-8859-1">', "text/html"),
+        ("", "text/html; charset=ISO-8859-1")])
+    @pytest.mark.parametrize("times", [1, 10])
+    def test_a_utf8_page_with_broken_bytes_keeps_every_umlaut(self, head, content_type, times):
+        page = _page(*[LINE] * 30, head=head)
+        assert 2000 < len(page) < 3000
+        for text in _both(_broken(page, times), content_type):
+            assert text.count("\ufffd") == times and text.replace("\ufffd", "") == page
+
+    def test_letters_cut_in_half_spoil_only_themselves(self):
+        page = _page(*[LINE] * 30)
+        body = page.encode("utf-8").replace("Bürojobs".encode(), b"B\xc3rojobs", 12)
+        for text in _both(body):
+            assert text == page.replace("Bürojobs", "B\ufffdrojobs", 12)
+
+    @pytest.mark.parametrize("head, content_type", [("", "text/html"), ('<meta charset="utf-8">', "text/html"),
+                                                    ("", "text/html; charset=utf-8")])
+    def test_a_page_of_both_charsets_is_read_by_the_one_with_more_letters(self, head, content_type):
+        start, end = _page(head=head).encode("ascii", "xmlcharrefreplace").split(b"</main>")
+        for utf8, single in ((20, 8), (8, 20)):
+            body = start + "Büro ".encode("utf-8") * utf8 + "für ".encode("cp1252") * single + end
+            for text in _both(body, content_type):
+                assert (text.count("Büro"), text.count("für")) == ((20, 0) if utf8 > single else (0, 20))
+
+    @pytest.mark.parametrize("codec", ["utf-16-le", "utf-16-be"])
+    @pytest.mark.parametrize("content_type", ["application/xml", "text/xml", "text/html", "text/html; charset=utf-8",
+                                              "text/html; charset=utf-16", None])
+    def test_utf16_without_its_mark(self, codec, content_type):
+        for text in (_feed("UTF-16"), _feed("UTF-16", "Plain words only"), _page(LINE), LINE, "„Größe“ – für Köln"):
+            assert _both(text.encode(codec), content_type) == [text, text]
+        feed = _feed("UTF-16")
+        for text in _both(feed.encode(codec) + b"\n", content_type):             # one byte too many
+            assert text.rstrip("\ufffd") == feed
+
+    def test_a_utf16_page_with_its_mark_that_ends_in_half_a_letter(self):
+        page = _page(LINE)
+        for text in _both(page.encode("utf-16")[:-1], "application/xml"):
+            assert text.rstrip("\ufffd") == page[:-1]
+
+    def test_a_utf16_name_in_the_header_over_utf8_bytes(self):
+        page = _page(LINE)
+        for body in (page, page + " "):                                       # UTF-16 decodes any even length
+            assert _both(body.encode("utf-8"), "text/html; charset=utf-16") == [body, body]
+
+    @pytest.mark.parametrize("encoding", ["cp1252", "latin-1"])
+    def test_a_header_that_says_utf8_over_single_bytes(self, encoding):
+        page = _page(LINE if encoding == "cp1252" else LATIN)
+        assert _both(page.encode(encoding), "text/html; charset=utf-8") == [page, page]
+
+    def test_an_iso_8859_1_name_means_windows_1252_as_in_browsers(self):
+        feed = _feed("ISO-8859-1", LINE + "450 € im Monat")
+        assert _both(feed.encode("cp1252"), "application/xml") == [feed, feed]
+        for head, content_type in (('<meta charset="iso-8859-1">', "text/html"),
+                                   ("", "text/html; charset=ISO-8859-1")):
+            page = _page(LINE, "450 € im Monat", head=head)
+            assert _both(page.encode("cp1252"), content_type) == [page, page]
+
+    def test_a_latin1_name_holds_against_a_few_pairs_that_look_like_utf8(self):
+        # "Ã¤" is one letter of UTF-8 in windows-1252 bytes: a page garbled before it was stored.
+        page = _page("Ã¤ und Ã¶ stehen so auf der Seite, für Köln und Düren")
+        assert _both(page.encode("cp1252"), "text/html; charset=ISO-8859-1") == [page, page]
+        page = "<p>Viel Spaß\u00a0für alle</p>"                       # "ß" and this space: the bytes of one letter
+        assert _both(page.encode("cp1252")) == [page, page]
+
+    def test_a_charset_the_page_names_is_kept_while_it_reads_most_letters(self):
+        page = '<html><head><meta charset="gb2312"></head><body>' + "招聘信息 " * 10 + "</body></html>"
+        body = page.encode("gb2312").replace(b"</body>", b"\xff</body>")
+        assert _both(body) == [page.replace("</body>", "\ufffd</body>")] * 2
+        page = _page(LINE, head='<meta charset="gb2312">')                     # but not over a German page
+        assert _both(page.encode("cp1252")) == [page, page]
+
+    def test_a_personio_feed_that_says_utf8_over_single_bytes(self, monkeypatch):
+        feed = ('<?xml version="1.0" encoding="UTF-8"?><workzag-jobs><position><id>7</id><office>Köln</office>'
+                "<name>Werkstudent Prüfstand (m/w/d)</name><jobDescriptions><jobDescription>"
+                "<name>Dein Profil</name><value>Du sprichst fließend Englisch</value>"
+                "</jobDescription></jobDescriptions></position></workzag-jobs>")
+        monkeypatch.setattr(scrapers, "PERSONIO_SLUGS", ["beispiel-daten"])
+        monkeypatch.setattr(scrapers, "_guarded_get", lambda url, **kw: _response(feed.encode("cp1252"), "text/xml"))
+        row, = scrapers.scrape_personio()
+        assert row["title"] == "Werkstudent Prüfstand (m/w/d)" and "Köln" in row["location"]
+        assert "Du sprichst fließend Englisch" in row["description"]
+
+
 class TestTheOtherReadersAndTheSwitch:
     def test_xing_eon_and_personio_read_the_same(self):
         # _utf8_text (XING pages, E.ON, the Personio feeds) now also reads a
@@ -252,6 +403,13 @@ class TestTheOtherReadersAndTheSwitch:
         latin_header = _response(AD.encode("utf-8"), "text/html; charset=ISO-8859-1")
         assert scrapers._utf8_text(latin_header) == latin_header.text        # the header trusted
         assert "Du sprichst fließend Englisch" in scrapers._utf8_text(_response(AD.encode("utf-8")))
+
+    def test_switched_off_a_wrong_name_reads_as_before_too(self, fetch, monkeypatch):
+        monkeypatch.setenv("JOBHUNTER_PAGE_CHARSET", "off")
+        feed = _response(_feed("UTF-8").encode("cp1252"), "text/xml")
+        assert scrapers._utf8_text(feed) == feed.content.decode("utf-8", "replace")
+        page = _page("Du sprichst fließend Englisch – „sehr gut“")
+        assert "fließend Englisch \x96 \x84sehr gut\x93" in fetch(_response(page.encode("cp1252")))
 
     def test_no_request_is_added(self, monkeypatch):
         calls = []
