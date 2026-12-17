@@ -206,7 +206,7 @@ the repository.
 | [handler.py](src/handler.py) / [storage.py](src/storage.py) | AWS entrypoint, S3 state and the overlap claim guard |
 | [secrets_loader.py](src/secrets_loader.py) / [metrics.py](src/metrics.py) | SSM secrets into the environment; optional CloudWatch metrics |
 | [robots.py](src/robots.py) / [robots_audit.py](src/robots_audit.py) | robots.txt rules every scraper request is checked against, and the audit that lists what they do not allow |
-| [tests/](tests/) | 5,127 offline tests (`pytest --collect-only -q`, 2026-12-11), run on every push to `main` and every pull request |
+| [tests/](tests/) | 5,311 offline tests (`pytest --collect-only -q`, 2026-12-17), run on every push to `main` and every pull request |
 | [data/](data/) | The two state files the rollback workflow commits: a snapshot from July 2026, production state lives in S3 |
 | [examples/](examples/) | Fictional profile file that shows the schema of the private one |
 | [aws/](aws/) | Task, schedule and IAM definitions, and `run-now.ps1` for a manual run |
@@ -1666,15 +1666,14 @@ gives the code of 10 December.
   umlauts (34 of 35 Workday-CXS texts, 5 of 5 Workday, 2 web-search), and a German demand
   such as "fließend" could not be found in them. The page reader now decodes the bytes once,
   trying in this order:
-  1. a byte order mark;
+  1. a byte order mark, or the NUL at every second byte that UTF-16 text has without one;
   2. the charset of the Content-Type header (a Latin-1 name over bytes that are valid UTF-8
      with letters of more than one byte is read as UTF-8);
-  3. a meta charset in the first 4,096 bytes, else the encoding of an XML declaration (a
-     UTF-16 or UTF-32 name found in the page itself is read as UTF-8, as browsers do);
+  3. a meta charset in the first 4,096 bytes, else the encoding of an XML declaration, with
+     the same exception (a UTF-16 or UTF-32 name found in the page itself is passed over);
   4. strict UTF-8;
-  5. when no other charset was named, UTF-8 with replacement characters if they are few (at
-     most three, or under one per 1,000 characters) and outnumbered by the page's letters of
-     more than one byte, else windows-1252.
+  5. with replacement characters for broken bytes: the named charset when it fits, else
+     UTF-8 or windows-1252, whichever reads more of the page's letters.
 
   XING, E.ON and the Personio feeds read their pages the same way. Only bytes already
   received are decoded, so no request is added. `JOBHUNTER_PAGE_CHARSET`.
@@ -1690,11 +1689,12 @@ gives the code of 10 December.
     as AI, and BI, QA, Entwicklung and Development, and compounds such as Datenanalyse and
     Softwareentwicklung, meet their other spellings. A title of role words only ("Werkstudent
     (m/w/d)") needs its role named, and a senior title (senior, lead, head, principal) meets
-    only a senior one.
+    only a senior one; seniority is read in the part of a heading that names the job.
   - **The text reads as one ad, not as a list or a menu.** A page whose heading or
     JobPosting names the job, and whose text has headings of two kinds of its own sections
     (its tasks or profile, and one more), is the ad, whatever block of similar jobs it
-    carries. A sentence with "Praktikant:in" is no title line. Headings in the Sie form, "Das
+    carries, unless its title names a list ("Studentenjobs in ...", "25 offene Stellen") or
+    the sections stand in the cards of other jobs. A sentence with "Praktikant:in" is no title line. Headings in the Sie form, "Das
     ist die Aufgabe", "Tasks", "What you'll bring", "Über die Rolle", "Voraussetzungen" and
     the like mark an ad section. "you'll" counts as "you will", and "Bewerbungsfrist" is an
     ad phrase.
@@ -1711,8 +1711,9 @@ gives the code of 10 December.
     real ad read as a list is not dropped for its place;
   - goes to the list to check by hand after every check;
   - never has its page asked again, in the run or a later one;
-  - never wins against a copy of the same job that has its ad text, so the job is judged
-    on that copy.
+  - gives way to a copy of the same job that has its ad text, so the job is judged on that
+    copy, unless only its own place passes the place checks: a role in Bonn known by its
+    snippet no longer disappears behind the same title on-site in München.
 
   The page reader returns the same text as before; it only also reports the page's
   headings and postings. `JOBHUNTER_WEB_AD_CHECK`; `off` brings back the 500-character rule.
@@ -1727,9 +1728,10 @@ gives the code of 10 December.
   of its own ("... mit und Englischkenntnisse sind von Vorteil"); a list of languages still
   shares one softener. Two English wordings count as a demand at C1: business-level fluency,
   proficiency or skills in German, and professional German (and English) skills. German said
-  of another noun ("business level knowledge of German markets") is none. On the saved texts
-  this changes 4 of the 265 ads judged on 10 and 11 December and 20 of 3,071 distinct saved
-  texts, each a real demand above B1. `JOBHUNTER_GERMAN_ITEMS`.
+  of another noun ("business level knowledge of German markets") is none, and neither is an
+  item that its own clause takes back ("Gute Deutschkenntnisse oder die Bereitschaft, Deutsch
+  zu lernen"). On the saved texts
+  this adds 24 demands in 4,720 saved texts of ads and takes none away. `JOBHUNTER_GERMAN_ITEMS`.
 - **Repeats in the list to check by hand** ([main.py](src/main.py),
   [notifier.py](src/notifier.py)). Four faults:
   - one role was listed in three emails under three spellings;
@@ -1770,7 +1772,11 @@ gives the code of 10 December.
   more such cards to the filters. Such a card now waits for its text: the text fetch asks its
   page after the owed wait and after the other pages, its form is read again from the text,
   and the filter judges it then. When its attempts end it is judged on its title, and a title
-  that says full-time is judged at once. `JOBHUNTER_FORM_WAITS_FOR_TEXT`.
+  that says full-time is judged at once, as is one the lane's own title screen would not ask
+  for ("Head of Finance"). At most 20 such pages are asked in a run, the oldest first, after
+  every other page, and none once LinkedIn has refused. At most 100 such cards are kept, and
+  they are the first cut at the file's cap of 300, so they push no other row out.
+  `JOBHUNTER_FORM_WAITS_FOR_TEXT`.
 - **Two request paths outside the robots guard** ([liveness.py](src/liveness.py),
   [application_kit.py](src/application_kit.py)). Two kinds of request now go through the
   guard with the scrapers' user agent: the check that an emailed ad is still open, and the
@@ -1791,8 +1797,8 @@ gives the code of 10 December.
   answer, with no wait and no log line: up to 18 requests in seconds to an employer that
   refused. It now asks the data centres only until one answers, then only that one. A 500,
   502 or 504 before any data centre has answered moves on to the next data centre for that
-  keyword. A refusal (429, 403, 503, 451) leaves the employer alone for the run and is passed
-  on to the later text fetch. For the same answers no more requests are sent than before.
+  keyword (never more than the 18 requests of before). A refusal (429, 403, 503, 451) leaves the employer alone for the run and is passed
+  on to the later text fetch.
   The answers are counted, logged per employer and kept in the run statistics
   (`workday_legacy`); a report of another shape is counted as far as it can be read and
   never stops the statistics line. service.bund.de answered 404 to all five searches in
@@ -1835,12 +1841,9 @@ Neither change adds a request.
 | `JOBHUNTER_LINKEDIN_LIST_GAP_MIN` | minutes after a list's last read before it is due again; `0` or `off` asks the lists in every read | 100 |
 | `JOBHUNTER_LINKEDIN_TEXT_GATE` | `off`: a job page for every unseen card the title screen lets through | on |
 
-**The schedule until 15 December.** On 11 December the owner extended the back-to-back runs
-to the end of 15 December. The schedule (`job-hunter-back-to-back`) passes
-`JOBHUNTER_WEB_SEARCH_UNTIL` and `JOBHUNTER_BRAVE_OFF_UNTIL` as 2026-12-15, along with the
-scoring model of these days. It ends on 16 December 00:00, when the usual schedules start
-again: two email runs and three LinkedIn reads a day, Claude Haiku 4.5, no web search, Brave
-on.
+**The schedule.** The back-to-back runs (`job-hunter-back-to-back`) ended on 16 December
+00:00. Since then the usual schedules run again: two email runs and three LinkedIn reads a
+day, Claude Haiku 4.5, no web search, Brave on.
 
 What the changes cannot do:
 
@@ -1848,10 +1851,8 @@ What the changes cannot do:
   - On the first run of 10 December the list would have had at most 22 roles instead of 16.
     That was counted before such rows met the English, experience, senior-title and master's
     filters on their snippet.
-  - A real ad goes by hand too when its text has neither a section heading nor two ad
-    phrases. Of 1,191 saved real ads with line breaks, 8 do so: two French ads, three texts
-    kept as raw HTML from an applicant system, a cookie banner saved in place of the ad, a
-    list of trades without ad words, and one tutoring ad. None reads as a list of jobs.
+  - A real ad goes by hand too when its text does not read as an ad. Of 2,951 saved real
+    ads, 64 do so (2.2%), most of them texts saved as one long line.
   - So does a real ad whose headings and first 1,500 characters lack two thirds of the
     title's words.
   - A page that describes a role in sections of its own and lists openings for it is read
@@ -1860,9 +1861,7 @@ What the changes cannot do:
     keep a row on the list though the job is outside the focus area. Tech relevance reads
     the snippet alone.
 - **Texts stored before the change** stay garbled until their page is read again. A header
-  that names a wrong single-byte charset other than Latin-1 is still believed. A
-  windows-1252 page that already holds UTF-8-shaped garbling and only a few real umlauts can
-  be read as UTF-8.
+  that names a wrong single-byte charset is still believed when the bytes are not UTF-8.
 - **German.**
   - A softener of the next item still spares a demand ("Sehr gute Deutschkenntnisse
     Erfahrung mit SQL von Vorteil").
@@ -1874,8 +1873,8 @@ What the changes cannot do:
     ("Wünschenswert, aber kein Muss") are not read as softeners, with the switch on or off.
   - In lower case (the English filter's call) the item rule does not apply.
 - **The key of a role listed by hand.**
-  - It drops brackets that hold a digit, so "(Team 1)" and "(Team 2)", or two start dates,
-    are one role.
+  - It drops a bracket part that is a code, hours, a length or pay. "(Level 1)" and "(Level
+    2)" are two roles.
   - It reads the title as a set of words, so two tracks whose titles hold the same words are
     one role.
   - It names the employer whole, without brackets and without a legal form, group,
@@ -1911,33 +1910,28 @@ What the changes cannot do:
   - the scoring model after 15 December;
   - student searches for the older Workday source.
 
-**Measured in tests.** Thirteen new files hold 635 tests. In brackets: the number of tests,
+**Measured in tests.** Fourteen new files hold 819 tests. In brackets: the number of tests,
 then how many failed on the code before.
-- [tests/test_fixes_1211_charset.py](tests/test_fixes_1211_charset.py) (26, 22 failed)
-- [tests/test_fixes_1211_german.py](tests/test_fixes_1211_german.py) (211, 83 failed; the
-  others pin what must not change)
+- [tests/test_fixes_1211_charset.py](tests/test_fixes_1211_charset.py) (80, 74 failed)
+- [tests/test_fixes_1211_german.py](tests/test_fixes_1211_german.py) (220, 87 failed)
 - [tests/test_fixes_1211_by_hand_rows.py](tests/test_fixes_1211_by_hand_rows.py) (94, 82 failed)
-- [tests/test_fixes_1211_mail_log.py](tests/test_fixes_1211_mail_log.py) (19, 17 failed)
+- [tests/test_fixes_1211_mail_log.py](tests/test_fixes_1211_mail_log.py) (30, 28 failed)
 - [tests/test_fixes_1211_filters.py](tests/test_fixes_1211_filters.py) (39, 25 failed)
-- [tests/test_fixes_1211_copies_and_sites.py](tests/test_fixes_1211_copies_and_sites.py) (13,
-  all failed)
-- [tests/test_fixes_1211_linkedin_handover.py](tests/test_fixes_1211_linkedin_handover.py) (26,
-  21 failed)
+- [tests/test_fixes_1211_copies_and_sites.py](tests/test_fixes_1211_copies_and_sites.py) (13, 13 failed)
+- [tests/test_fixes_1211_linkedin_handover.py](tests/test_fixes_1211_linkedin_handover.py) (26, 21 failed)
+- [tests/test_fixes_1211_waiting_cards.py](tests/test_fixes_1211_waiting_cards.py) (41, 30 failed)
 
 Six files cannot run on the code before at all, because it lacks the module or the names
 they use:
-- [tests/test_fixes_1211_web_page_check.py](tests/test_fixes_1211_web_page_check.py) (73)
+- [tests/test_fixes_1211_web_page_check.py](tests/test_fixes_1211_web_page_check.py) (141)
 - [tests/test_fixes_1211_rows_not_ad.py](tests/test_fixes_1211_rows_not_ad.py) (23)
-- [tests/test_fixes_1211_guarded_requests.py](tests/test_fixes_1211_guarded_requests.py) (31;
-  with the new switch set to `off`, 16 of them fail)
+- [tests/test_fixes_1211_guarded_requests.py](tests/test_fixes_1211_guarded_requests.py) (31)
 - [tests/test_fixes_1211_linkedin_lane.py](tests/test_fixes_1211_linkedin_lane.py) (35)
-- [tests/test_fixes_1211_sources.py](tests/test_fixes_1211_sources.py) (32)
+- [tests/test_fixes_1211_sources.py](tests/test_fixes_1211_sources.py) (33)
 - [tests/test_fixes_1211_run_record.py](tests/test_fixes_1211_run_record.py) (13)
 
-Pages, ad lines and employers in these tests are invented, in the shapes of the saved pages
-of 10 and 11 December. Scanned against every saved ad text (scored, posted and audit rows of
-30 November to 11 December, titles included), no passage of 50 characters or more in them
-matches one.
+Employers in these tests are invented, and their pages follow the shapes of saved pages. A
+few single demand sentences and job titles are close to those of real ads.
 
 Existing tests changed on purpose:
 - the page-reader fakes of [tests/test_brave.py](tests/test_brave.py) and
@@ -1949,17 +1943,15 @@ Existing tests changed on purpose:
   its summary;
 - the expected keys of a run's statistics gained `workday_legacy`.
 
-The full suite: 5,125 passed, 1 skipped, and 2 errors that happen on Windows only (an
+The full suite: 5,309 passed, 1 skipped, and 2 errors that happen on Windows only (an
 environment variable longer than Windows allows). Every module in [src/](src/) imports in a
 fresh interpreter.
 
 Read again offline on saved state:
 - the 7 web-search pages of 10 and 11 December that were not the ad all fail the page check
   (4 lists of jobs, 3 menus or home pages), and the 4 real ads pass;
-- the 3 Brave list pages and the menu page of 30 November to 4 December, and all 11 list or
-  menu pages among the 51 saved Brave rows, still fail;
-- of 1,191 saved real ads with line breaks, none reads as a list (4 did on the first
-  version of the check) and 8 read as no ad (21 did).
+- of 2,951 saved real ads of 500 characters or more, 2,887 pass: 5 read as a list of jobs
+  and 59 as a menu.
 
 Not measured: a production run with these changes.
 
