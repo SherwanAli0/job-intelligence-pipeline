@@ -114,3 +114,20 @@ class TestARemarkIsNoTown:
         assert world([_new_ad("koln1", "Köln, Germany (on-site)")]) is None
         (row,) = [r for r in _audit(world) if r["id"] == "koln1"]
         assert row["filter"] == "Already-digested filter" and INSURER in row["why"]
+
+
+# -- 3. the link of a role listed by hand (2026-12-17) -------------------------------------------------
+class TestTheLinkOfARoleListedByHand:
+    @pytest.mark.parametrize("one,two", [
+        ("https://careers.example.org/#/jobs/123", "https://careers.example.org/#/jobs/456"),
+        ("https://careers.example.org/app#!/job/AB", "https://careers.example.org/app#!/job/CD"),
+        ("https://careers.example.org/open#job-7", "https://careers.example.org/open#job-8"),
+        ("https://careers.example.org/job?id=1", "https://careers.example.org/job?id=2"),
+    ])
+    def test_two_ads_are_two_links(self, one, two):
+        assert not set(main._hand_links({"url": one})) & set(main._hand_links({"url": two}))
+
+    def test_an_anchor_and_tracking_parameters_do_not_make_another_ad(self):
+        plain = main._hand_links({"url": "https://careers.example.org/job/7"})
+        for same in ("https://www.careers.example.org/job/7/?utm_source=x", "https://careers.example.org/job/7#apply"):
+            assert set(main._hand_links({"url": same})) & set(plain)

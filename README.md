@@ -206,7 +206,7 @@ the repository.
 | [handler.py](src/handler.py) / [storage.py](src/storage.py) | AWS entrypoint, S3 state and the overlap claim guard |
 | [secrets_loader.py](src/secrets_loader.py) / [metrics.py](src/metrics.py) | SSM secrets into the environment; optional CloudWatch metrics |
 | [robots.py](src/robots.py) / [robots_audit.py](src/robots_audit.py) | robots.txt rules every scraper request is checked against, and the audit that lists what they do not allow |
-| [tests/](tests/) | 5,311 offline tests (`pytest --collect-only -q`, 2026-12-17), run on every push to `main` and every pull request |
+| [tests/](tests/) | 5,319 offline tests (`pytest --collect-only -q`, 2026-12-17), run on every push to `main` and every pull request |
 | [data/](data/) | The two state files the rollback workflow commits: a snapshot from July 2026, production state lives in S3 |
 | [examples/](examples/) | Fictional profile file that shows the schema of the private one |
 | [aws/](aws/) | Task, schedule and IAM definitions, and `run-now.ps1` for a manual run |
@@ -1774,7 +1774,7 @@ gives the code of 10 December.
   and the filter judges it then. When its attempts end it is judged on its title, and a title
   that says full-time is judged at once, as is one the lane's own title screen would not ask
   for ("Head of Finance"). At most 20 such pages are asked in a run, the oldest first, after
-  every other page, and none once LinkedIn has refused. At most 100 such cards are kept, and
+  every other page, and none while LinkedIn refuses them. At most 100 such cards are kept, and
   they are the first cut at the file's cap of 300, so they push no other row out.
   `JOBHUNTER_FORM_WAITS_FOR_TEXT`.
 - **Two request paths outside the robots guard** ([liveness.py](src/liveness.py),
@@ -1910,14 +1910,14 @@ What the changes cannot do:
   - the scoring model after 15 December;
   - student searches for the older Workday source.
 
-**Measured in tests.** Fourteen new files hold 819 tests. In brackets: the number of tests,
+**Measured in tests.** Fourteen new files hold 827 tests. In brackets: the number of tests,
 then how many failed on the code before.
 - [tests/test_fixes_1211_charset.py](tests/test_fixes_1211_charset.py) (80, 74 failed)
-- [tests/test_fixes_1211_german.py](tests/test_fixes_1211_german.py) (220, 87 failed)
+- [tests/test_fixes_1211_german.py](tests/test_fixes_1211_german.py) (223, 90 failed)
 - [tests/test_fixes_1211_by_hand_rows.py](tests/test_fixes_1211_by_hand_rows.py) (94, 82 failed)
 - [tests/test_fixes_1211_mail_log.py](tests/test_fixes_1211_mail_log.py) (30, 28 failed)
 - [tests/test_fixes_1211_filters.py](tests/test_fixes_1211_filters.py) (39, 25 failed)
-- [tests/test_fixes_1211_copies_and_sites.py](tests/test_fixes_1211_copies_and_sites.py) (13, 13 failed)
+- [tests/test_fixes_1211_copies_and_sites.py](tests/test_fixes_1211_copies_and_sites.py) (18, all failed)
 - [tests/test_fixes_1211_linkedin_handover.py](tests/test_fixes_1211_linkedin_handover.py) (26, 21 failed)
 - [tests/test_fixes_1211_waiting_cards.py](tests/test_fixes_1211_waiting_cards.py) (41, 30 failed)
 
@@ -1943,7 +1943,7 @@ Existing tests changed on purpose:
   its summary;
 - the expected keys of a run's statistics gained `workday_legacy`.
 
-The full suite: 5,309 passed, 1 skipped, and 2 errors that happen on Windows only (an
+The full suite: 5,317 passed, 1 skipped, and 2 errors that happen on Windows only (an
 environment variable longer than Windows allows). Every module in [src/](src/) imports in a
 fresh interpreter.
 

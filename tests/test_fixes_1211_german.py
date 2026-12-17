@@ -477,6 +477,9 @@ class TestAGermanItemTakenBackInItsOwnClause:
         "Gute Deutschkenntnisse Erfahrung mit Docker kein Muss",
         "Gute Deutschkenntnisse Teamgeist und Bereitschaft zu reisen",
         "Sehr gute Deutschkenntnisse in Wort und Schrift setzen wir voraus",
+        "Sehr gute Deutschkenntnisse erforderlich, idealerweise C1",
+        "Fließende Deutschkenntnisse erforderlich, um dir zu helfen",
+        "Verhandlungssichere Deutschkenntnisse sind unbedingt notwendig und idealerweise Erfahrung mit SAP",
     ])
     def test_a_demand_stays_one_also_before_a_softened_item(self, item):
         assert _demands(BEFORE + item)

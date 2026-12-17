@@ -1636,10 +1636,12 @@ def _glued_plus_heading(text: str, soft_start: int, soft_end: int) -> bool:
 # opened an item of its own, so the softener before it spared nothing and the ad was
 # dropped for German it does not demand. Such an item is read as on 10 December. Only
 # words in lower case may stand between German and the words that take it back, so
-# the softener of a later item does not count.
+# the softener of a later item does not count, and none that demands it
+# ("... erforderlich, idealerweise C1").
 _RE_ITEM_TAKEN_BACK = re.compile(
     r"[^.!?;:\n]{0,60}?(?:[Dd]eutsch|[Gg]erman)\w*(?:[ \t]+in[ \t]+Wort[ \t]+und[ \t]+Schrift)?"
-    r"(?:,?[ \t]+[a-zäöüß]+){0,4}?,?[ \t]+"
+    r"(?:,?[ \t]+(?!(?:erforderlich|zwingend|notwendig|n(?:ö|oe)tig|vorausgesetzt|unbedingt|unerl(?:ä|ae)sslich|required"
+    r"|mandatory|essential|setzen|erwarten)(?![\w-]))[a-zäöüß]+){0,4}?,?[ \t]+"
     r"(?:oder[ \t]+(?:die[ \t]+)?(?:Bereitschaft|Motivation|Lust|Interesse)(?![\w-])|or[ \t]+(?:the[ \t]+)?willingness"
     r"|helfen|erleichtern|idealerweise|kein[ \t]+Muss|keine[ \t]+(?:Voraussetzung|Pflicht))(?![\w-])")
 

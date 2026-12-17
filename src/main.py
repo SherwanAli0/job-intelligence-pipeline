@@ -3714,8 +3714,9 @@ _RE_HAND_TRACKING = re.compile(
 def _hand_links(j: dict) -> list:
     """The link of a row as the memory compares it: the hash every log uses
     (_url_hash), and since 2026-12-17 that of the link without "http(s)://", "www.",
-    a fragment, tracking parameters and a slash at its end. The rest of the query
-    stays: it can be the ad's id."""
+    an anchor, tracking parameters and a slash at its end. The rest of the query
+    stays: it can be the ad's id. So does a fragment that holds a digit or a path
+    ("#/jobs/123", "#!/job/AB12"): some career sites name the ad there."""
     import hashlib
     import urllib.parse
     plain = _url_hash(j)
@@ -3725,6 +3726,8 @@ def _hand_links(j: dict) -> list:
         u = urllib.parse.urlsplit(str(j.get("url")).strip().lower())
         query = "&".join(q for q in u.query.split("&") if q and not _RE_HAND_TRACKING.match(q))
         bare = re.sub(r"^www\.", "", u.netloc) + u.path.rstrip("/") + (f"?{query}" if query else "")
+        if re.match(r"[/!]", u.fragment) or re.search(r"\d", u.fragment):
+            bare += "#" + u.fragment
         return [plain, hashlib.md5(bare.encode()).hexdigest()]
     except ValueError:
         return [plain]
