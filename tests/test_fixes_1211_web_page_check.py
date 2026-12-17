@@ -361,6 +361,43 @@ class TestTheTitle:
         assert ad_page.title_matches("Junior Data Analyst", "Data Analyst (Junior)")
         assert ad_page.title_matches("Data Analyst", "Du arbeitest mit Senior Data Analysts zusammen.", text=True)
 
+    # Found on 17 December: a senior word anywhere in a heading, also in the employer's name, stopped the
+    # heading from naming its own job.
+    @pytest.mark.parametrize("title,heading", [
+        ("Junior/Senior Data Analyst (m/w/d)", "Data Analyst (m/w/d)"),
+        ("Werkstudent Data Analytics (m/w/d)", "Werkstudent Data Analytics (m/w/d) | Lead Group GmbH"),
+        ("Werkstudent Data Analytics (m/w/d)", "Werkstudent Data Analytics (m/w/d) - Head Office Bonn"),
+        ("Working Student Data", "Working Student Data at Principal Financial"),
+        ("Werkstudent IT", "Werkstudent IT (m/w/d) | Sr. Müller GmbH"),
+        ("Junior Data Analyst", "(Junior) Data Analyst / Senior Data Analyst (m/w/d)"),
+        ("Data Analyst (m/w/d)", "Lead Group GmbH – Data Analyst (m/w/d)"),              # the employer first
+        ("Data Analyst", "Data Analyst (m | w | d) bei Head Office AG"),
+        ("Data Analyst", "Data Analyst @ Senior Living"),
+        ("Werkstudent (m/w/d)", "Werkstudent (m/w/d) | Lead Group GmbH"),                # role words only
+        ("Data Analyst", "Junior/Senior Data Analyst (m/w/d)"),
+        ("Junior/Senior Data Analyst", "Junior Data Analyst (m/w/d)"),
+        ("Werkstudent Data Management", "Werkstudent Lead Data Management (m/w/d)")])
+    def test_a_senior_word_counts_only_in_the_title_and_alone(self, title, heading):
+        assert ad_page.title_matches(title, heading)
+
+    @pytest.mark.parametrize("title,heading", [
+        ("Data Analyst", "Senior Data Analyst (m/w/d) | Muster GmbH"),
+        ("Data Analyst", "Muster GmbH | Senior Data Analyst (m/w/d)"),
+        ("Werkstudent Data Engineering", "Lead Data Engineer (m/w/d) at Muster"),
+        ("Consultant Data & AI", "Senior Consultant - Data & AI (m/w/d)"),
+        ("Data Engineer", "Data Engineer - Senior (m/w/d)"),
+        ("Senior Data Engineer", "Data Engineer | Lead Group GmbH")])                    # the employer is no senior job
+    def test_a_senior_heading_with_a_site_behind_it_still_names_another_job(self, title, heading):
+        assert not ad_page.title_matches(title, heading)
+
+    def test_an_employers_name_with_a_senior_word_keeps_the_ad_an_ad(self, monkeypatch):
+        title = f"{SIMILAR_TITLE} | Lead Group GmbH"
+        page = _html(title, f"<main>{_SIMILAR_BODY}</main>")
+        monkeypatch.setattr(scrapers, "_guarded_get", Site({URL_LAB: page}).get)
+        (text, why), facts, raw = _judge(URL_LAB, SIMILAR_TITLE)
+        assert facts["heads"][0] == title and "Werkstudent Visual Design (m/w/d)" in raw
+        assert why == "" and text == raw
+
     def test_abbreviations_compounds_and_their_translations(self):
         assert ad_page.title_matches("Werkstudent BI", "Werkstudent Business Intelligence (m/w/d)")
         assert ad_page.title_matches("Working Student Business Intelligence", "Werkstudent BI")
@@ -484,6 +521,172 @@ class TestAnAdThatCarriesAListOfTitles:
         assert (text, why) == ("", ad_page.WHY_LIST)
 
 
+# Lists of jobs whose snippets carry the headings of an ad ("Aufgaben", "Profil"): between 11 and 17 December
+# the rule for an ad with a block of similar jobs took them for the ad. Two such pages are saved, a board for
+# student jobs in one town and an English-language board; these copy their shapes with invented lines.
+TOWN_TITLE = "Studentenjobs & Minijobs in Beispielstadt | Dein Studentenjob - 2027"
+_KINDS_OF_JOB = ["Jobs", "Minijobs", "Nebenjobs", "Aushilfsjobs", "Teilzeitjobs", "Homeoffice-Jobs", "Studentenjobs"]
+TOWN_LIST = _html(TOWN_TITLE, "<main>" + _lines(
+    "nebenbei-beispiel.de", "Die Börse für kleine Jobs", *_KINDS_OF_JOB, "Für Firmen", "Anzeige aufgeben", "Preise",
+    "Anmelden", "Hilfe", "Kontakt", "Impressum", "Studentenjobs in Beispielstadt: der passende Job um die Ecke",
+    "12 Studentenjobs gefunden", "Suchwort", *[f"{kind} in Beispielstadt" for kind in _KINDS_OF_JOB[1:6]], "Ort",
+    "Studentenjobs rund um Beispielstadt:", *[f"Studentenjobs in {town} ({n})" for town, n in (
+        ("Musterhausen", 41), ("Neudorf (See)", 18), ("Altstadt", 63), ("Bergheim (Wald)", 27))],
+    "Umkreis 5 km 10 km 25 km", "Suchen", "Job 1 - 12 von 12", "Campuskraft Studentenjob",
+    "Studentenjob in Beispielstadt: Aushilfe an der Kasse (m/w/d) im Baumarkt (Job Id #40117)",
+    "Studentenjob in Beispielstadt - Du suchst neben den Vorlesungen eine", "Arbeit, die in deinen Stundenplan passt?",
+    "Dann komm an unsere Kasse. Wir zeigen dir alles,", "was du brauchst, auch ohne Vorwissen.",
+    "Du arbeitest 12 bis 18 Stunden in der Woche.", "DAS BIETEN WIR DIR:", "* 15,40 Euro in der Stunde, Zuschläge am Abend",
+    "* Anmeldung in wenigen Minuten am Handy, ...", "Studentenjobs in Beispielstadt", "07.12.2026",
+    "Muster Zeitarbeit Studentenjob", "Studentenjob in Beispielstadt: Lohnbuchhalter (m/w/d) (Job Id #7-22-90455)",
+    "Studentenjob in Beispielstadt - Lohnbuchhalter", "(m/w/d)", "Direkt bei unserem Kunden, Beginn: sofort", "Aufgaben",
+    "* Vorbereitung der monatlichen Löhne", "* Pflege der Personalakten im System", "* Fragen der Belegschaft beantworten",
+    "Profil", "* Kaufmännische Lehre oder Studium mit", "Schwerpunkt Personal", "* Sorgfalt im Umgang mit Zahlen") + "</main>")
+BOARD_TITLE = "working student Germany English-speaking jobs in Cologne"
+BOARD_LIST = _html(BOARD_TITLE, "<main>" + _lines(
+    "search", "180 working student Germany English-speaking jobs in Cologne", "More languages [+] order: best match · latest",
+    "Insurance Advisor (English) in Cologne", "Maxi Beispiel", "Köln", "December 7", "part-time", "no experience",
+    "you hold a student visa or a work permit. ... steady support while you learn the trade from day one",
+    "## What you bring", "* Interest in insurance and in talking to people ... open mind", "* 15 hours a week or more",
+    "## What you will do", "* Talk to clients who are new in Germany about the cover they need", "More jobs at Maxi Beispiel",
+    "Insurance Advisor Köln", "report a problem",
+    *[line for title, firm, place in (
+        ("Junior Cloud Consultant (m/f/d)", "Beispiel Cloud GmbH", "Köln"),
+        ("Customer Support Manager (m/f/d)", "MUSTER AI LIMITED", "Köln, Bonn, Berlin"),
+        ("Internship in Corporate Banking: Trade Finance (f/m/x)", "Beispielbank AG", "Köln"),
+        ("Treasury Analyst - Cash and Funding (f/m/x)", "Muster Direktbank", "Köln"))
+      for line in (title, firm, place, "December 4", "student",
+                   "A friendly team with short paths, flexible hours and room for your own ideas ...", "report a problem")])
+    + "</main>")
+
+# Pages built on 11 December that are no ad and passed as one; every one has the lines of a section.
+_FILL = ("Die Beispiel Gruppe arbeitet an vielen Orten in Deutschland und freut sich über neue Gesichter in allen "
+         "Abteilungen, vom Lager bis zur Entwicklung.\n") * 4
+_AREAS = ("Controlling", "Marketing", "Vertrieb", "Einkauf", "Logistik", "Personal", "Recht")
+_CARDS = "\n".join(f"Werkstudent {area} (m/w/d)\nBeispiel {n} GmbH\nBonn\nAufgaben\nDu hilfst dem Team {area} bei der Arbeit ...\n"
+                   "Profil\nEin passendes Studium ...\nmehr" for n, area in enumerate(_AREAS))
+_OTHER_JOBS = ("Werkstudent (m/w/d) Einkauf\nPraktikant (m/w/d) Vertrieb\nTrainee (m/w/d) Finanzen\n"
+               "Referent (m/w/d) Steuern\n")
+GOVERNANCE = "Werkstudent (m/w/d) Data Governance"
+LISTS_WITH_SECTIONS = [
+    pytest.param("Werkstudent Jobs in Bonn", "Werkstudent Jobs in Bonn - 57 Treffer | Beispielbörse",
+                 f"57 Treffer\n{_CARDS}\n{_FILL}", id="reported by the list's name"),
+    pytest.param("Werkstudent Controlling (m/w/d)", "Werkstudent Controlling (m/w/d) und weitere Jobs in Bonn",
+                 f"{_CARDS}\n{_FILL}", id="reported by its first job"),
+    pytest.param("Werkstudent Controlling (m/w/d)", "Werkstudent Controlling (m/w/d)",
+                 f"{_CARDS}\n{_FILL}", id="first job, and a heading that names only that job"),
+    pytest.param("Data Analyst", "Data Analyst Jobs | Beispielportal",
+                 "Was macht ein Data Analyst?\nAufgaben\nEin Data Analyst wertet Zahlen aus.\nAnforderungen\n"
+                 f"Studium, SQL, Python.\n{_FILL}Aktuelle Anzeigen\n{_OTHER_JOBS}{_FILL}", id="a category page"),
+    pytest.param("Werkstudent Marketing", "Werkstudent Marketing: Aufgaben, Gehalt, Jobs",
+                 "Aufgaben\nEin Werkstudent im Marketing plant Beiträge und wertet sie aus.\nVoraussetzungen\n"
+                 f"Ein Studium.\nBenefits\nNähe zur Praxis.\n{_FILL}{_OTHER_JOBS}{_FILL}", id="a guide to a job"),
+    pytest.param(GOVERNANCE, f"{GOVERNANCE} | Karriere bei Beispiel",
+                 f"Karriere\nBenefits\nProfil anlegen\nJobsuche\nStudierende\n{_FILL}Ähnliche Stellen\n{_OTHER_JOBS}{_FILL}",
+                 id="a site's header: profil anlegen"),
+    pytest.param(GOVERNANCE, GOVERNANCE, f"Start\nBenefits\nStandorte\nUnser Profil\n{_FILL}{_OTHER_JOBS}{_FILL}",
+                 id="a site's header: unser profil"),
+    pytest.param(GOVERNANCE, GOVERNANCE, f"Start\nBenefits\nKontakt\nAufgaben und Projekte\n{_FILL}{_OTHER_JOBS}{_FILL}",
+                 id="a site's header: aufgaben und projekte"),
+    pytest.param(GOVERNANCE, GOVERNANCE, f"Jobs\nUnsere Benefits\nIhr Profil bearbeiten\n{_FILL}{_OTHER_JOBS}{_FILL}",
+                 id="a site's header: ihr profil bearbeiten"),
+    pytest.param(GOVERNANCE, GOVERNANCE, f"Start\nBenefits\nProfil\nAnmelden\nMerkliste\n{_FILL}{_OTHER_JOBS}{_FILL}",
+                 id="a site's header: an account link with the bare word"),
+    pytest.param("Werkstudent KI (m/w/d)", "Werkstudent KI (m/w/d)",
+                 "Jobs\nWerkstudent Einkauf (m/w/d)\nPraktikant Vertrieb (m/w/d)\nTrainee Finanzen (m/w/d)\n"
+                 "Referent Steuern (m/w/d)\nWerkstudent Einkauf (m/w/d)\nBeispiel GmbH\nBonn\nDeine Aufgaben\n"
+                 f"Du pflegst die Bestellungen unserer Werke.\nDein Profil\nEin Studium der BWL.\n{_FILL}",
+                 id="the sections of another job"),
+    pytest.param("Working Student Data (m/f/d)", "Working Student Data (m/f/d)", "\n".join(
+        f"{job}\nExample {n} Ltd\nBerlin\n{tasks}\nSupport the team in its daily work ...\n"
+        f"{profile}\nA degree in progress that fits ..." for n, (job, tasks, profile) in enumerate((
+            ("Finance Intern", "Your tasks", "Your profile"), ("Marketing Assistant", "Responsibilities", "Requirements"),
+            ("Sales Manager", "What you will do", "What you bring"), ("Legal Intern", "Tasks", "Qualifications"),
+            ("Purchasing Specialist", "Your role", "Who you are"), ("Logistics Coordinator", "Key tasks", "About you"),
+            ("Controlling Trainee", "Duties", "Profile")))), id="titles without a gender mark"),
+    pytest.param("Werkstudent:in Datenanalyse", "Werkstudent:in Datenanalyse",
+                 "Werkstudent:in Einkauf in Bonn.\nPraktikant:in Vertrieb in Köln.\nAbsolvent:in Finanzen in Bonn.\n"
+                 f"{_FILL}Bewerbung und Studium\n", id="titles that end in a full stop"),
+]
+
+# Real ads beside them, each with a block of other titles: they stay ads.
+_SIMILAR_BLOCK = "Ähnliche Stellen\n" + _OTHER_JOBS
+_BODY = ("Deine Aufgaben\nDu baust Auswertungen für unsere Werke in Bonn und Köln.\nDein Profil\n"
+         f"Ein laufendes Studium der Informatik.\nWir bieten\nFreie Tage vor jeder Prüfung.\n{_FILL}")
+ADS_WITH_A_LIST = [
+    pytest.param(GOVERNANCE, f"{GOVERNANCE} | Jobs bei Beispiel", _BODY, id="jobs stands in the site's name"),
+    pytest.param(GOVERNANCE, f"Jobs - {GOVERNANCE} - Beispiel AG", _BODY, id="jobs stands before the title"),
+    pytest.param("Studentische Hilfskraft Data Science (2 Stellen)", "Studentische Hilfskraft Data Science - 2 Stellen",
+                 _BODY, id="an ad for two people"),
+    pytest.param(GOVERNANCE, GOVERNANCE, f"Werkstudent Data Governance\n(m/w/d)\nBonn\n{_BODY}", id="the mark on a line of its own"),
+    pytest.param("Werkstudent (m/w/d) Data Governance und Metadaten im Bereich Digitale Verwaltung",
+                 "Werkstudent (m/w/d) Data Governance und Metadaten im Bereich Digitale Verwaltung",
+                 f"Werkstudent Data Governance (m/w/d)\nBeispiel AG\nBonn\n{_BODY}", id="the short form of the title in the text"),
+    pytest.param(GOVERNANCE, GOVERNANCE, "Zu deinen Aufgaben zählen\nAuswertungen für unsere Werke in Bonn und Köln\n"
+                 f"Anforderungen und Qualifikationen\nEin laufendes Studium der Informatik\n{_FILL}", id="longer headings"),
+    pytest.param("Working Student Data (m/f/d)", "Working Student Data (m/f/d)",
+                 "Key tasks and responsibilities\nBuild reports for our plants in Bonn and Cologne\nSkills and qualifications\n"
+                 f"An ongoing degree in computer science\nBenefits\nTime off before every exam\n{_FILL}", id="english headings"),
+    pytest.param("Praktikum Technik (m/w/d)", "Praktikum Technik (m/w/d)",
+                 "Möglich in diesen Berufen:\nMechatroniker (m/w/d)\nElektroniker für Geräte (m/w/d)\nIndustriekaufmann (m/w/d)\n"
+                 "Technischer Systemplaner (m/w/d)\nDein Profil\nDu bist neugierig auf Technik und arbeitest gern mit den Händen.\n"
+                 f"Wir bieten\nEinblicke in alle Werkstätten\n{_FILL}", id="the trades right above the profile"),
+]
+
+
+class TestAListWithSectionsInItsSnippets:
+    @pytest.mark.parametrize("page,title", [(TOWN_LIST, TOWN_TITLE), (BOARD_LIST, BOARD_TITLE)], ids=["town", "board"])
+    def test_the_two_saved_list_pages_go_by_hand_again(self, monkeypatch, page, title):
+        monkeypatch.setattr(scrapers, "_guarded_get", Site({URL_LAB: page}).get)
+        (text, why), facts, raw = _judge(URL_LAB, title)
+        assert ad_page.title_matches(title, facts["heads"][0]) and ad_page.reads_as_ad(raw)
+        assert (text, why) == ("", ad_page.WHY_LIST)
+
+    @pytest.mark.parametrize("title,heading,text", LISTS_WITH_SECTIONS)
+    def test_a_list_or_header_with_the_words_of_a_section_is_no_ad(self, title, heading, text):
+        facts = {"kind": "page", "heads": [heading], "postings": []}
+        assert ad_page.title_matches(title, heading)                     # the page is headed by the job
+        assert ad_page.verdict(title, text, facts) == ("", ad_page.WHY_LIST)
+
+    @pytest.mark.parametrize("title,heading,text", ADS_WITH_A_LIST)
+    def test_a_real_ad_with_a_block_of_other_jobs_stays_the_ad(self, title, heading, text):
+        facts = {"kind": "page", "heads": [heading], "postings": []}
+        text += _SIMILAR_BLOCK
+        assert ad_page.reads_as_list(text, title)                        # the block alone reads as a list
+        assert ad_page.verdict(title, text, facts) == (text, "")
+
+    def test_the_pages_title_decides_before_its_h1(self):
+        text = _BODY + _SIMILAR_BLOCK
+        def why(*heads):
+            return ad_page.verdict(GOVERNANCE, text, {"kind": "page", "heads": list(heads), "postings": []})[1]
+        assert why("Karriere | Beispiel", GOVERNANCE) == ""              # a <title> that says nothing of the job
+        assert why(f"Data Governance Jobs für Werkstudenten | Beispiel", GOVERNANCE) == ad_page.WHY_LIST
+        assert why(GOVERNANCE, "Weitere Data Governance Jobs") == ""     # an h2 over the block of similar jobs
+
+    def test_job_postings_of_this_job_only_name_the_page_too(self):
+        text = _BODY + _SIMILAR_BLOCK
+        own, other = {"title": GOVERNANCE, "text": "Kurz."}, {"title": "Werkstudent (m/w/d) Einkauf", "text": "Kurz."}
+        def why(*postings):
+            return ad_page.verdict(GOVERNANCE, text, {"kind": "page", "heads": ["Karriere"], "postings": list(postings)})[1]
+        assert why(own) == ""
+        assert why(own, other) == ad_page.WHY_LIST                       # the postings of a list
+
+    def test_what_names_a_list(self):
+        for title in ("Werkstudent Jobs in Bonn", "Studentenjobs & Minijobs in Beispielstadt", "Stellenangebote | Muster Personal",
+                      "Offene Stellen Data Science", "Data Science Werkstudent:in Jobs | Beispiel Beratung",
+                      "120 Stellen Werkstudent", "Data Science - 50 open positions"[:12] + " 50 Open Positions"):
+            assert ad_page.names_a_list(title), title
+        for title in (GOVERNANCE, f"{GOVERNANCE} | Jobs bei Beispiel", "Werkstudent IT - Stellenangebote Beispiel AG",
+                      "Studentische Hilfskraft IT - 2 Stellen", "Praktikum 2027 Stellen und Wege", "Werkstudent Jobsuche-Technik",
+                      "Working Student Data @ Example Jobs", ""):
+            assert not ad_page.names_a_list(title), title
+
+    def test_a_sentence_with_a_full_stop_is_no_title_line(self):
+        sentences = ("Praktikant:innen arbeiten in allen Abteilungen mit.\nEin Platz für Student:innen aller Fächer.\n"
+                     "Student:in der Informatik oder Mathematik.\nWerkstudent:innen bekommen 16 Euro in der Stunde.")
+        assert not ad_page.reads_as_list(sentences, "Werkstudent:in Datenanalyse")
+
+
 # Real ads that did not read as an ad (found on 11 December: 21 of the same 1,191 saved real ads).
 INSTITUTE_TITLE = "Studentische Hilfskraft Messdatenauswertung (m/w/d)"
 INSTITUTE_AD = _html(
@@ -498,14 +701,80 @@ INSTITUTE_AD = _html(
     "</ul></main>")
 
 
+# The ads of a consulting firm: short bold lines, the title three times in other words, and headings of its
+# own. 15 saved ads of this shape went by hand until 17 December, 14 as a menu and one as a list of jobs.
+AUDIT_TITLE = "Praktikant / Werkstudent IT-Prüfung - Banken und Fonds (m/w/d)"
+AUDIT_AD = _html(f"{AUDIT_TITLE} | Beispiel Prüfung", "<main>" + _lines(
+    "Du willst im Bereich", "Prüfung Banken", "die Finanzwelt von morgen mitgestalten?", "Dann komm zu uns als",
+    "Praktikant / Werkstudent Prüfung Systeme (m/w/d).", "Orte:", "Frankfurt (Main)", ", Köln", "und Hamburg",
+    "Dein Impact:", "Als", "Werkstudent / Praktikant Systeme (m/w/d)", "Systeme:",
+    "Du siehst dir an, wie Banken ihre Programme und Zugänge absichern, und hältst fest, was fehlt.", "Team:",
+    "Du arbeitest mit Menschen aus Technik und Wirtschaft und stellst Ergebnisse vor.", "Dein Skillset:", "Student:in",
+    "der Wirtschaftsinformatik, Informatik oder eines ähnlichen Fachs", "Deutsch und Englisch", "sicher in Wort und Schrift",
+    "Deine Chance:", "Verantwortung vom ersten Tag an", "Eine feste Ansprechperson (m/w/d)",
+    "Zeit für Prüfungen und ein Netz von Ehemaligen", "Noch Fragen?") + "</main>")
+
+# Pages that hold one of three words ("Arbeitsgebiet", "Tasks", "Voraussetzungen") and are no ad.
+PAGES_WITH_ONE_WORD = [
+    pytest.param("Werkstudent Informatik", "Angebote", "Angebote\nFilter\nArbeitsgebiet\nStandort\nVertragsart\n"
+                 f"Werkstudent Informatik\n{_FILL * 2}", id="a filter"),
+    pytest.param("Working Student Data", "Working Student Data - Example", f"Home\nProjects\nTasks\nTeam\nContact\n{_FILL * 2}",
+                 id="a tab"),
+    pytest.param("Praktikum Informatik", "Praktikum Informatik - Beispiel Hochschule",
+                 f"Praktikum Informatik\nVoraussetzungen\nModulhandbuch\nArbeitsgebiet\nKontakt\n{_FILL * 2}", id="a course"),
+    pytest.param("Werkstudent Informatik", "Werkstudent Informatik", f"Karriere\nDeine Chance\nStudierende\n{_FILL * 2}",
+                 id="a slogan"),
+]
+
+# Ads that arrive as one line, their headings glued into it, and texts without lines that are no ad.
+FLAT_ADS = [
+    "Arbeitszeit: Vollzeit Bewerben Aufgaben Pflege der Messdaten im Prüfstand Abstimmung mit der Werkstatt "
+    "Qualifikationen Laufendes Fach Maschinenbau oder Elektrotechnik Sicherer Umgang mit Tabellen",
+    "Beginn sofort oder nach Absprache.AufgabenAuswertung von Verkäufen und BeständenQualifikationDu rechnest gern",
+    "Start: 1 March. Responsibilities: keep our sensor data clean. Requirements: Python, curiosity and care.",
+    "Student gesucht. Anforderungen: Python und SQL, sonst nichts.",
+]
+FLAT_TEXTS = [
+    "Wir verwenden Cookies, um Ihre Erfahrung zu verbessern. Einige erfüllen technische Anforderungen, andere helfen uns, "
+    "ein Profil der Nutzung zu bilden. Sie können die Auswahl jederzeit ändern.",
+    "We use cookies to improve your experience and to meet legal requirements. You can change your choice at any time.",
+    "Auf der Seite finden Sie abwechslungsreiche Aufgaben für die Schule, nach Fächern sortiert, mit Lösungen zur Bewerbung.",
+    HOME_SENTENCE + " Mit Erfahrung aus zwanzig Jahren.",
+]
+
+
 class TestMoreShapesOfAnAd:
+    # Changed on 17 December: "Tasks" alone stood in this list. It is a tab of project sites too, and such a page
+    # read as an ad (TestAWordThatMenusShare), so the bare word needs a second sign now. "Welche Voraussetzungen
+    # musst du erfüllen?" and "Ihr konkretes Arbeitsgebiet" have one, the word to the reader.
     @pytest.mark.parametrize("heading", [
-        "Das erwartet Sie", "Was Sie bei uns tun", "**Das ist die Aufgabe**", "Tasks", "What you’ll bring",
+        "Das erwartet Sie", "Was Sie bei uns tun", "**Das ist die Aufgabe**", "Main tasks", "What you’ll bring",
         "What you'll need", "Über die Rolle", "Welche Voraussetzungen musst du erfüllen?", "Ihr konkretes Arbeitsgebiet",
         "Hier sorgen Sie für Veränderung", "Hiermit bringst Du Dich ein", "Was wir für Sie bereithalten",
-        "Dafür brauchen wir Sie", "Das zeichnet dich aus", "Das lernst du bei uns"])
+        "Dafür brauchen wir Sie", "Das zeichnet dich aus", "Das lernst du bei uns",
+        "Dein Impact:", "**Dein Skillset**", "DAS IST DER JOB"])
     def test_a_heading_of_these_shapes_marks_an_ad(self, heading):
         assert ad_page.reads_as_ad(f"Ein Absatz über die Firma und ihre Kunden.\n{heading}\nEin Punkt der Liste.")
+
+    def test_an_ad_with_impact_and_skillset_headings_is_scored(self, monkeypatch):
+        monkeypatch.setattr(scrapers, "_guarded_get", Site({URL_LAB: AUDIT_AD}).get)
+        (text, why), facts, page = _judge(URL_LAB, AUDIT_TITLE)
+        assert ad_page.reads_as_list(page, AUDIT_TITLE)                  # three lines with a mark name it in other words
+        assert why == "" and text == page
+        assert not ad_page.reads_as_ad("Dein Impact zählt bei uns jeden Tag\nWir freuen uns auf dich.")      # a slogan
+
+    @pytest.mark.parametrize("text", FLAT_ADS)
+    def test_headings_glued_into_one_line_are_signs_of_an_ad(self, text):
+        assert ad_page.reads_as_ad(text)
+
+    @pytest.mark.parametrize("text", FLAT_TEXTS)
+    def test_the_same_words_inside_a_sentence_are_none(self, text):
+        assert not ad_page.reads_as_ad(text)
+
+    def test_one_glued_heading_is_not_enough(self):
+        assert not ad_page.reads_as_ad("Die Beispiel GmbH aus Bonn sucht Hilfe im Lager. Anforderungen: pünktlich sein.")
+        lined = "\n".join(["Beispiel GmbH", "Bonn", "Köln", "Essen", "Hamburg"])
+        assert not ad_page.reads_as_ad(lined + "\nIm Text steht weit hinten in der Zeile noch Aufgaben Pflege und Profil Sorgfalt.")
 
     def test_only_on_a_heading_line(self):
         assert not ad_page.reads_as_ad("Das erwartet Sie bei unserem Sommerfest im Park: Musik, Essen und viele "
@@ -525,6 +794,20 @@ class TestMoreShapesOfAnAd:
         monkeypatch.setattr(scrapers, "_guarded_get", Site({URL_LAB: INSTITUTE_AD}).get)
         (text, why), facts, page = _judge(URL_LAB, INSTITUTE_TITLE)
         assert why == "" and text == page and "Hiermit bringst Du Dich ein" in text
+
+
+class TestAWordThatMenusShare:
+    @pytest.mark.parametrize("title,heading,text", PAGES_WITH_ONE_WORD)
+    def test_one_of_these_words_alone_marks_no_ad(self, title, heading, text):
+        facts = {"kind": "page", "heads": [heading], "postings": []}
+        assert ad_page.verdict(title, text, facts) == ("", ad_page.WHY_MENU)
+
+    @pytest.mark.parametrize("title,heading,text", PAGES_WITH_ONE_WORD)
+    def test_with_an_ad_phrase_beside_it_it_does(self, title, heading, text):
+        text += "Schicke uns deine Bewerbung bis Ende Januar.\n"
+        facts = {"kind": "page", "heads": [heading], "postings": []}
+        assert not ad_page.reads_as_ad("Schicke uns deine Bewerbung bis Ende Januar.")                   # one phrase
+        assert ad_page.verdict(title, text, facts) == (text, "")
 
 
 # -- 2. The pages of 10 and 11 December ------------------------------------------------------------
