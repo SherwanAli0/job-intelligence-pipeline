@@ -78,7 +78,7 @@ class TestACopyWhosePageIsNotTheAd:
 class TestARemarkIsNoTown:
     @pytest.mark.parametrize("location,towns", [
         ("Bonn, Germany (on-site)", {"bonn"}),
-        ("Köln, Germany (flexible: partly on-site, partly remote)", {"koln"}),
+        ("Köln, Germany (flexible: partly on-site, partly at home)", {"koln"}),
         ("Germany (site not stated in result)", set()),
         ("Bonn office", {"bonn"}),
         ("Düsseldorf, North Rhine-Westphalia, Germany", {"dusseldorf"}),

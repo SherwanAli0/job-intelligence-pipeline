@@ -1,7 +1,7 @@
 """Two filter fixes of 11 December 2026.
 
-1. MastersFilter: in an internship or student job, "the first master's degree may not have been completed
-   before/during the entire internship" asks for someone still studying. A finished-word counts only in the
+1. MastersFilter: in an internship or student job, "your master's degree may not have been completed by the
+   start or during the internship" asks for someone still studying. A finished-word counts only in the
    degree's own clause and only without a negation before it; "a completed master's degree is required"
    still drops, and so does a junior role whose master's must be completed.
 2. Focus-area filter: "Germany (site not stated in result)" and the like are a place not known, as a bare
@@ -20,9 +20,9 @@ import main
 ENGLISH = ("We are an international team and our working language is English. "
            "In this role you build data pipelines and machine learning models with Python and SQL, "
            "and you support the analytics team with dashboards and reports. ")
-NOT_YET = "The first master's degree may not have been completed before/during the entire internship."
+NOT_YET = "Your master's degree may not have been completed by the start or during the internship."
 AUDIT_PLACES = ("Germany (site not stated in result)", "Germany (location not confirmed in snippet)",
-                "Germany (location not stated in the search result)")
+                "Germany (location not stated in a search result)")
 
 
 @pytest.fixture(autouse=True)
@@ -132,7 +132,7 @@ class TestAPlaceWithARemark:
         assert j["_form"] == "student" and j["_where"] == "ON-SITE"
         assert kept and j["_where_unknown"] is True
 
-    @pytest.mark.parametrize("location", ["Germany (several offices; NRW offices to be confirmed in ad)",
+    @pytest.mark.parametrize("location", ["Germany (several offices; NRW ones to be confirmed in the ad)",
                                           "Deutschland (Standort unbekannt)", "Germany (multiple locations)",
                                           "Germany (tbd)", "Germany (various sites, not named"])
     def test_other_remarks_of_the_kind_are_kept(self, location):
@@ -165,7 +165,7 @@ class TestAPlaceWithARemark:
         assert not _focus(AUDIT_PLACES[0])[0]
 
     def test_a_row_to_check_by_hand_with_such_a_place_is_listed(self, monkeypatch):
-        row = dict(_job("Werkstudent Prompting & Operative KI Einführung (w/m/d)", location=AUDIT_PLACES[2],
+        row = dict(_job("Werkstudent Prompting & Praktische KI Einführung (w/m/d)", location=AUDIT_PLACES[2],
                         id="hand1", source="ClaudeWebSearch", url="https://careers.example.net/jobs/ws-1",
                         company="Beispiel Beratung"),
                    description="Werkstudent Prompting und KI Einführung, Teilzeit.", _by_hand=True)
