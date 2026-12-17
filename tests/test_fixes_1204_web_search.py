@@ -105,7 +105,15 @@ def _isolated(monkeypatch, tmp_path):
                  "JOBHUNTER_WEB_SEARCH_SEARCHERS", "JOBHUNTER_BRAVE_OFF_UNTIL", "JOBHUNTER_SLOW_SOURCE_HOURS"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-test-dummy")
-    monkeypatch.setattr(scrapers, "_fetch_full_description", lambda url: PAGE_TEXT)
+
+    def page(url, once=None, facts=None):
+        # 2026-12-11: the page check (ad_page.verdict) takes this text for the
+        # ad, as it takes an applicant system's own answer; the check itself is
+        # tested in tests/test_fixes_1211_web_page_check.py.
+        if facts is not None:
+            facts["kind"] = "api"
+        return PAGE_TEXT
+    monkeypatch.setattr(scrapers, "_fetch_full_description", page)
 
     def no_real_client():
         raise AssertionError("a test reached the real API client")
@@ -308,7 +316,9 @@ class TestLinksAndRows:
         monkeypatch.setattr(scrapers, "_fetch_full_description", lambda url: "")
         client = FakeClient(_answer([_posting(URL_A, summary="Working student, data science, Bonn.")]))
         (row,) = _run(monkeypatch, client)
-        assert row["_by_hand"] is True
+        # 2026-12-11 (follow-up): with the page check on, such a row carries the reason (_page_not_ad) instead of
+        # _by_hand, and main lists it by hand after the checks on its summary (test_fixes_1211_rows_not_ad.py).
+        assert row["_page_not_ad"] == "too little text" and "_by_hand" not in row
         assert row["description"] == "Working student, data science, Bonn."
         assert web_search.REPORT["rows_by_hand"] == 1
 

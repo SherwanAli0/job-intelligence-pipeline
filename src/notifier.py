@@ -4,6 +4,7 @@ notifier.py - delivers scored job results via Gmail (HTML digest) and/or Notion.
 
 import html
 import os
+import re
 import smtplib
 from datetime import date, datetime, timezone
 from email.mime.multipart import MIMEMultipart
@@ -140,9 +141,10 @@ def _by_hand_html(by_hand: list[dict] | None) -> str:
         return (f'<a href="{escape(url, quote=True)}" style="color:#1d4ed8;text-decoration:none;">'
                 f'{title}</a>')
     # A row whose ad text could not be fetched in its last attempt says so
-    # (2026-12-09, follow-up: main._body_retry_rows).
+    # (2026-12-09, follow-up: main._body_retry_rows). A web-search or Brave row
+    # whose page was not the ad says why, in its own note (2026-12-11, _hand_note).
     def text_note(j):
-        note = str(j.get("_text_note") or "")
+        note = str(j.get("_text_note") or j.get("_hand_note") or "")
         return (f'<br><span style="color:#6b7280;font-size:12px;">{escape(note)}</span>'
                 if note else "")
     items = "".join(
@@ -531,6 +533,62 @@ def _build_html(jobs: list[dict], warnings: list[str] | None = None,
 _SMTP_RETRY_WAITS = (5, 20, 0)
 
 
+# The run log names the recipient by its first letter and its domain (2026-12-11):
+# every "[Email] Sent digest" line printed the full address (7 lines in the 12 runs
+# of 10 to 11 December), and the logs are read and kept outside the mailbox.
+# JOBHUNTER_LOG_RECIPIENT=full prints the address as before.
+def _recipient_for_log(to) -> str:
+    if os.environ.get("JOBHUNTER_LOG_RECIPIENT", "masked").strip().lower() == "full":
+        return str(to)
+    shown = []
+    for address in str(to or "").split(","):
+        address = address.strip()
+        if not address:
+            continue
+        name, at, domain = address.rpartition("@")
+        shown.append(f"{name[:1]}***@{domain}" if at else f"{address[:1]}***")
+    return ", ".join(shown)
+
+
+# A failed send printed the server's answer as it came (2026-12-11, follow-up): a refused
+# recipient named the address in full, a refused sender or message the account, up to three
+# times and again in the "[Email] Failed" line. Every address in such a text is now shown as
+# the recipient is: the sender and each recipient, and any other address the answer holds.
+# JOBHUNTER_LOG_RECIPIENT=full prints the answer as it came.
+# 2026-12-17: also an account without "@", the part before the "@" alone, an address
+# written with "%40", "=40" or "(at)", and one whose host has no dot or stands in
+# brackets. Only the first _ERROR_LOG_CHARS characters of an answer are printed, which
+# also bounds the time the pattern takes on a long text without blanks.
+_ERROR_LOG_CHARS = 2000
+_RE_ADDRESS = re.compile(r"([\w.+\-]+)(?:@|%40|=40|\s?[(\[]at[)\]]\s?)(\[[^\]\s]+\]|[\w\-]+(?:\.[\w\-]+)*)", re.IGNORECASE)
+
+
+def _error_for_log(error, *addresses) -> str:
+    """The text of a failed send for the log, with the sender and the recipients
+    (`addresses`, each one or several separated by commas) and any other address
+    in it shown by first letter and domain (_recipient_for_log). It never raises:
+    it is printed between two attempts to send."""
+    try:
+        text = str(error)
+        if os.environ.get("JOBHUNTER_LOG_RECIPIENT", "masked").strip().lower() == "full":
+            return text
+        known = {a.strip() for value in addresses for a in str(value or "").split(",") if a.strip()}
+        for address in sorted(known, key=len, reverse=True):          # a longer address first
+            shown = _recipient_for_log(address)
+            if "@" in address:
+                text = re.sub(re.escape(address), lambda m: shown, text, flags=re.IGNORECASE)
+        if len(text) > _ERROR_LOG_CHARS:
+            text = text[:_ERROR_LOG_CHARS].rpartition(" ")[0] + " ..."
+        text = _RE_ADDRESS.sub(lambda m: f"{m.group(1)[:1]}***@{m.group(2)}", text)
+        # What is left of a known address: its account name alone (2026-12-17).
+        for name in sorted({a.partition("@")[0] for a in known}, key=len, reverse=True):
+            if len(name) >= 4:
+                text = re.sub(rf"(?<![\w.]){re.escape(name)}(?!\w)", lambda m: f"{name[:1]}***", text, flags=re.IGNORECASE)
+        return text
+    except Exception:
+        return f"{type(error).__name__} (its text is left out of the log)"
+
+
 def send_email(jobs: list[dict], warnings: list[str] | None = None,
                notes: list[str] | None = None, by_hand: list[dict] | None = None) -> bool:
     """Send the digest. Returns True only on confirmed delivery - main.py uses
@@ -578,20 +636,23 @@ def send_email(jobs: list[dict], warnings: list[str] | None = None,
                 server.sendmail(gmail_user, gmail_to, msg.as_string())
                 sent = True
         except Exception as e:
+            # The server's answer can name the sender and the recipients: shown masked
+            # (2026-12-11, follow-up: _error_for_log).
             if not sent:
                 last_error = e
-                print(f"  [Email] attempt {attempt}/{len(_SMTP_RETRY_WAITS)} failed: {e}")
+                print(f"  [Email] attempt {attempt}/{len(_SMTP_RETRY_WAITS)} failed: "
+                      f"{_error_for_log(e, gmail_user, gmail_to)}")
                 if wait:
                     _time.sleep(wait)
                 continue
             # sendmail() returned, so Gmail accepted the message; only the
             # closing QUIT failed. Retrying here would send the digest twice.
-            print(f"  [Email] delivered; ignoring an error while closing: {e}")
+            print(f"  [Email] delivered; ignoring an error while closing: {_error_for_log(e, gmail_user, gmail_to)}")
         print(f"  [Email] Sent digest with {len(jobs)} jobs ({fresh_count} fresh"
-              + (f", {listed} to check by hand" if by_hand else "") + f") to {gmail_to}"
+              + (f", {listed} to check by hand" if by_hand else "") + f") to {_recipient_for_log(gmail_to)}"
               + (f" (attempt {attempt})" if attempt > 1 else ""))
         return True
-    print(f"  [Email] Failed: {last_error}")
+    print(f"  [Email] Failed: {_error_for_log(last_error, gmail_user, gmail_to)}")
     return False
 
 

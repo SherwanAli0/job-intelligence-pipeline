@@ -35,7 +35,7 @@ def _ok_payload(*urls):
 def _fast(monkeypatch):
     """No real sleeping, no real page fetches."""
     monkeypatch.setattr(scrapers.time, "sleep", lambda *_: None)
-    monkeypatch.setattr(scrapers, "_fetch_full_description", lambda url: "")
+    monkeypatch.setattr(scrapers, "_fetch_full_description", lambda url, **kw: "")   # kw: facts (2026-12-11)
     monkeypatch.setenv("BRAVE_API_KEY", "test-key")
 
 

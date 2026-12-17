@@ -945,7 +945,8 @@ def _text_fetch_waiting(need: list[dict]) -> list[dict]:
     the description of each row that gets a text and marks each row
     `_text_unasked` when no request for it was answered other than with a
     refusal (main._body_retry_update then keeps its count). Returns the rows
-    that got a text."""
+    that got a text. Since 2026-12-11 LinkedIn first waits out what the lane
+    still owed it (linkedin_handover_on)."""
     from collections import deque
     from concurrent.futures import FIRST_COMPLETED
     from concurrent.futures import wait as _wait_for
@@ -961,6 +962,7 @@ def _text_fetch_waiting(need: list[dict]) -> list[dict]:
     report = {"pages": len(need), "waits": 0, "waited_s": 0, "left_alone": {}, "time_left": 0,
               "linkedin_pace": round(pace[0], 1)}
     TEXT_FETCH_REPORT.clear()
+    handover = linkedin_handover_on()    # the wait the LinkedIn lane still owed (2026-12-11)
 
     def host_of(url: str) -> dict:
         name = _url_host(url)
@@ -976,9 +978,51 @@ def _text_fetch_waiting(need: list[dict]) -> list[dict]:
                               "started": float("-inf")}
             if _wd_refused_run(name):
                 h["left"] = report["left_alone"][name] = "it refused the Workday reader in this run"
+            elif li and handover:
+                take_over(h)
         else:
             h["names"].add(name)
+            if h.get("lane_left"):
+                with _BODY_LOCK:
+                    _TEXT_REFUSED.add(name)          # every LinkedIn name, as when it is left alone later
         return h
+
+    def take_over(h: dict) -> None:
+        """LinkedIn's entry takes over what the lane left (2026-12-11): a lane
+        that gave up leaves LinkedIn alone; the wait it still owed is waited out
+        before the first LinkedIn page (or LinkedIn is left alone when that wait
+        ends after this fetch's time), and LinkedIn's next refusal is the next
+        step of the lane's waits."""
+        owed = LINKEDIN_REPORT.get("wait_owed")
+        owed = owed if isinstance(owed, dict) else {}
+        # The wait still owed counts from now, when LinkedIn's entry is made, not
+        # from this fetch's start (2026-12-11, after the check of that day): an
+        # entry made late, when a board row goes on to its apply link on LinkedIn,
+        # had LinkedIn asked before the lane's wait was over.
+        now = clock.now()
+        try:
+            # on the lane's clock: time.monotonic, as the lane kept it
+            left_s = max(0.0, float(owed["until_mono"]) - _li_clock()) if owed else 0.0
+        except (KeyError, TypeError, ValueError):
+            left_s = 0.0
+        step = owed.get("ladder") if owed else LINKEDIN_REPORT.get("ladder_end")
+        if not isinstance(step, int) or isinstance(step, bool) or step < 0:
+            step = 0
+        # what was still owed when this fetch began, as its first ask is counted
+        report["linkedin_owed_s"] = round(min(left_s + (now - begun) if left_s else 0.0, 86400.0))
+        report["linkedin_first_ask_s"] = None
+        if owed.get("gave_up"):
+            h["lane_left"] = True
+            leave(h, f"LinkedIn refused the lane after {_LI_GIVE_UP_AFTER} waits without an answer in this run")
+            return
+        until = now + left_s
+        if until > deadline:
+            h["lane_left"] = True
+            leave(h, "the wait LinkedIn was owed ends after the text fetch's time")
+            return
+        h["carried"] = h["refusals"] = min(step, _TEXT_LEFT_AFTER - 1)
+        h["until"] = until
+        h["next"] = max(until, now + pace[0])
 
     def onward(item: dict) -> None:
         """On from the page just ended to the employer's own page, but only where
@@ -1024,7 +1068,9 @@ def _text_fetch_waiting(need: list[dict]) -> list[dict]:
         if h["li"]:
             pace[0], clean[0] = min(pace[0] * _LI_SLOWER, max(_LI_PACE, _LI_PACE_MAX)), 0
         if h["refusals"] >= _TEXT_LEFT_AFTER:
-            leave(h, f"it refused {h['refusals']} times")
+            carried = h.get("carried") or 0          # refusals taken over from the LinkedIn lane (2026-12-11)
+            leave(h, f"it refused {h['refusals']} times"
+                  + (f", {carried} of them in the LinkedIn lane" if carried else ""))
             return
         # A host that asks for a longer wait than this run gives (2026-12-10):
         # asked again after 240 s it would be asked before it said it may be.
@@ -1062,6 +1108,8 @@ def _text_fetch_waiting(need: list[dict]) -> list[dict]:
         left = _text_most(url) - item["made"][url]
         if h["li"]:
             h["next"] = float("inf")                  # one LinkedIn page at a time
+            if "linkedin_first_ask_s" in report and report["linkedin_first_ask_s"] is None:
+                report["linkedin_first_ask_s"] = round(now - begun, 1)    # 2026-12-11
         if h["li"] or item["calls"][url] > 1:
             left = min(left, 1)                       # every LinkedIn request at the pace; a second ask one request
         return item, url, (left, item["calls"][url] > 1), h["epoch"]
@@ -1198,6 +1246,14 @@ def _text_fetch_waiting(need: list[dict]) -> list[dict]:
               + (", ".join(f"{name} ({why})" for name, why in report["left_alone"].items()) or "none")
               + (f"; {report['time_left']} pages not asked in the text fetch's {limit:.0f}s"
                  if report["time_left"] else ""))
+    li = hosts.get("linkedin.com")
+    if li is not None and (report.get("linkedin_owed_s") or li.get("carried")):
+        # What the text fetch took over from the LinkedIn lane (2026-12-11).
+        first = report.get("linkedin_first_ask_s")
+        print(f"  [Body fetch] LinkedIn: {report.get('linkedin_owed_s') or 0}s of the lane's wait were still to run"
+              + (f", {li['carried']} refusals in a row taken over" if li.get("carried") else "")
+              + "; " + (f"its first page was asked {first:.0f}s after the text fetch began" if first is not None
+                        else "none of its pages was asked"))
     return got
 
 
@@ -2240,6 +2296,12 @@ def scrape_arbeitsagentur() -> list[dict]:
 # -- 8. Workday API (used by BMW, Siemens, Bosch, Telekom, SAP, etc.) ----------
 
 # Companies using Workday - format: (tenant, site, display_name)
+# 2026-12-11: the source below asks wd3 first, then wd5 and wd1, and a refusal
+# (429, 403, 451 or 503) from the first host it asks leaves the employer alone
+# for the run: an employer that lives on wd5 or wd1 is not read in a run in
+# which wd3 refuses it. The three below live on wd3 (their saved job links).
+# Before adding one that lives on wd5 or wd1, read its first log lines: "answers:
+# 403 x1 on <tenant>.wd3; left alone for the run" means it was not read at all.
 WORKDAY_TENANTS = [
     # -- Bonn commute belt (2026-08-15 regional sweep, verified live) ---------
     # Koblenz is 32-47 min from Bonn Hbf, and these two are the densest
@@ -2263,7 +2325,67 @@ WORKDAY_KEYWORDS = [
     "artificial intelligence", "data engineer", "NLP",
 ]
 
+# -- The older Workday source after a refusal (2026-12-11) ---------------------
+# For each of its six keywords this source asked wd3, wd5 and wd1 in turn and
+# went on after any answer other than 200, without a word in the log and without
+# a wait. It is no slow source, so it runs in every run (about 27 a day), and an
+# employer that refused could get up to 18 requests within seconds. "[Workday]
+# Covestro: 0 (check tenant/site or Cloudflare-blocked)" stood in 8 of the 12
+# runs of 10 to 11 December, with 17 to 20 jobs in the others, and what it was
+# answered was not logged. Now the data centres are asked in order only until
+# one answers 200, and then only that one for the other keywords. A refusal
+# (429, 403, 503, 451) leaves the employer alone for the rest of the run, no
+# other keyword and no other data centre, and goes to the later text fetch
+# (_wd_refuse), which then asks none of its pages. Any other answer (404, 400,
+# 422, ...) moves on to the next data centre while none has answered 200, and
+# with none left the employer ends. A 500, 502 or 504 moves on to the next data
+# centre for that keyword as well while none has answered 200 (2026-12-11,
+# follow-up: until then it ended the keyword, so an employer on wd5 or wd1 whose
+# wd3 answered a server error got no job at all), but it says nothing about where
+# the board is: its data centre is asked again for the next keyword, and a 200
+# right behind it decides the data centre only when it brings postings (what a
+# data centre that is not the employer's answers was never seen). Once one has
+# answered 200, a server error ends only that keyword. When each data centre
+# answers the same for every keyword, the source never asks more than the code
+# of 10 December did. When an answer changes between keywords it can ask more (13
+# requests against 8 in one of 3,000 scripted cases, 2026-12-17), but the total is
+# never above 18, three data centres for each of six keywords, as with that code.
+# An employer one of whose hosts asked the Workday reader for a longer wait in
+# this run is not asked at all (_wd_asked_to_wait), as in both passes of the
+# reader.
+# What each employer answered is counted per host and status, said in its log
+# line and kept in WORKDAY_LEGACY_REPORT. JOBHUNTER_WORKDAY_LEGACY_REFUSALS=off
+# asks as before; with JOBHUNTER_REFUSALS_LEFT_ALONE=off a refusal counts as any
+# other answer, and _wd_refuse keeps nothing.
+_WD_LEGACY_DCS = ("wd3", "wd5", "wd1")
+_WD_LEGACY_REFUSED = (429, 403, 503, 451)
+_WD_LEGACY_KEYWORD_ONLY = (500, 502, 504)
+WORKDAY_LEGACY_REPORT: dict = {}     # employer -> what it answered in this run, and its jobs
+
+
+def workday_legacy_refusals() -> bool:
+    return os.environ.get("JOBHUNTER_WORKDAY_LEGACY_REFUSALS", "on").strip().lower() != "off"
+
+
+def _wd_legacy_postings(data: dict, tenant: str, site: str, company_name: str, dc: str,
+                        out: list[dict]) -> None:
+    """The postings of one list answer of the older source, as rows appended to `out`."""
+    for item in data.get("jobPostings", []):
+        title = item.get("title", "")
+        location = item.get("locationsText", "Germany")
+        path = item.get("externalPath", "")
+        # externalPath starts with /job/: the link had it twice
+        # ("/{site}/job//job/...") until 2026-12-09 (_wd_job_link).
+        host = f"{tenant}.{dc}.myworkdayjobs.com"
+        job_url = ("" if not path else _wd_job_link(host, site, path) if _wd_site_links()
+                   else f"https://{host}/{site}/job/{path}")
+        if title:
+            out.append(job(title, company_name, location, job_url, "Workday"))
+
+
 def _scrape_workday_tenant(tenant: str, site: str, company_name: str) -> list[dict]:
+    if workday_legacy_refusals():
+        return _wd_legacy_tenant(tenant, site, company_name)
     results = []
     for keyword in WORKDAY_KEYWORDS:
         try:
@@ -2279,30 +2401,102 @@ def _scrape_workday_tenant(tenant: str, site: str, company_name: str) -> list[di
                 if r.status_code != 200:
                     continue
                 data = r.json()
-                for item in data.get("jobPostings", []):
-                    title = item.get("title", "")
-                    location = item.get("locationsText", "Germany")
-                    path = item.get("externalPath", "")
-                    # externalPath starts with /job/: the link had it twice
-                    # ("/{site}/job//job/...") until 2026-12-09 (_wd_job_link).
-                    host = f"{tenant}.{dc}.myworkdayjobs.com"
-                    job_url = ("" if not path else _wd_job_link(host, site, path) if _wd_site_links()
-                               else f"https://{host}/{site}/job/{path}")
-                    if title:
-                        results.append(job(title, company_name, location, job_url, "Workday"))
+                _wd_legacy_postings(data, tenant, site, company_name, dc, results)
                 break  # found working datacenter
         except Exception:
             continue
     return results
 
 
+def _wd_legacy_tenant(tenant: str, site: str, company_name: str) -> list[dict]:
+    """One employer of the older source with refusals left alone (2026-12-11, see
+    above). What it answered goes to WORKDAY_LEGACY_REPORT[company_name]."""
+    results: list[dict] = []
+    answers: dict = {}                       # "tenant.dc" -> {status: count}
+    note = WORKDAY_LEGACY_REPORT[company_name] = {"answers": answers, "end": ""}
+    hosts = {dc: f"{tenant}.{dc}.myworkdayjobs.com" for dc in _WD_LEGACY_DCS}
+    for dc, host in hosts.items():
+        if _wd_asked_to_wait(host):
+            note["end"] = f"not asked: {tenant}.{dc} asked the Workday reader for a longer wait in this run"
+            return results
+
+    def count(dc: str, status) -> None:
+        per = answers.setdefault(f"{tenant}.{dc}", {})
+        per[str(status)] = per.get(str(status), 0) + 1
+
+    left_alone = refusals_left_alone()
+    found = ""                               # the data centre that answered 200
+    gone: set = set()                        # data centres whose answer said the board is not there
+    for keyword in WORKDAY_KEYWORDS:
+        erred = False                        # a server error moved this keyword on (2026-12-11)
+        for dc in ((found,) if found else tuple(d for d in _WD_LEGACY_DCS if d not in gone)):
+            payload = {"appliedFacets": {}, "limit": 20, "offset": 0, "searchText": keyword}
+            try:
+                r = _guarded_post(f"https://{hosts[dc]}/wday/cxs/{tenant}/{site}/jobs", json=payload,
+                                  headers=HEADERS, timeout=10)
+            except Exception:
+                count(dc, "error")
+                break                        # a failed request ends only this keyword, as before
+            status = r.status_code
+            count(dc, status)
+            if status == 200:
+                before = len(results)
+                try:
+                    _wd_legacy_postings(r.json(), tenant, site, company_name, dc, results)
+                except Exception:
+                    pass
+                if not erred or len(results) > before:
+                    found = dc               # behind a server error only with postings (see above)
+                break
+            if left_alone and status in _WD_LEGACY_REFUSED:
+                _wd_refuse(hosts[dc])        # the later text fetch asks none of its pages
+                note["end"] = "refused"
+                return results
+            if found:
+                break                        # ends only this keyword
+            if status in _WD_LEGACY_KEYWORD_ONLY:
+                erred = True                 # the next data centre; this one is asked again for the next keyword
+                continue
+            gone.add(dc)                     # not here: the next data centre
+        if not found and len(gone) == len(_WD_LEGACY_DCS):
+            note["end"] = "no data centre"
+            return results
+    return results
+
+
+def _wd_legacy_line(jobs: list, note: dict) -> str:
+    """'12 jobs (answers: 200 x6)', '0 (answers: 429 x1 on acme.wd3; left alone for
+    the run)': one employer of the older source in the log (2026-12-11)."""
+    end = note.get("end") or ""
+    if end.startswith("not asked"):
+        return f"0 ({end})"
+    by_status: dict = {}
+    for host, per in note.get("answers", {}).items():
+        for status, n in per.items():
+            entry = by_status.setdefault(status, [0, []])
+            entry[0] += n
+            entry[1].append(host)
+    said = ", ".join(f"{status} x{n}" + ("" if status == "200" else " on " + " and ".join(where))
+                     for status, (n, where) in by_status.items()) or "none"
+    tail = {"refused": "; left alone for the run",
+            "no data centre": "; no data centre answers: check tenant/site"}.get(end, "")
+    return f"{f'{len(jobs)} jobs' if jobs else '0'} (answers: {said}{tail})"
+
+
 def scrape_workday() -> list[dict]:
     results = []
+    paced = workday_legacy_refusals()
+    if paced:
+        WORKDAY_LEGACY_REPORT.clear()
     for tenant, site, name in WORKDAY_TENANTS:
         try:
             jobs = _scrape_workday_tenant(tenant, site, name)
             results.extend(jobs)
-            if jobs:
+            note = WORKDAY_LEGACY_REPORT.get(name) if paced else None
+            if note is not None:
+                note["jobs"] = len(jobs)
+                print(f"  [Workday] {name}: {_wd_legacy_line(jobs, note)}")
+            elif jobs:
                 print(f"  [Workday] {name}: {len(jobs)} jobs")
             else:
                 print(f"  [Workday] {name}: 0 (check tenant/site or Cloudflare-blocked)")
@@ -2530,21 +2724,49 @@ def scrape_brave_search() -> list[dict]:
                 company = parts[-2].title() if len(parts) >= 2 else domain
 
                 # Fetch full description from the page
-                full_desc = _fetch_full_description(url)
-                description = full_desc if len(full_desc) > len(snippet) else snippet
+                # 2026-12-11: and score it only when the page is the ad
+                # (ad_page.verdict, as for the web search): a list of jobs, a
+                # search page, a home page or a site's header keeps the snippet
+                # and goes to the list to check by hand with a sentence saying
+                # why. JOBHUNTER_WEB_AD_CHECK=off keeps the longer of page
+                # text and snippet, as before.
+                # Follow-up of the same day: such a row is no row known by
+                # title only (_by_hand, which skipped the English, experience,
+                # senior-title and master's filters). It carries the reason
+                # (_page_not_ad): main asks its page no second time, judges it
+                # on its snippet like any row and lists it by hand after every
+                # check (main._web_rows_by_hand). The page text read is kept
+                # beside it (_page_text, 5,000 characters at most, as
+                # web_search.PAGE_TEXT_CHARS) for the place checks only.
+                import ad_page
+                hand_why = ""
+                if ad_page.check_on():
+                    facts: dict = {}
+                    full_desc = _fetch_full_description(url, facts=facts)
+                    ad_text, hand_why = ad_page.verdict(title, full_desc, facts, ad_page.MIN_CHARS)
+                    description = ad_text or snippet
+                else:
+                    full_desc = _fetch_full_description(url)
+                    description = full_desc if len(full_desc) > len(snippet) else snippet
 
                 # Don't blindly tag as "Germany" - extract the actual location
                 # from the description so the location filter can do its job.
                 location_hint = _extract_location_hint(description) or _extract_location_hint(snippet)
 
-                results.append(job(
+                row = job(
                     title=title,
                     company=company,
                     location=location_hint,
                     url=url,
                     source="BraveSearch",
                     description=description,
-                ))
+                )
+                if hand_why:
+                    row["_page_not_ad"] = hand_why
+                    row["_hand_note"] = ad_page.hand_note(hand_why)
+                    if (full_desc or "").strip():
+                        row["_page_text"] = full_desc.strip()[:5000]
+                results.append(row)
             time.sleep(1.1)
         except Exception as e:
             print(f"  [Brave] query failed: {e}")
@@ -2739,14 +2961,71 @@ def _cut_keeping_language_lines(text: str, limit: int) -> str:
 _RE_PAY_NOTE_CLASS = re.compile(r"compensation|salary|pay-range|payrange", re.IGNORECASE)
 
 
-def _fetch_full_description(url: str, once: list | None = None) -> str:
+# -- What a page says about itself, for the web-search page check (2026-12-11) --
+# _fetch_full_description(url, facts={}) fills `facts` from the same answer it
+# reads the text from, and ad_page.verdict decides with them whether that text
+# is the ad: what kind of text it is ("api" for SmartRecruiters' interface,
+# "xing" for XING's JobPosting, else "page"), the page's headings (<title>,
+# og:title, up to three h1 and three h2), every schema.org JobPosting in it as
+# {title, text} (every JSON-LD block, also inside lists, @graph and ItemList
+# items, and microdata), and where the text came from ("ld", "selector" or
+# "fallback"). They are read before the noise removal, which drops the
+# <header> an h1 often stands in and the JSON-LD scripts. No request is added.
+_FACT_POSTINGS = 30         # JobPostings kept from one page at most
+_FACT_HEAD_CHARS = 300
+
+
+def _page_heads(soup) -> list[str]:
+    """<title>, og:title, up to three h1 and three h2 of a page."""
+    heads = [soup.title.get_text(" ", strip=True) if soup.title else ""]
+    og = soup.find("meta", attrs={"property": "og:title"})
+    heads.append(str(og.get("content") or "") if og else "")
+    for name in ("h1", "h2"):
+        heads += [h.get_text(" ", strip=True) for h in soup.find_all(name, limit=3)]
+    return [" ".join(h.split())[:_FACT_HEAD_CHARS] for h in heads if h and h.strip()]
+
+
+def _posting_text(description) -> str:
+    """A JobPosting's description as the JSON-LD path below reads it."""
+    return _cut_keeping_language_lines(_block_text(BeautifulSoup(str(description or ""), "html.parser")), 5000)
+
+
+def _page_postings(html: str, soup) -> list[dict]:
+    """Every JobPosting of a page as {title, text}: JSON-LD, then microdata."""
+    postings = []
+    for d in _jsonld_jobpostings(html)[:_FACT_POSTINGS]:
+        title = d.get("title") or d.get("name") or ""
+        postings.append({"title": " ".join(_html.unescape(str(title)).split()),
+                         "text": _posting_text(d.get("description"))})
+
+    def prop(name):
+        return re.compile(rf"(?:^|\s){name}(?:\s|$)")
+    for el in soup.find_all(attrs={"itemtype": re.compile(r"schema\.org/JobPosting", re.IGNORECASE)},
+                            limit=_FACT_POSTINGS):
+        if len(postings) >= _FACT_POSTINGS:
+            break
+        t = el.find(attrs={"itemprop": prop("title")})
+        d = el.find(attrs={"itemprop": prop("description")})
+        title = (t.get("content") or t.get_text(" ", strip=True)) if t else ""
+        text = _posting_text(d.get("content") or str(d)) if d else ""   # str(d): the page itself stays as it is
+        postings.append({"title": " ".join(str(title).split()), "text": text})
+    return postings
+
+
+def _fetch_full_description(url: str, once: list | None = None, facts: dict | None = None) -> str:
     """Visit a URL and extract meaningful text from the page. With `once` (a
     list) the page is asked one time, without the retry, and the status of the
     answer is appended: the LinkedIn lane waits out a refusal itself (2026-12-04).
     What the last request was answered is kept for the caller on this thread
     (_PAGE_ANSWER), and a refused page is not asked again at once (2026-12-09,
-    follow-up; "What a page fetch was answered" above)."""
+    follow-up; "What a page fetch was answered" above). With `facts` (a dict)
+    it is filled from the same answer for the web-search page check
+    (2026-12-11, _page_heads above); the text returned is the same with or
+    without it."""
     _answer_reset()
+    if isinstance(facts, dict):
+        facts.clear()
+        facts.update(kind="", heads=[], postings=[], text_from="")
     # SmartRecruiters: the public posting-detail API returns the ad as
     # structured sections, which is both more reliable and lighter than
     # scraping the rendered job page.
@@ -2754,6 +3033,8 @@ def _fetch_full_description(url: str, once: list | None = None) -> str:
     if m and not getattr(_TEXT_ASKING, "again", False) and _ask_take():
         text = _sr_posting_text(m.group(1), m.group(2))
         if text:
+            if isinstance(facts, dict):
+                facts["kind"] = "api"
             return text
     # XING: the generic extractor below returned the "similar jobs" widget
     # instead of the ad; the page's JSON-LD JobPosting is the real text.
@@ -2761,6 +3042,8 @@ def _fetch_full_description(url: str, once: list | None = None) -> str:
         steps = len(getattr(_PAGE_ANSWER, "statuses", None) or [])
         text = _xing_fetch_description(url)
         if text:
+            if isinstance(facts, dict):
+                facts["kind"] = "xing"
             return text[:6000]
         if len(getattr(_PAGE_ANSWER, "statuses", None) or []) == steps:
             _answer_step("error")              # the request itself failed
@@ -2806,18 +3089,36 @@ def _fetch_full_description(url: str, once: list | None = None) -> str:
         if "pdf" in ((getattr(r, "headers", {}) or {}).get("content-type", "") or "").lower():
             _body_note(url, "PDF")             # binary, no page text to extract
             return ""
+        # The page decoded once, by its real character set (2026-12-11,
+        # _response_text): r.text read a UTF-8 page without a charset in its
+        # header as ISO-8859-1.
+        html = _response_text(r) if page_charset_on() else r.text
+        soup = None
+        if isinstance(facts, dict):
+            # What the page says about itself, from this same answer and
+            # before the noise removal (2026-12-11, see _page_heads).
+            facts["kind"] = "page"
+            try:
+                soup = BeautifulSoup(html, "html.parser")
+                facts["heads"] = _page_heads(soup)
+                facts["postings"] = _page_postings(html, soup)
+            except Exception:
+                pass                           # the text below does not depend on them
         # Second path: schema.org JobPosting. Script-rendered career pages
         # ship an empty <main> but still carry the whole ad as JSON-LD.
         try:
-            ld = _parse_jsonld_jobposting(r.text)
+            ld = _parse_jsonld_jobposting(html)
             if ld and ld.get("description"):
                 ld_text = _block_text(BeautifulSoup(str(ld["description"]), "html.parser"))
                 if len(ld_text) > 200:
                     _body_note(url, "ok")
+                    if isinstance(facts, dict):
+                        facts["text_from"] = "ld"
                     return _cut_keeping_language_lines(ld_text, 5000)
         except Exception:
             pass
-        soup = BeautifulSoup(r.text, "html.parser")
+        if soup is None:
+            soup = BeautifulSoup(html, "html.parser")
 
         # Remove noise
         for tag in soup(["script", "style", "nav", "footer", "header", "aside"]):
@@ -2844,11 +3145,15 @@ def _fetch_full_description(url: str, once: list | None = None) -> str:
                 text = _block_text(el)
                 if len(text) > 200:
                     _body_note(url, "ok")
+                    if isinstance(facts, dict):
+                        facts["text_from"] = "selector"
                     return _cut_keeping_language_lines(text, 3000)
 
         # Fallback: full page text
         text = _cut_keeping_language_lines(_block_text(soup), 3000)
         _body_note(url, "ok" if len(text) > 200 else "no text")
+        if isinstance(facts, dict):
+            facts["text_from"] = "fallback"
         return text
     except Exception as e:
         _body_note(url, type(e).__name__)
@@ -4598,12 +4903,190 @@ _XING_COUNTRIES = {"DE": "Germany", "AT": "Austria", "CH": "Switzerland", "LU": 
 def _utf8_text(r) -> str:
     """Response text, decoded as UTF-8 when the server names no charset.
     XING (like Stellenwerk) sends "text/html" without one, so requests falls
-    back to ISO-8859-1 and every umlaut and dash arrives as mojibake."""
+    back to ISO-8859-1 and every umlaut and dash arrives as mojibake.
+    Since 2026-12-11 the page reader's decoding below does this (XING, E.ON
+    and the Personio feeds read the same); JOBHUNTER_PAGE_CHARSET=off keeps
+    the reading of before."""
+    if page_charset_on():
+        return _response_text(r)
     ctype = (getattr(r, "headers", {}) or {}).get("content-type", "") or ""
     if "charset" in ctype.lower():
         return r.text
     content = getattr(r, "content", b"") or b""
     return content.decode("utf-8", "replace") if content else (getattr(r, "text", "") or "")
+
+
+# -- A fetched page read by its real character set (2026-12-11) ---------------
+# requests reads a "text/html" answer that names no charset as ISO-8859-1, the
+# old default of HTTP, and the page reader (_fetch_full_description) took
+# r.text. On 10 and 11 December 41 of the 91 ads judged carried text decoded
+# that way: 34 of 35 Workday-CXS rows, all 5 Workday rows and 2 web-search
+# pages ("weltweit fÃ¼hrend" for "weltweit führend"; "fließend" lost its "ß"
+# to a control character). The German check read no demand above B1 in four
+# Airbus ads and one Fresenius ad that had one once the text was repaired.
+# The bytes received are now decoded once, in this order:
+#   1. a byte order mark; without one, a NUL at every second byte of the start,
+#      as UTF-16 text has it;
+#   2. the charset the Content-Type header names; but a Latin-1 name
+#      (iso-8859-1, latin-1, us-ascii, windows-1252) or iso-8859-15 over bytes
+#      that are UTF-8 with letters of more than one byte is read as UTF-8: the
+#      server's default header over a UTF-8 page;
+#   3. a <meta charset> or http-equiv charset in the first 4,096 bytes, else
+#      the encoding of an XML declaration (a feed has no <meta>), with the
+#      same exception, which here holds for every name over valid UTF-8. A
+#      UTF-16 or UTF-32 name there is passed over: bytes an ASCII search can
+#      read are not UTF-16, and a wrong <meta charset="utf-16"> turned a page
+#      into CJK characters. (In the header it is passed over only when the
+#      bytes are valid UTF-8 without a NUL);
+#   4. strict UTF-8;
+#   5. with replacement characters for the broken bytes: the charset the header
+#      names, as requests reads it, or the one the page names when it reads at
+#      least four letters for each one it breaks; else, also under a name that
+#      says UTF-8, whichever of UTF-8 and windows-1252 reads more of the page's
+#      letters: UTF-8 when it has at least as many well-formed ones as there are
+#      broken bytes that windows-1252 reads as a letter (_utf8_with_broken).
+#      Before 2026-12-11 the last step was always windows-1252, and a UTF-8
+#      answer with one broken byte and no charset named lost every umlaut
+#      ("fÃ¼hrend") on XING, E.ON, the Personio feeds and the page reader; a real
+#      Latin-1 page has no such letters and still reads as windows-1252.
+# Answers with a wrong name or broken bytes that are read right since 2026-12-17:
+#   - windows-1252 bytes that an XML declaration, a <meta> or the header calls
+#     UTF-8, or a page calls UTF-16: every umlaut was a replacement character;
+#   - valid UTF-8 that a page or feed calls iso-8859-15, shift_jis or the like,
+#     or the header iso-8859-15: every umlaut was garbled;
+#   - UTF-8 with more than three broken bytes, or one per 1,000 characters: ten
+#     in an answer of 2,435 characters garbled 480 marks;
+#   - UTF-8 with a broken byte that an old <meta> calls iso-8859-1, also under a
+#     header that rightly says UTF-8 (against a Latin-1 name UTF-8 needs four
+#     well-formed letters for each broken one);
+#   - UTF-16 without its mark: it kept a NUL beside every letter;
+#   - a feed that calls itself iso-8859-1 and holds quotes, dashes or euro signs:
+#     they became control characters. The name means windows-1252, as in browsers.
+# A name Python does not know, or one the bytes do not decode under, moves on
+# to the next step. Only bytes already received through the robots guard are
+# decoded: no request is added, changed or repeated. Rows kept with garbled
+# text stay so until their page is read again. JOBHUNTER_PAGE_CHARSET=off reads
+# r.text, as before.
+_RE_HEADER_CHARSET = re.compile(r"charset\s*=\s*[\"']?\s*([\w.:-]+)", re.IGNORECASE)
+_RE_META_CHARSET = re.compile(rb"<meta\b[^>]*?charset\s*=\s*[\"']?\s*([\w.:-]+)", re.IGNORECASE)
+_RE_XML_ENCODING = re.compile(rb"^\s*<\?xml\b[^>]*?\bencoding\s*=\s*[\"']?\s*([\w.:-]+)", re.IGNORECASE)
+_META_CHARSET_BYTES = 4096
+_LATIN1_CODECS = ("iso8859-1", "ascii", "cp1252", "iso8859-15")   # the names of step 2, as codecs.lookup gives them
+_WIDE_CODECS = ("utf-16", "utf-32")                       # never named by bytes an ASCII search can read
+# A letter of more than one byte in UTF-8. DF as its first byte is left out: that
+# script is on no page read here, and "ß" before a closing quote in windows-1252
+# has the same bytes.
+_RE_UTF8_LETTER = re.compile(rb"[\xc2-\xde][\x80-\xbf]|[\xe0-\xef][\x80-\xbf]{2}|[\xf0-\xf4][\x80-\xbf]{3}")
+# Bytes that are no sign of windows-1252 when they stand alone: ASCII, FE and FF,
+# and the first byte of a cut UTF-8 letter (C2, C3, E2, EF, F0).
+_NO_CP1252_LETTER = bytes(range(0x80)) + b"\xc2\xc3\xe2\xef\xf0\xfe\xff"
+_LETTERS_PER_BROKEN = 4                                   # keeps a name the page gives, or overrules a Latin-1 name
+_BOMS = ((b"\xef\xbb\xbf", "utf-8-sig"), (b"\xff\xfe\x00\x00", "utf-32"), (b"\x00\x00\xfe\xff", "utf-32"),
+         (b"\xff\xfe", "utf-16"), (b"\xfe\xff", "utf-16"))
+
+
+def page_charset_on() -> bool:
+    return os.environ.get("JOBHUNTER_PAGE_CHARSET", "on").strip().lower() != "off"
+
+
+def _codec(name) -> str:
+    """Python's name for the charset `name`, or "" when it knows no text
+    encoding of that name."""
+    import codecs
+    try:
+        codec = codecs.lookup(str(name or "").strip().strip("\"'")).name
+        b"".decode(codec)                                  # "base64" and the like are no charsets
+        return codec
+    except (LookupError, ValueError):
+        return ""
+
+
+def _decode_strict(raw: bytes, codec: str):
+    try:
+        return raw.decode(codec)
+    except (UnicodeDecodeError, LookupError, ValueError):
+        return None
+
+
+def _utf16_without_mark(raw: bytes) -> str:
+    """Step 1 above: the UTF-16 codec of bytes that start like text in it: NULs in
+    one half of the pairs (in most of them: a dash or a low quote has none) and
+    none in the other half. Else ""."""
+    first, second = raw[:64:2], raw[1:64:2]
+    for codec, letters, high in (("utf-16-le", first, second), ("utf-16-be", second, first)):
+        if high and 0 not in letters and 4 * high.count(0) >= 3 * len(high):
+            return codec
+    return ""
+
+
+def _utf8_with_broken(raw: bytes, per_broken: int = 1):
+    """Step 5 above: the bytes as UTF-8 with replacement characters when they hold
+    at least `per_broken` well-formed letters of more than one byte for each broken
+    byte that windows-1252 reads as a letter or mark, else None."""
+    letters = len(_RE_UTF8_LETTER.findall(raw))
+    broken = len(_RE_UTF8_LETTER.sub(b"", raw).translate(None, _NO_CP1252_LETTER))
+    return raw.decode("utf-8-sig", "replace") if letters and letters >= per_broken * broken else None
+
+
+def _response_text(r) -> str:
+    """The text of a response, decoded by its real character set (see above).
+    An answer without bytes (a fake, or a body already read) gives r.text."""
+    try:
+        raw = getattr(r, "content", None)
+        if not isinstance(raw, (bytes, bytearray)) or not raw:
+            return getattr(r, "text", "") or ""
+        raw = bytes(raw)
+        for bom, codec in _BOMS:
+            if raw.startswith(bom):
+                text = _decode_strict(raw, codec)
+                if text is None and codec.startswith(_WIDE_CODECS):
+                    text = raw.decode(codec, "replace")    # cut in a letter, UTF-16 all the same (2026-12-17)
+                if text is not None:
+                    return text
+                break
+        wide = _utf16_without_mark(raw)                    # (2026-12-17)
+        if wide:
+            return raw.decode(wide, "replace")
+        utf8 = _decode_strict(raw, "utf-8")
+        multibyte = utf8 is not None and _RE_UTF8_LETTER.search(raw) is not None
+        headers = getattr(r, "headers", None) or {}
+        ctype = str(headers.get("content-type") or headers.get("Content-Type") or "")
+        found = _RE_HEADER_CHARSET.search(ctype)
+        named = [(found.group(1), False)] if found else []
+        head = raw[:_META_CHARSET_BYTES]
+        found = _RE_META_CHARSET.search(head) or _RE_XML_ENCODING.search(head)
+        if found:
+            named.append((found.group(1).decode("ascii", "ignore"), True))
+        kept = None                                        # a named charset with replacement characters (step 5)
+        for name, in_page in named:
+            codec = _codec(name)
+            if not codec:
+                continue                                   # a name Python does not know
+            if codec.startswith(_WIDE_CODECS) and (in_page or (utf8 is not None and 0 not in raw)):
+                continue                                   # a UTF-16 name over ASCII or UTF-8 bytes (2026-12-11)
+            latin1 = codec in _LATIN1_CODECS
+            if multibyte and (latin1 or in_page):
+                return utf8                                # a wrong name over UTF-8 bytes
+            if utf8 is None and (latin1 or codec == "utf-8"):
+                text = _utf8_with_broken(raw, _LETTERS_PER_BROKEN if latin1 else 1)
+                if text is not None:
+                    return text                            # UTF-8 with broken bytes (2026-12-17)
+            text = raw.decode("cp1252", "replace") if codec == "iso8859-1" else _decode_strict(raw, codec)
+            if text is not None:
+                return text
+            if kept is None and not latin1 and codec != "utf-8":
+                text = raw.decode(codec, "replace")        # the bytes do not fit that name
+                letters = len(re.findall(r"[^\x00-\x7f\ufffd]", text))
+                if not in_page or letters >= _LETTERS_PER_BROKEN * text.count("\ufffd"):
+                    kept = text
+        if utf8 is not None:
+            return utf8
+        if kept is None:
+            kept = _utf8_with_broken(raw)
+        return kept if kept is not None else raw.decode("cp1252", "replace")
+    except Exception:
+        return getattr(r, "text", "") or ""
+
 
 def _xing_location(loc) -> str:
     """'City, Germany' from XING's location object. XING only gave the bare
@@ -4795,6 +5278,33 @@ def _parse_jsonld_jobposting(html: str) -> dict | None:
             if isinstance(graph, list):
                 stack.extend(graph)
     return None
+
+
+def _jsonld_jobpostings(html: str) -> list[dict]:
+    """Every schema.org JobPosting of a page, in page order (2026-12-11, the
+    web-search page check): from every JSON-LD block, also inside lists,
+    @graph, the items of an ItemList and a page's mainEntity.
+    _parse_jsonld_jobposting keeps giving the first one, as before."""
+    found = []
+    for m in _JSONLD_RE.finditer(html or ""):
+        try:
+            d = json.loads(m.group(1).strip(), strict=False)
+        except Exception:
+            continue
+        stack, steps = [d], 0
+        while stack and steps < 5000:
+            item = stack.pop(0)
+            steps += 1
+            if isinstance(item, list):
+                stack.extend(item)
+            elif isinstance(item, dict):
+                if _is_jobposting(item):
+                    found.append(item)
+                    continue
+                for key in ("@graph", "itemListElement", "item", "mainEntity"):
+                    if isinstance(item.get(key), (list, dict)):
+                        stack.append(item[key])
+    return found
 
 
 def _jsonld_location(d: dict) -> str:
@@ -5496,6 +6006,103 @@ TITLE_IS_TECH = None
 LINKEDIN_REPORT: dict = {}
 
 
+# -- The lane's text gate (2026-12-11) -------------------------------------------
+# Job pages were 223 of the lane's 502 requests in the 12 runs of 10 to 11
+# December. LinkedIn refused 78 of them, and the waits after those refusals took
+# 12,660 s, 45% of the lane's time. The lane asked a page for every unseen card
+# but ineligible or hard-senior titles (filters.title_is_worth_fetching), while
+# main drops many rows on their title alone later: of the 269 LinkedIn rows of
+# those runs in the audit, 72 fell to the Full-time title filter and 17 to the
+# Employment-form filter. Now the lane asks no page for a card main drops on its
+# title whatever its ad says, by main's own check (the hook below, set by
+# main.node_scrape and main.read_linkedin_only like TITLE_IS_TECH): a form that is
+# no job here (a thesis, an Ausbildung, a PhD, freelance work), which main's
+# Employment-form filter reads from the title alone. Such a card counts as skipped
+# on title and goes on without text; main drops it under the same filter, and the
+# later text fetch never asks it, as that filter runs before it. The Full-time
+# title filter is not used: it drops a row only as a full-time one, and main takes
+# the form from the ad text too ("IT-Service-Mitarbeiter (m/w/d)" and "Research
+# assistant with a bachelor's degree" got their student or part-time form from it
+# alone). A first version also skipped a title without a student, part-time or
+# tech word that named a non-tech, lead, manager or consultant role. The check of
+# 2026-12-11 found "IT Support (m/w/d)" and "Junior IT Consultant (m/w/d)" among
+# those, which main keeps once their ad says Werkstudent, so such a card was
+# dropped on its title and lost. Kept to titles that say full-time themselves,
+# which no ad text can change, that part would have spared no page of the 921
+# LinkedIn rows of 10 and 11 December, so it is gone. Without the hook (a test
+# without main) every page is asked as before. JOBHUNTER_LINKEDIN_TEXT_GATE=off
+# asks a page for every unseen card, as before.
+TITLE_FORM_OK = None          # title -> does main's Employment-form filter let it through?
+
+
+def linkedin_text_gate_on() -> bool:
+    return os.environ.get("JOBHUNTER_LINKEDIN_TEXT_GATE", "on").strip().lower() != "off"
+
+
+def _li_title_skips(title: str) -> bool:
+    """Does the lane leave the job page of a card with this title unasked (the
+    text gate, 2026-12-11)? Only on main's word, for a title main drops whatever
+    its ad says: a hook that fails asks the page."""
+    if not linkedin_text_gate_on():
+        return False
+    try:
+        return TITLE_FORM_OK is not None and not TITLE_FORM_OK(title)
+    except Exception:
+        return False
+
+
+# -- The wait the lane still owes LinkedIn, taken over by the text fetch (2026-12-11) --
+# In 10 of the 12 runs of 10 to 11 December the lane ended on a refusal whose next
+# wait (60, 120 or 240 s) no longer fitted its time. That refusal went unlogged and
+# nothing kept when LinkedIn might be asked again, so the later text fetch began
+# LinkedIn afresh, after only the lane's pace: in all ten runs LinkedIn refused it
+# again 25 to 105 s after the lane had ended. Now the lane keeps, at such an end,
+# what it still owes LinkedIn (LINKEDIN_REPORT["wait_owed"]: the wait, when it ends,
+# the step of the waits it was on, and whether the lane gave up after four waits
+# without an answer) and says in the log when LinkedIn may be asked again; it asks no
+# job page in that wait either. The text fetch (_text_fetch_waiting) then asks
+# LinkedIn nothing before that wait has passed, carries on with the lane's steps (a
+# lane that ended on its second wait has the text fetch's first refusal wait 240 s,
+# not 60, and the fourth refusal in the run leaves LinkedIn alone), and leaves
+# LinkedIn alone for the run when the lane gave up or when the wait ends after the
+# text fetch's own time. A lane that ended owing nothing keeps the step it ended on
+# (LINKEDIN_REPORT["ladder_end"], 0 after an answer) and the text fetch starts at the
+# lane's pace, as before. JOBHUNTER_LINKEDIN_HANDOVER=off takes over only the lane's
+# pace, as before.
+def linkedin_handover_on() -> bool:
+    return os.environ.get("JOBHUNTER_LINKEDIN_HANDOVER", "on").strip().lower() != "off"
+
+
+# -- The full lists, read only when due (2026-12-11) -----------------------------
+# With the runs back to back (about 50 minutes apart on 10 to 11 December), every
+# read of the two NRW lists asked for three hours (the hours since the last read
+# rounded up, plus sweep.SLACK_HOURS), so two thirds of each list read repeated
+# the read before. In the 12 runs the lists took 91 answered search pages and
+# found 3 cards no other search found (0.03 a page); the keyword searches took 93
+# pages and found 306 (3.29 a page), and only one keyword search got a turn in a
+# run. A list is now asked only when its last read (its sweep "covered" or
+# "from" mark) is at least JOBHUNTER_LINKEDIN_LIST_GAP_MIN minutes old, 100 by
+# default. A list never read before, a catch-up run, and a list with hours owed
+# or given up are asked as before. A list that is not due keeps its marks and
+# owes nothing: its next read asks for the hours since its last read plus the
+# same two hours of slack (about four), so the lists still cover every hour. The
+# order is unchanged (_li_order): the requests the lists do not use go to the
+# hours given up before and then to the keyword searches, the ones going on
+# first. The five usual runs are at least 3.5 hours apart, so then the lists are
+# always due. JOBHUNTER_LINKEDIN_LIST_GAP_MIN=0 (or off) asks the lists in every
+# read, as before.
+_LI_LIST_GAP_MIN = 100
+
+
+def _li_list_gap_min() -> float:
+    # "off" reads as 0, the lists in every read, as every other switch of this change
+    # goes off with "off" (2026-12-11, follow-up: until then "off" kept the 100).
+    if os.environ.get("JOBHUNTER_LINKEDIN_LIST_GAP_MIN", "").strip().lower() == "off":
+        return 0.0
+    gap = _seconds_setting("JOBHUNTER_LINKEDIN_LIST_GAP_MIN", _LI_LIST_GAP_MIN)
+    return gap if gap < float("inf") else float(_LI_LIST_GAP_MIN)
+
+
 def linkedin_lane_on() -> bool:
     """The paced lane reads LinkedIn, unless JOBHUNTER_LINKEDIN_LANE=legacy asks
     for the two lanes it replaced (python-jobspy and the guest lane)."""
@@ -5852,6 +6459,8 @@ def scrape_linkedin(with_inbox: bool = True) -> list[dict]:
     stamp = now.isoformat(timespec="seconds")
     owed: dict[str, list] = {}                  # list key -> its stretches given up, as kept
     given_up: dict[str, int] = {}               # list -> hours given up in this read
+    gap = _li_list_gap_min() if keep else 0.0   # a list is due this many minutes after its last read (2026-12-11)
+    not_due: dict[str, int] = {}                # list key -> minutes since its last read, when not due
     for s in plan:
         going_on = None
         if catchup:
@@ -5862,6 +6471,12 @@ def scrape_linkedin(with_inbox: bool = True) -> list[dict]:
             cap = max(base, _LI_POOL_HOURS)
             if keep:
                 hours = _li_list_window(s, base, cap, now, owed, given_up)
+                # Not due (2026-12-11): read less than `gap` minutes ago, and
+                # nothing owed or given up, now or before.
+                last = (sweep.resume_from(s["key"])
+                        if gap and not owed.get(s["key"]) and s["key"].split("|", 1)[1] not in given_up else None)
+                if last is not None and 0 <= (now - last).total_seconds() < gap * 60:
+                    not_due[s["key"]] = int((now - last).total_seconds() // 60)    # whole minutes
             else:
                 hours = min(sweep.window_hours(s["key"], base), cap)
         else:
@@ -5889,6 +6504,15 @@ def scrape_linkedin(with_inbox: bool = True) -> list[dict]:
                 unread = min(unread, max(0.0, round((now - looked).total_seconds() / 3600, 2)))
         s.update(hours=int(hours), unread=unread, offset=0, ids=set(), errors=0, status="",
                  continued=bool(going_on))
+    if not_due:
+        # Out of this read's plan (2026-12-11): not asked, not recorded, its
+        # marks stay as they are, and it owes nothing.
+        plan = [s for s in plan if s["key"] not in not_due]
+        for key in not_due:
+            owed.pop(key, None)
+        print("  [LinkedIn] lists not due: " + ", ".join(
+            f"{key.split('|', 1)[1]} last read {minutes} min ago" for key, minutes in not_due.items())
+            + f" (a list is asked again {gap:g} min after its last read)")
     again = [a for a in (_li_again_plan(s, owed.get(s["key"]) or [], now, max(base, _LI_POOL_HOURS))
                          for s in plan if keep and s["pool"]) if a]
 
@@ -5911,6 +6535,29 @@ def scrape_linkedin(with_inbox: bool = True) -> list[dict]:
     # pause still to come after the page just read (2026-12-04).
     slept, paged, pending = [0.0, 0.0], [0, 0.0], [0.0]
     silent = [0]                         # refusals since LinkedIn last answered anything
+    handover = linkedin_handover_on()    # what the lane still owes LinkedIn at its end (2026-12-11)
+
+    def owe(what: str, wait: int, step: int, gave_up: bool) -> None:
+        """The lane ends on a refusal (2026-12-11, see above): its wait no longer
+        fits the lane's time, or LinkedIn refused after four waits without an
+        answer. What LinkedIn is still owed is kept for the later text fetch,
+        and the log says when LinkedIn may be asked again."""
+        if not handover:
+            return
+        from datetime import datetime, timezone
+        at = datetime.now(timezone.utc)
+        until = at + timedelta(seconds=wait)
+        LINKEDIN_REPORT["wait_owed"] = {
+            "wait_s": wait, "ladder": step, "gave_up": bool(gave_up),
+            # on the lane's clock (time.monotonic outside the tests), for the text fetch
+            "until_mono": _li_clock() + wait,
+            "at": at.isoformat(timespec="seconds"), "until": until.isoformat(timespec="seconds")}
+        if gave_up:
+            print(f"  [LinkedIn] {what} after {_LI_GIVE_UP_AFTER} waits without an answer: "
+                  "LinkedIn is asked nothing more in this run")
+        else:
+            print(f"  [LinkedIn] {what}: the {wait}s wait no longer fits the lane's time; "
+                  f"LinkedIn is not asked again before {until:%H:%M:%S} UTC")
 
     def page_text(j: dict, owner: dict) -> bool:
         """The job page of one new card, asked like a search page (2026-12-04):
@@ -5948,6 +6595,10 @@ def scrape_linkedin(with_inbox: bool = True) -> list[dict]:
                 return False
             answer: list = []
             fetched, needed = tally[0], tally[1]
+            if _li_title_skips(j.get("title") or ""):
+                tally[2] += 1                       # main drops it on its title: no request (2026-12-11)
+                counts["title_gate"] += 1
+                return True
             _enrich_jobspy_descriptions([j], quiet=True, stats=tally, linkedin_workers=1,
                                         linkedin_pause=pause, once=answer)
             if tally[1] == needed:
@@ -5962,6 +6613,7 @@ def scrape_linkedin(with_inbox: bool = True) -> list[dict]:
                 # shorten the next one (only an answered search page does)
                 wait = _LI_WAITS[min(streak, len(_LI_WAITS) - 1)]
                 if silent[0] >= _LI_GIVE_UP_AFTER or _li_clock() - started + wait > _LI_SECONDS:
+                    owe("job page refused", wait, streak + 1, silent[0] >= _LI_GIVE_UP_AFTER)
                     halt = "refused"
                     return False
                 streak += 1
@@ -5988,7 +6640,11 @@ def scrape_linkedin(with_inbox: bool = True) -> list[dict]:
             return True
         unseen = [j for j in batch if j["id"] not in KNOWN_JOB_IDS]
         counts["known"] += len(batch) - len(unseen)
-        going = True
+        # Once the lane has ended on a refusal it owes LinkedIn that wait
+        # (2026-12-11): the cards still without a text are handed over without
+        # one, and the later text fetch asks their pages after the wait.
+        owing = handover and halt == "refused"
+        going = not owing
         for j in unseen:
             if on:
                 if going:
@@ -5999,7 +6655,7 @@ def scrape_linkedin(with_inbox: bool = True) -> list[dict]:
             # The lane's time counts the texts too: past it they are left for
             # the email run's own fetch (main._fill_missing_bodies), which asks
             # only for the postings that passed the checks before it.
-            if _li_clock() - started > _LI_SECONDS:
+            if owing or _li_clock() - started > _LI_SECONDS:
                 counts["texts_left"] += 1
                 continue
             _enrich_jobspy_descriptions([j], quiet=True, stats=tally,
@@ -6029,6 +6685,8 @@ def scrape_linkedin(with_inbox: bool = True) -> list[dict]:
             refusals += 1
             part["refused"] += 1
             if streak >= _LI_GIVE_UP_AFTER or _li_clock() - started + wait > _LI_SECONDS:
+                owe(f"refused at request {counts['requests']} ('{s['words']}')", wait, streak + 1,
+                    streak >= _LI_GIVE_UP_AFTER)
                 halt = "refused"         # LinkedIn lets nothing through in this run
                 break
             streak += 1
@@ -6243,6 +6901,17 @@ def scrape_linkedin(with_inbox: bool = True) -> list[dict]:
         "texts": {k: texts[k] for k in ("asked", "refused", "failed", "waited_s")} if on else {},
         "owed": said, "only_here": only_here, "unread_h": unread_h,
     })
+    if handover and "wait_owed" not in LINKEDIN_REPORT:
+        # Nothing owed (2026-12-11): the refusals in a row the lane ended on, each
+        # waited out (0 after an answer), so that the text fetch's next refusal
+        # is the lane's next step.
+        LINKEDIN_REPORT["ladder_end"] = streak
+    if gap:
+        # The lists left out of this read, not due yet (2026-12-11).
+        LINKEDIN_REPORT.update(lists_skipped=len(not_due), lists_not_due_min={
+            key.split("|", 1)[1]: minutes for key, minutes in not_due.items()})
+    if on and linkedin_text_gate_on():
+        LINKEDIN_REPORT["title_gate"] = counts["title_gate"]     # job pages main's title checks spared (2026-12-11)
 
     why = ", ".join(f"{_LI_WHY.get(reason, reason)}: {n}" for reason, n in reasons.most_common())
     print(f"  [LinkedIn] {len(plan)} searches: {len(plan) - len(cut)} read as far as planned"
@@ -6267,9 +6936,10 @@ def scrape_linkedin(with_inbox: bool = True) -> list[dict]:
         if given_up:
             print("  [LinkedIn] full lists gave up hours in this read, kept to be read again: " + "; ".join(
                 f"{name} {hours} h" for name, hours in given_up.items()))
-    print("  [LinkedIn] full lists: " + "; ".join(
-        f"{name} {p['read']} in {p['hours']}h ({p['status']})"
-        for name, p in LINKEDIN_REPORT["pools"].items()))
+    if LINKEDIN_REPORT["pools"] or not not_due:          # none read: the "not due" line says why
+        print("  [LinkedIn] full lists: " + "; ".join(
+            f"{name} {p['read']} in {p['hours']}h ({p['status']})"
+            for name, p in LINKEDIN_REPORT["pools"].items()))
     print(f"  [LinkedIn] {counts['cards']} cards read, {len(results) - len(waiting)} postings kept "
           f"({counts['pool_other']} from the full lists left out, no tech work in the title), "
           f"{counts['known']} already seen; descriptions: {tally[0]}/{tally[1]} fetched, "
@@ -7528,6 +8198,15 @@ def _bund_items(xml: str) -> list[dict]:
     return out
 
 
+# 2026-12-11: every one of the 60 requests of the 12 runs of 10 to 11 December
+# answered HTTP 404 (five searches a run, about 135 requests a day), and the
+# source has given no row since 13 November. The first 404 now ends the source
+# for the run: one request a run until the search address is repaired by hand.
+# JOBHUNTER_BUND_STOP_ON_404=off asks all five searches, as before.
+def bund_stop_on_404() -> bool:
+    return os.environ.get("JOBHUNTER_BUND_STOP_ON_404", "on").strip().lower() != "off"
+
+
 def scrape_bund_rss() -> list[dict]:
     out: list[dict] = []
     seen: set[str] = set()
@@ -7542,6 +8221,10 @@ def scrape_bund_rss() -> list[dict]:
             r = _guarded_get(_BUND_RSS.format(q=q.replace(" ", "+")), headers=HEADERS, timeout=30)
             if r.status_code != 200:
                 print(f"  [service.bund.de] '{q}' HTTP {r.status_code}")
+                if r.status_code == 404 and bund_stop_on_404():
+                    print("  [service.bund.de] search address answers 404; no federal postings since 13 Nov; "
+                          "repair by hand")
+                    break
                 continue
             for it in _bund_items(r.text):
                 if it["link"] in seen:

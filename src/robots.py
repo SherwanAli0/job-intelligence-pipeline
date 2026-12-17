@@ -12,8 +12,9 @@ User-Agent.
 Policy, in one place:
 
 * Web pages, sitemaps and site feeds requested by scrapers.py itself are
-  checked with allowed() (python-jobspy and the duckduckgo_search library make
-  their own requests; liveness.py calls the Workday API directly). A path that
+  checked with allowed(), and since 2026-12-11 so are the liveness check
+  (liveness.py) and the application kit's questions (application_kit.py);
+  python-jobspy and the duckduckgo_search library make their own requests. A path that
   robots.txt disallows for "*", or for a script client this pipeline actually
   is (python-requests, curl, ...), is skipped. Sending a browser User-Agent
   does not make a block aimed at scripts stop applying.
