@@ -10,8 +10,8 @@
 2. No job page for a card whose title main drops whatever its ad says: the Employment-form
    filter (a thesis, an Ausbildung, a PhD, freelance work). Such a card counts as skipped on
    title and goes on without text; main drops it under the same filter name. Every title
-   whose form can come from the ad text is asked; since the check of 11 December also a
-   title with no student, internship, part-time or tech word that names a non-tech, lead,
+   whose form can come from the ad text is asked; since later on 11 December also a title
+   with no student, internship, part-time or tech word that names a non-tech, lead,
    manager or consultant role, which the gate skipped at first ("IT Support (m/w/d)" whose
    ad says Werkstudent was dropped on its title). JOBHUNTER_LINKEDIN_TEXT_GATE=off asks
    every page the title screen lets through, as before.
@@ -43,10 +43,11 @@ GATE = "JOBHUNTER_LINKEDIN_TEXT_GATE"
 
 @pytest.fixture(autouse=True)
 def _switches(monkeypatch):
-    for name in (GAP, GATE, "JOBHUNTER_LINKEDIN_SHARE", "JOBHUNTER_LINKEDIN_HANDOVER"):
+    for name in (GAP, GATE, "JOBHUNTER_LINKEDIN_SHARE", "JOBHUNTER_LINKEDIN_HANDOVER",
+                 "JOBHUNTER_FORM_WAITS_FOR_TEXT"):
         monkeypatch.delenv(name, raising=False)
     # main sets the hook for a run; each test gets it back as it was (the second hook, for
-    # the Full-time title filter, is gone since the check of 11 December)
+    # the Full-time title filter, has been gone since later on 11 December)
     monkeypatch.setattr(scrapers, "TITLE_FORM_OK", None)
 
 
@@ -125,7 +126,7 @@ class TestTheListsAreReadWhenDue:
                                                                                     "nrw|praktikum": 99})
 
     # "off" reads as 0, as every other switch of this change goes off with "off" (2026-12-11,
-    # after the check of that day: it kept the gap at 100).
+    # later that day: it had kept the gap at 100).
     @pytest.mark.parametrize("value", ["0", "off", " OFF "])
     def test_gap_0_asks_the_lists_in_every_read_as_before(self, lane, tmp_path, monkeypatch, value):
         monkeypatch.setenv(GAP, value)
@@ -247,14 +248,14 @@ SCREENED = ("Ausbildung zum Elektroniker", HEAD)
 CARDS = GATED + (HEAD,) + ASKED
 # No student, internship, part-time or tech word, and a non-tech, lead, manager or consultant
 # one: the gate skipped these at first, and main dropped such a card on its title when its ad
-# said Werkstudent (the check of 11 December). main takes their form from the ad text, so their
-# page is asked. The title screen of before lets each through.
+# said Werkstudent (until later on 11 December). main takes their form from the ad text, so
+# their page is asked. The title screen of before lets each through.
 FORM_IN_THE_AD = ("IT Support (m/w/d)", "IT-Support-Mitarbeiter (m/w/d)", "Junior IT Consultant (m/w/d)",
                   "IT-Berater (m/w/d)", "Technical Support Engineer", "Application Support (all genders)",
                   "Junior SAP Berater (m/w/d)", "Vertriebsmitarbeiter Innendienst (m/w/d)", "Controller (m/w/d)")
 # Ad lines that state the form, invented: a working student, an internship, part-time work.
 FORM_LINES = ("We are looking for a working student to support our IT team with Python and SQL.",
-              "Wir suchen dich als Werkstudent (m/w/d) für unser IT-Team in Bonn.",
+              "Wir suchen dich als Werkstudent (m/w/d) im IT-Team in Bonn.",
               "We offer an internship of 6 months in our data team.",
               "Die Stelle ist in Teilzeit zu besetzen, in unserem IT- und Datenteam.",
               "This is a part-time position in our software team, 20 hours per week.")
@@ -303,7 +304,7 @@ def _pages(timed):
 
 @pytest.mark.usefixtures("marks")
 class TestTheTextGate:
-    # Changed after the check of 11 December: this test expected a second hook, for the
+    # Changed later on 11 December: this test expected a second hook, for the
     # Full-time title filter, to skip the head title, "Vertriebsmitarbeiter Innendienst (m/w/d)",
     # "Controller (m/w/d)" and "Sales Manager (m/w/d)". That filter drops a row only as a
     # full-time one, and main takes the form from the ad text too, so such a card whose ad says
@@ -339,7 +340,7 @@ class TestTheTextGate:
         assert _pages(timed) == 3
         assert {j["title"] for j in jobs if j["description"]} == set(ASKED)
         assert sorted(j["title"] for j in jobs if not j["description"]) == sorted(GATED + (HEAD,))   # no text
-        # 3, not 4, since the check of 11 December: the head title is skipped by the title
+        # 3, not 4, since later on 11 December: the head title is skipped by the title
         # screen of before, no longer by the gate
         assert scrapers.LINKEDIN_REPORT["title_gate"] == 3
         assert "descriptions: 3/3 fetched, 4 skipped on title" in capsys.readouterr().out
@@ -394,34 +395,35 @@ class TestTheTextGate:
 # An ad of a working student in IT support, invented.
 SUPPORT_AD = ("We are looking for a working student (16 to 20 hours per week) for our IT support team in Bonn. "
               "You help colleagues with laptops, user accounts and our ticket system, write small Python "
-              "scripts and keep our SQL inventory database up to date. You study computer science, business "
-              "informatics or a related subject at a university. Our team works in English. ") * 2
+              "scripts and keep our SQL inventory database up to date. You study computer science or a similar "
+              "subject at a university. Our team works in English. ") * 2
 
 
 class TestMainDropsTheSkippedRows:
     def test_under_the_same_filter_names_and_never_asks_their_pages(self, world, monkeypatch):
         rows = [_row(f"g{i}", _li(900 + i), title=t) for i, t in enumerate(GATED + (HEAD,))]
         assert world(rows) is None
-        # 2026-12-11 (follow-up): a LinkedIn card whose title names no form waits for its text before the
-        # Full-time title filter (main._form_waits_for_text), so the text fetch asks the page of "Head of
-        # Finance" and the filter drops it on its ad, under the same name; the three cards their form rules
-        # out are still not asked. This line pinned that main drops such a card unread.
-        assert [u for _t, u, _s in world.sites.asked] == [_li(903)]
+        # Changed on 2026-12-17: this line expected the page of "Head of Finance" to be asked. Since 11
+        # December a LinkedIn card whose title names no form waits for its text before the Full-time title
+        # filter (main._form_waits_for_text), and the text fetch asked this page although the lane's own
+        # title screen never asks it, in every run while LinkedIn refused. Such a card now waits only when
+        # that screen lets its page be asked, so this one is dropped on its title at once, as on 10 December.
+        assert world.sites.asked == []
         filters = {a["title"]: a.get("filter") for a in main._RUN_AUDIT if a.get("stage") == "filter"}
         assert filters == {"Freelance Go Developer": "Employment-form filter",
                            "PhD Candidate (m/f/d)": "Employment-form filter",
                            "Ausbildung zum Elektroniker": "Employment-form filter",
                            HEAD: "Full-time title filter"}
-        # node_scrape set the hook for the lane: it gives the same verdicts. Changed after the
-        # check of 11 December: a second hook skipped the head title too; the title screen of
-        # before skips it, so it still reaches main without its text.
+        # node_scrape set the hook for the lane: it gives the same verdicts. Changed later on
+        # 11 December: a second hook skipped the head title too; the title screen of before
+        # skips it, so it still reaches main without its text.
         assert [scrapers.TITLE_FORM_OK(t) for t in GATED + (HEAD,)] == [False, False, False, True]
         assert [scrapers._li_title_skips(t) for t in GATED + (HEAD,)] == [True, True, True, False]
 
     def test_a_card_whose_ad_says_werkstudent_gets_its_page_and_is_emailed(self, world):
         # The lane gives a card its ad text when the gate, with the hook node_scrape sets, lets its
-        # page be asked. Before the check of 11 December the gate skipped "IT Support (m/w/d)":
-        # the card reached main without text and was dropped on its title, and marked seen.
+        # page be asked. At first, on 11 December, the gate skipped "IT Support (m/w/d)": the card
+        # reached main without text and was dropped on its title, and marked seen.
         row = _row("li-support", _li(950), title="IT Support (m/w/d)")
 
         def lane_reads_it():

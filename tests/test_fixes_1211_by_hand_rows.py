@@ -37,16 +37,16 @@ WEB_NOTE = "Its page is a list of jobs, not the ad, so it has no score."
 TEXT_NOTE = "Its ad text could not be fetched, so it has no score."
 LISTED = "by_hand_listed.jsonl"
 
-# One role under three spellings, as a web search wrote them on 10 and 11 December, and another role of
-# the same employer (the employer is invented).
+# One role under three spellings, in the shapes a web search wrote one on 10 and 11 December, and another
+# role of the same employer (employer, units and titles are invented).
 SPELLINGS = (
-    ("On-site Internship Assignment, Mitigation Division, Mitigation Data Service Unit", "EXCC"),
-    ("On-site Internship Assignment – Mitigation Division, Mitigation Data Service Unit (26/Inte",
+    ("On-site Internship Assignment, Adaptation Division, Adaptation Data Service Unit", "EXCC"),
+    ("On-site Internship Assignment – Adaptation Division, Adaptation Data Service Unit (26/Inte",
      "EXCC secretariat"),
-    ("On-site Internship Assignment Mitigation Division, Mitigation Data Service Unit (26/Intern",
+    ("On-site Internship Assignment Adaptation Division, Adaptation Data Service Unit (26/Intern",
      "EXCC secretariat (Example Climate Change)"),
 )
-OTHER_ROLE = ("Internship Assignment - Article 6 Data Systems Unit (Mitigation Division)",
+OTHER_ROLE = ("Internship Assignment - Article 9 Data Systems Unit (Adaptation Division)",
               "EXCC secretariat (Example Climate Change)")
 
 
@@ -197,7 +197,7 @@ class TestTheHandKey:
     @pytest.mark.parametrize("a,b", [
         ("Werkstudent Data Engineering (m/w/d)", "Working Student (f/m/x) - Data Engineering"),
         ("Praktikant*in Datenanalyse", "Praktikum: Datenanalyse (w/m/div)"),
-        ("Intern AI Use Case Delivery, AI Factory (m/f/d)", "Praktikum AI Use Case Delivery - AI Factory"),
+        ("Intern AI Use Case Rollout, AI Factory (m/f/d)", "Praktikum AI Use Case Rollout - AI Factory"),
         ("Data Analyst (R-2026-17)", "Data Analyst"),
         ("Studentische:r Mitarbeiter:in KI-Tools", "Studentische Mitarbeiterin KI Tools"),
     ])
@@ -403,7 +403,7 @@ class TestTheKeyAndTheTowns:
 
     @pytest.mark.parametrize("location,towns", [
         ("Bonn, Germany (on-site)", {"bonn"}),
-        ("Bonn, Germany (flexible: partly on-site, partly remote)", {"bonn"}),
+        ("Bonn, Germany (flexible: partly on-site, partly at home)", {"bonn"}),
         ("Germany (site not stated in result)", set()),
         ("Köln and other German cities", {"koln"}),
         ("Munich office", {"munchen"}),
@@ -531,8 +531,8 @@ class TestOneClock:
 
 
 # -- 3. a town named after "bei" ----------------------------------------------------------------------
-INTERN_DE = "Praktikum AI Use Case Delivery, AI Factory (m/w/d)"
-INTERN_EN = "Intern AI Use Case Delivery, AI Factory (m/f/d)"
+INTERN_DE = "Praktikum AI Use Case Rollout, AI Factory (m/w/d)"
+INTERN_EN = "Intern AI Use Case Rollout, AI Factory (m/f/d)"
 INSURER = "Beispiel Versicherung"
 NEAR = "Unterföhring (bei München), Germany"
 
