@@ -1163,7 +1163,7 @@ _RE_WEAKER_IN_FRONT = re.compile(
 # German or English"). German must be named in the wording itself, and a course
 # the employer offers is none ("professional German language skills training").
 # JOBHUNTER_GERMAN_ITEMS=off leaves them out.
-# 2026-12-11, second check: the business-level wording ends with German, so it
+# 2026-12-11, later the same day: the business-level wording ends with German, so it
 # also read "business level knowledge of German markets" and "... of German
 # engineering standards" as demands, where German is said of another noun. The
 # German that ends it (group "german") now counts only when no word follows on
@@ -1545,7 +1545,8 @@ def _plus_label_before(d_low: str, start: int) -> bool:
 # Programmierkenntnisse von Vorteil Sicherer Umgang mit den MS Office-Programmen
 # Sehr gute Deutsch- und gute Englischkenntnisse" (a XING ad of 5 December).
 # "Sehr gern(e)" is no level word but a plus that points to what follows: "...
-# ist von Vorteil Sehr gerne auch fließende Deutschkenntnisse" (2026-12-11, second check).
+# ist von Vorteil Sehr gerne auch fließende Deutschkenntnisse" (2026-12-11, later
+# the same day).
 _ITEM_LEVEL_WORD = (r"(?:Sehr(?![ \t]+gerne?(?![\w-]))"
                     r"|(?:Gut|Flie(?:ß|ss)end|Verhandlungssicher|Ausgezeichnet|Hervorragend|Exzellent|Sicher"
                     r"|Fundiert|Perfekt|Einwandfrei|Souver(?:ä|ae)n|Muttersprachlich|Fortgeschritten)(?:e[mnrs]?)?"
@@ -1575,8 +1576,8 @@ def _german_items_on() -> bool:
     return _german_sentences_on() and os.environ.get("JOBHUNTER_GERMAN_ITEMS", "on").strip().lower() != "off"
 
 
-# Plus headings the level reader's pattern does not know (2026-12-11, second
-# check). In a one-line list "Außerdem von Vorteil Gute Deutschkenntnisse",
+# Plus headings the level reader's pattern does not know (2026-12-11, later the
+# same day). In a one-line list "Außerdem von Vorteil Gute Deutschkenntnisse",
 # "Zudem wäre von Vorteil Fließende ...", "Kein Muss, aber von Vorteil ..." and
 # "Von Vorteil, aber kein Muss ..." are headings over what follows, which the
 # check of 10 December let pass, but rule a) read their softener as the end of
@@ -1610,7 +1611,7 @@ def _glued_plus_heading(text: str, soft_start: int, soft_end: int) -> bool:
     of it from a capitalised one on, make a plus heading that was glued into a
     one-line list ("... Data Science Das wäre von Vorteil Gute ...")? The
     heading is read as the level reader reads one on a line of its own, since
-    the second check of 2026-12-11 also behind an adverb, a pronoun or a "no
+    later on 2026-12-11 also behind an adverb, a pronoun or a "no
     must", and "nice to have" is one in any case (see above)."""
     soft = text[soft_start:soft_end]
     head = text[max(0, soft_start - 40):soft_start]
@@ -1629,12 +1630,26 @@ def _glued_plus_heading(text: str, soft_start: int, soft_end: int) -> bool:
     return False
 
 
+# A German item that its own clause takes back (2026-12-17): "... SQL ist von Vorteil
+# Gute Deutschkenntnisse oder die Bereitschaft, Deutsch zu lernen", "... helfen im
+# Alltag", "... sind aber kein Muss", "... bringst du idealerweise mit". The level word
+# opened an item of its own, so the softener before it spared nothing and the ad was
+# dropped for German it does not demand. Such an item is read as on 10 December. Only
+# words in lower case may stand between German and the words that take it back, so
+# the softener of a later item does not count.
+_RE_ITEM_TAKEN_BACK = re.compile(
+    r"[^.!?;:\n]{0,60}?(?:[Dd]eutsch|[Gg]erman)\w*(?:[ \t]+in[ \t]+Wort[ \t]+und[ \t]+Schrift)?"
+    r"(?:,?[ \t]+[a-zäöüß]+){0,4}?,?[ \t]+"
+    r"(?:oder[ \t]+(?:die[ \t]+)?(?:Bereitschaft|Motivation|Lust|Interesse)(?![\w-])|or[ \t]+(?:the[ \t]+)?willingness"
+    r"|helfen|erleichtern|idealerweise|kein[ \t]+Muss|keine[ \t]+(?:Voraussetzung|Pflicht))(?![\w-])")
+
+
 def _unglue_level_items(text: str) -> str:
     """The text with a line break before every capitalised level word that
     follows a softener ending the item before, at the same length (the blank
     in front becomes the break; see above)."""
     def unglue(m):
-        if _glued_plus_heading(text, m.start(), m.end("soft")):
+        if _glued_plus_heading(text, m.start(), m.end("soft")) or _RE_ITEM_TAKEN_BACK.match(text, m.end()):
             return m.group(0)
         return m.group(0)[:-1] + "\n"
     return _RE_SOFTENER_THEN_LEVEL.sub(unglue, text)
@@ -1648,7 +1663,7 @@ def _item_opens_behind(text: str, soft_start: int, soft_end: int, start: int) ->
     if _RE_ITEM_SENTENCE_MARK.search(text, soft_end, start):
         return False                    # "von Vorteil: gute ...", or a sentence between
     level = _RE_ITEM_LEVEL_WORD.search(text, soft_end)
-    return level is not None and level.start() <= start
+    return level is not None and level.start() <= start and not _RE_ITEM_TAKEN_BACK.match(text, level.start())
 
 
 _LIST_JOINS = frozenset("und and oder or sowie bzw sowohl well".split())
