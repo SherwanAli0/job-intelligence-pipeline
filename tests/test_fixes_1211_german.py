@@ -14,7 +14,7 @@ lost its German cap the same way, and two English wordings were read by nothing.
 5. The two English wordings, their levels on the level table, and their plus forms.
 6. The German cap of such an ad is kept.
 7. JOBHUNTER_GERMAN_ITEMS=off (and JOBHUNTER_GERMAN_SENTENCES=off) give back the check of 10 December.
-8. The second check of the same day: a plus heading glued into a one-line list behind an adverb, a pronoun or
+8. Later the same day: a plus heading glued into a one-line list behind an adverb, a pronoun or
    a "no must" ("Außerdem von Vorteil", "Kein Muss, aber von Vorteil"), a lower-case "nice to have" heading and
    "Sehr gerne" behind a softener read as a plus again, and "business level knowledge of German markets" names
    no language. Every line of that check counts as no demand; the softener of the item before still spares nothing.
@@ -328,7 +328,7 @@ class TestTheSwitches:
         assert scorer._german_view(FLAT_GOOD_GERMAN.lower(), FLAT_GOOD_GERMAN) == (FLAT_GOOD_GERMAN.lower(), FLAT_GOOD_GERMAN)
 
 
-# -- 8. the second check of 11 December -------------------------------------------------------------------------
+# -- 8. the follow-up of 11 December -------------------------------------------------------------------------
 # Every line of that check: with JOBHUNTER_GERMAN_ITEMS on they read as demands, with it off as none.
 GLUED_HEADINGS = [
     "Analyse von Daten Außerdem von Vorteil Gute Deutschkenntnisse Erfahrung mit SQL",
@@ -454,3 +454,29 @@ class TestTheSecondCheck:
     def test_no_heading_where_the_softener_ends_the_item_before(self, text, soft):
         at = text.index(soft)
         assert not scorer._glued_plus_heading(text, at, at + len(soft))
+
+
+# -- a German item that its own clause takes back (2026-12-17) ----------------------------------------
+BEFORE = "Erfahrung mit SQL ist von Vorteil "
+
+
+class TestAGermanItemTakenBackInItsOwnClause:
+    @pytest.mark.parametrize("item", [
+        "Gute Deutschkenntnisse oder die Bereitschaft, Deutsch zu lernen",
+        "Gute Deutschkenntnisse helfen im Alltag, sind aber kein Muss",
+        "Gute Deutschkenntnisse erleichtern dir den Alltag",
+        "Gute Deutschkenntnisse bringst du idealerweise mit",
+        "Sehr gute Deutschkenntnisse in Wort und Schrift sind aber kein Muss",
+    ])
+    def test_it_is_no_demand_behind_the_softener_of_another_item(self, item, monkeypatch):
+        assert not _demands(BEFORE + item)
+        assert _prescreen(_in_ad(BEFORE + item))[2] != "german_required"
+
+    @pytest.mark.parametrize("item", [
+        "Gute Deutschkenntnisse",
+        "Gute Deutschkenntnisse Erfahrung mit Docker kein Muss",
+        "Gute Deutschkenntnisse Teamgeist und Bereitschaft zu reisen",
+        "Sehr gute Deutschkenntnisse in Wort und Schrift setzen wir voraus",
+    ])
+    def test_a_demand_stays_one_also_before_a_softened_item(self, item):
+        assert _demands(BEFORE + item)
