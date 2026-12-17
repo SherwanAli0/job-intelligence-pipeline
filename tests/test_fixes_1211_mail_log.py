@@ -150,3 +150,29 @@ class TestTheMask:
         out = capsys.readouterr().out
         assert "[Email] attempt 1/3 failed: Unprintable (its text is left out of the log)" in out
         assert "(attempt 2)" in out and len(attempts) == 2
+
+
+class TestOtherShapesOfAnAddress:
+    """Shapes the mask did not know (2026-12-17)."""
+
+    @pytest.mark.parametrize("shape", [
+        "first.last%40example.net", "first.last=40example.net", "first.last(at)example.net", "first.last [at] example.net",
+        "first.last@localhost", "first.last@[192.0.2.1]", "user first.last unknown", "FIRST.LAST@EXAMPLE.NET",
+    ])
+    def test_the_account_name_is_not_printed(self, shape):
+        shown = notifier._error_for_log(OSError(f"550 rejected: {shape} (policy)"), SENDER, TO)
+        assert "first.last" not in shown.lower() and "f***" in shown.lower() and "(policy)" in shown
+
+    def test_an_account_without_an_at_sign(self):
+        shown = notifier._error_for_log(OSError("535 login of mailaccount7 refused"), "mailaccount7", TO)
+        assert shown == "535 login of m*** refused"
+
+    def test_a_long_text_is_cut_and_takes_no_time(self):
+        import time
+        begun = time.perf_counter()
+        shown = notifier._error_for_log(OSError("refused " + "a" * 80_000), SENDER, TO)
+        assert time.perf_counter() - begun < 1 and len(shown) <= notifier._ERROR_LOG_CHARS + 4
+
+    def test_full_prints_it_all(self, monkeypatch):
+        monkeypatch.setenv("JOBHUNTER_LOG_RECIPIENT", "full")
+        assert notifier._error_for_log(OSError("x first.last%40example.net"), SENDER, TO) == "x first.last%40example.net"

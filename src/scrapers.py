@@ -2339,16 +2339,20 @@ WORKDAY_KEYWORDS = [
 # (_wd_refuse), which then asks none of its pages. Any other answer (404, 400,
 # 422, ...) moves on to the next data centre while none has answered 200, and
 # with none left the employer ends. A 500, 502 or 504 moves on to the next data
-# centre for that keyword as well while none has answered 200 (second check of
-# 2026-12-11: it ended the keyword, so an employer on wd5 or wd1 whose wd3
-# answered a server error got no job at all), but it says nothing about where
+# centre for that keyword as well while none has answered 200 (2026-12-11,
+# follow-up: until then it ended the keyword, so an employer on wd5 or wd1 whose
+# wd3 answered a server error got no job at all), but it says nothing about where
 # the board is: its data centre is asked again for the next keyword, and a 200
 # right behind it decides the data centre only when it brings postings (what a
 # data centre that is not the employer's answers was never seen). Once one has
-# answered 200, a server error ends only that keyword. For the same answers the
-# source never asks more than the code of 10 December did. An employer one of
-# whose hosts asked the Workday reader for a longer wait in this run is not
-# asked at all (_wd_asked_to_wait), as in both passes of the reader.
+# answered 200, a server error ends only that keyword. When each data centre
+# answers the same for every keyword, the source never asks more than the code
+# of 10 December did. When an answer changes between keywords it can ask more (13
+# requests against 8 in one of 3,000 scripted cases, 2026-12-17), but the total is
+# never above 18, three data centres for each of six keywords, as with that code.
+# An employer one of whose hosts asked the Workday reader for a longer wait in
+# this run is not asked at all (_wd_asked_to_wait), as in both passes of the
+# reader.
 # What each employer answered is counted per host and status, said in its log
 # line and kept in WORKDAY_LEGACY_REPORT. JOBHUNTER_WORKDAY_LEGACY_REFUSALS=off
 # asks as before; with JOBHUNTER_REFUSALS_LEFT_ALONE=off a refusal counts as any
@@ -4921,28 +4925,43 @@ def _utf8_text(r) -> str:
 # to a control character). The German check read no demand above B1 in four
 # Airbus ads and one Fresenius ad that had one once the text was repaired.
 # The bytes received are now decoded once, in this order:
-#   1. a byte order mark;
+#   1. a byte order mark; without one, a NUL at every second byte of the start,
+#      as UTF-16 text has it;
 #   2. the charset the Content-Type header names; but a Latin-1 name
-#      (iso-8859-1, latin-1, us-ascii, windows-1252) over bytes that are valid
-#      UTF-8 with letters of more than one byte is read as UTF-8: the server's
-#      default header over a UTF-8 page;
+#      (iso-8859-1, latin-1, us-ascii, windows-1252) or iso-8859-15 over bytes
+#      that are UTF-8 with letters of more than one byte is read as UTF-8: the
+#      server's default header over a UTF-8 page;
 #   3. a <meta charset> or http-equiv charset in the first 4,096 bytes, else
 #      the encoding of an XML declaration (a feed has no <meta>), with the
-#      same exception; a UTF-16 or UTF-32 name there is read as UTF-8, as
-#      browsers do: bytes an ASCII search can read are not UTF-16, and a
-#      wrong <meta charset="utf-16"> turned a page into CJK characters;
+#      same exception, which here holds for every name over valid UTF-8. A
+#      UTF-16 or UTF-32 name there is passed over: bytes an ASCII search can
+#      read are not UTF-16, and a wrong <meta charset="utf-16"> turned a page
+#      into CJK characters. (In the header it is passed over only when the
+#      bytes are valid UTF-8 without a NUL);
 #   4. strict UTF-8;
-#   5. when a charset outside the Latin-1 names was named and the bytes do
-#      not decode cleanly under it, that charset with replacement
-#      characters, as requests read it (a UTF-8 page with one broken byte
-#      keeps its umlauts); else UTF-8 with replacement characters when they
-#      are few (at most three, or under one per 1,000 characters) and the
-#      page's letters of more than one byte outnumber them, else
-#      windows-1252 with replacement characters. Before 2026-12-11 the last
-#      step was always windows-1252, and a UTF-8 answer with one broken byte
-#      and no charset named lost every umlaut ("fÃ¼hrend") on XING, E.ON,
-#      the Personio feeds and the page reader; a real Latin-1 page has no
-#      such letters and still reads as windows-1252.
+#   5. with replacement characters for the broken bytes: the charset the header
+#      names, as requests reads it, or the one the page names when it reads at
+#      least four letters for each one it breaks; else, also under a name that
+#      says UTF-8, whichever of UTF-8 and windows-1252 reads more of the page's
+#      letters: UTF-8 when it has at least as many well-formed ones as there are
+#      broken bytes that windows-1252 reads as a letter (_utf8_with_broken).
+#      Before 2026-12-11 the last step was always windows-1252, and a UTF-8
+#      answer with one broken byte and no charset named lost every umlaut
+#      ("fÃ¼hrend") on XING, E.ON, the Personio feeds and the page reader; a real
+#      Latin-1 page has no such letters and still reads as windows-1252.
+# Answers with a wrong name or broken bytes that are read right since 2026-12-17:
+#   - windows-1252 bytes that an XML declaration, a <meta> or the header calls
+#     UTF-8, or a page calls UTF-16: every umlaut was a replacement character;
+#   - valid UTF-8 that a page or feed calls iso-8859-15, shift_jis or the like,
+#     or the header iso-8859-15: every umlaut was garbled;
+#   - UTF-8 with more than three broken bytes, or one per 1,000 characters: ten
+#     in an answer of 2,435 characters garbled 480 marks;
+#   - UTF-8 with a broken byte that an old <meta> calls iso-8859-1, also under a
+#     header that rightly says UTF-8 (against a Latin-1 name UTF-8 needs four
+#     well-formed letters for each broken one);
+#   - UTF-16 without its mark: it kept a NUL beside every letter;
+#   - a feed that calls itself iso-8859-1 and holds quotes, dashes or euro signs:
+#     they became control characters. The name means windows-1252, as in browsers.
 # A name Python does not know, or one the bytes do not decode under, moves on
 # to the next step. Only bytes already received through the robots guard are
 # decoded: no request is added, changed or repeated. Rows kept with garbled
@@ -4952,9 +4971,16 @@ _RE_HEADER_CHARSET = re.compile(r"charset\s*=\s*[\"']?\s*([\w.:-]+)", re.IGNOREC
 _RE_META_CHARSET = re.compile(rb"<meta\b[^>]*?charset\s*=\s*[\"']?\s*([\w.:-]+)", re.IGNORECASE)
 _RE_XML_ENCODING = re.compile(rb"^\s*<\?xml\b[^>]*?\bencoding\s*=\s*[\"']?\s*([\w.:-]+)", re.IGNORECASE)
 _META_CHARSET_BYTES = 4096
-_LATIN1_CODECS = ("iso8859-1", "ascii", "cp1252")       # the Latin-1 names, as codecs.lookup gives them
+_LATIN1_CODECS = ("iso8859-1", "ascii", "cp1252", "iso8859-15")   # the names of step 2, as codecs.lookup gives them
 _WIDE_CODECS = ("utf-16", "utf-32")                       # never named by bytes an ASCII search can read
-_UTF8_FEW_BROKEN = 3                                      # replacement characters always "few" (step 5)
+# A letter of more than one byte in UTF-8. DF as its first byte is left out: that
+# script is on no page read here, and "ß" before a closing quote in windows-1252
+# has the same bytes.
+_RE_UTF8_LETTER = re.compile(rb"[\xc2-\xde][\x80-\xbf]|[\xe0-\xef][\x80-\xbf]{2}|[\xf0-\xf4][\x80-\xbf]{3}")
+# Bytes that are no sign of windows-1252 when they stand alone: ASCII, FE and FF,
+# and the first byte of a cut UTF-8 letter (C2, C3, E2, EF, F0).
+_NO_CP1252_LETTER = bytes(range(0x80)) + b"\xc2\xc3\xe2\xef\xf0\xfe\xff"
+_LETTERS_PER_BROKEN = 4                                   # keeps a name the page gives, or overrules a Latin-1 name
 _BOMS = ((b"\xef\xbb\xbf", "utf-8-sig"), (b"\xff\xfe\x00\x00", "utf-32"), (b"\x00\x00\xfe\xff", "utf-32"),
          (b"\xff\xfe", "utf-16"), (b"\xfe\xff", "utf-16"))
 
@@ -4982,16 +5008,24 @@ def _decode_strict(raw: bytes, codec: str):
         return None
 
 
-def _utf8_few_broken(raw: bytes):
-    """Step 5 above: the bytes read as UTF-8 with replacement characters when
-    those are few and the page's letters of more than one byte outnumber
-    them, else None."""
-    loose = raw.decode("utf-8-sig", "replace")
-    broken = loose.count("\ufffd")
-    sound = len(raw.translate(None, bytes(range(0x80)))) - broken     # bytes of well-formed letters, about
-    if broken <= max(_UTF8_FEW_BROKEN, len(loose) // 1000) and sound > broken:
-        return loose
-    return None
+def _utf16_without_mark(raw: bytes) -> str:
+    """Step 1 above: the UTF-16 codec of bytes that start like text in it: NULs in
+    one half of the pairs (in most of them: a dash or a low quote has none) and
+    none in the other half. Else ""."""
+    first, second = raw[:64:2], raw[1:64:2]
+    for codec, letters, high in (("utf-16-le", first, second), ("utf-16-be", second, first)):
+        if high and 0 not in letters and 4 * high.count(0) >= 3 * len(high):
+            return codec
+    return ""
+
+
+def _utf8_with_broken(raw: bytes, per_broken: int = 1):
+    """Step 5 above: the bytes as UTF-8 with replacement characters when they hold
+    at least `per_broken` well-formed letters of more than one byte for each broken
+    byte that windows-1252 reads as a letter or mark, else None."""
+    letters = len(_RE_UTF8_LETTER.findall(raw))
+    broken = len(_RE_UTF8_LETTER.sub(b"", raw).translate(None, _NO_CP1252_LETTER))
+    return raw.decode("utf-8-sig", "replace") if letters and letters >= per_broken * broken else None
 
 
 def _response_text(r) -> str:
@@ -5005,11 +5039,16 @@ def _response_text(r) -> str:
         for bom, codec in _BOMS:
             if raw.startswith(bom):
                 text = _decode_strict(raw, codec)
+                if text is None and codec.startswith(_WIDE_CODECS):
+                    text = raw.decode(codec, "replace")    # cut in a letter, UTF-16 all the same (2026-12-17)
                 if text is not None:
                     return text
                 break
+        wide = _utf16_without_mark(raw)                    # (2026-12-17)
+        if wide:
+            return raw.decode(wide, "replace")
         utf8 = _decode_strict(raw, "utf-8")
-        multibyte = utf8 is not None and re.search(rb"[\x80-\xff]", raw) is not None
+        multibyte = utf8 is not None and _RE_UTF8_LETTER.search(raw) is not None
         headers = getattr(r, "headers", None) or {}
         ctype = str(headers.get("content-type") or headers.get("Content-Type") or "")
         found = _RE_HEADER_CHARSET.search(ctype)
@@ -5018,25 +5057,33 @@ def _response_text(r) -> str:
         found = _RE_META_CHARSET.search(head) or _RE_XML_ENCODING.search(head)
         if found:
             named.append((found.group(1).decode("ascii", "ignore"), True))
-        failed = ""
+        kept = None                                        # a named charset with replacement characters (step 5)
         for name, in_page in named:
             codec = _codec(name)
             if not codec:
                 continue                                   # a name Python does not know
-            if in_page and codec.startswith(_WIDE_CODECS):
-                codec = "utf-8"                            # a UTF-16 name read in ASCII bytes (2026-12-11)
-            if codec in _LATIN1_CODECS and multibyte:
-                return utf8                                # a Latin-1 name over UTF-8 bytes
-            text = _decode_strict(raw, codec)
+            if codec.startswith(_WIDE_CODECS) and (in_page or (utf8 is not None and 0 not in raw)):
+                continue                                   # a UTF-16 name over ASCII or UTF-8 bytes (2026-12-11)
+            latin1 = codec in _LATIN1_CODECS
+            if multibyte and (latin1 or in_page):
+                return utf8                                # a wrong name over UTF-8 bytes
+            if utf8 is None and (latin1 or codec == "utf-8"):
+                text = _utf8_with_broken(raw, _LETTERS_PER_BROKEN if latin1 else 1)
+                if text is not None:
+                    return text                            # UTF-8 with broken bytes (2026-12-17)
+            text = raw.decode("cp1252", "replace") if codec == "iso8859-1" else _decode_strict(raw, codec)
             if text is not None:
                 return text
-            failed = failed or codec                       # the bytes do not fit that name
+            if kept is None and not latin1 and codec != "utf-8":
+                text = raw.decode(codec, "replace")        # the bytes do not fit that name
+                letters = len(re.findall(r"[^\x00-\x7f\ufffd]", text))
+                if not in_page or letters >= _LETTERS_PER_BROKEN * text.count("\ufffd"):
+                    kept = text
         if utf8 is not None:
             return utf8
-        if failed and failed not in _LATIN1_CODECS:
-            return raw.decode(failed, "replace")
-        loose = _utf8_few_broken(raw)                      # a UTF-8 page with a broken byte (2026-12-11)
-        return loose if loose is not None else raw.decode("cp1252", "replace")
+        if kept is None:
+            kept = _utf8_with_broken(raw)
+        return kept if kept is not None else raw.decode("cp1252", "replace")
     except Exception:
         return getattr(r, "text", "") or ""
 
@@ -6049,7 +6096,7 @@ _LI_LIST_GAP_MIN = 100
 
 def _li_list_gap_min() -> float:
     # "off" reads as 0, the lists in every read, as every other switch of this change
-    # goes off with "off" (2026-12-11, after the check of that day: it kept the 100).
+    # goes off with "off" (2026-12-11, follow-up: until then "off" kept the 100).
     if os.environ.get("JOBHUNTER_LINKEDIN_LIST_GAP_MIN", "").strip().lower() == "off":
         return 0.0
     gap = _seconds_setting("JOBHUNTER_LINKEDIN_LIST_GAP_MIN", _LI_LIST_GAP_MIN)

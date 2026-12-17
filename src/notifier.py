@@ -555,7 +555,12 @@ def _recipient_for_log(to) -> str:
 # times and again in the "[Email] Failed" line. Every address in such a text is now shown as
 # the recipient is: the sender and each recipient, and any other address the answer holds.
 # JOBHUNTER_LOG_RECIPIENT=full prints the answer as it came.
-_RE_ADDRESS = re.compile(r"[\w.%+\-]+@[\w\-]+(?:\.[\w\-]+)+")
+# 2026-12-17: also an account without "@", the part before the "@" alone, an address
+# written with "%40", "=40" or "(at)", and one whose host has no dot or stands in
+# brackets. Only the first _ERROR_LOG_CHARS characters of an answer are printed, which
+# also bounds the time the pattern takes on a long text without blanks.
+_ERROR_LOG_CHARS = 2000
+_RE_ADDRESS = re.compile(r"([\w.+\-]+)(?:@|%40|=40|\s?[(\[]at[)\]]\s?)(\[[^\]\s]+\]|[\w\-]+(?:\.[\w\-]+)*)", re.IGNORECASE)
 
 
 def _error_for_log(error, *addresses) -> str:
@@ -567,11 +572,19 @@ def _error_for_log(error, *addresses) -> str:
         text = str(error)
         if os.environ.get("JOBHUNTER_LOG_RECIPIENT", "masked").strip().lower() == "full":
             return text
-        known = {a.strip() for value in addresses for a in str(value or "").split(",") if "@" in a}
+        known = {a.strip() for value in addresses for a in str(value or "").split(",") if a.strip()}
         for address in sorted(known, key=len, reverse=True):          # a longer address first
             shown = _recipient_for_log(address)
-            text = re.sub(re.escape(address), lambda m: shown, text, flags=re.IGNORECASE)
-        return _RE_ADDRESS.sub(lambda m: _recipient_for_log(m.group(0)), text)
+            if "@" in address:
+                text = re.sub(re.escape(address), lambda m: shown, text, flags=re.IGNORECASE)
+        if len(text) > _ERROR_LOG_CHARS:
+            text = text[:_ERROR_LOG_CHARS].rpartition(" ")[0] + " ..."
+        text = _RE_ADDRESS.sub(lambda m: f"{m.group(1)[:1]}***@{m.group(2)}", text)
+        # What is left of a known address: its account name alone (2026-12-17).
+        for name in sorted({a.partition("@")[0] for a in known}, key=len, reverse=True):
+            if len(name) >= 4:
+                text = re.sub(rf"(?<![\w.]){re.escape(name)}(?!\w)", lambda m: f"{name[:1]}***", text, flags=re.IGNORECASE)
+        return text
     except Exception:
         return f"{type(error).__name__} (its text is left out of the log)"
 
