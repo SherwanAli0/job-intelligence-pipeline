@@ -178,19 +178,40 @@ class TestTheLane:
         pipe.email(NOW)
         assert [w for _k, w in self._log(pipe)].index("") == pages
 
-    def test_a_refused_page_is_waited_out_before_anything_else(self, pipe):
-        self._wait(2)
+    def test_a_refused_page_is_waited_out_and_left_and_the_searches_go_on(self, pipe):
+        self._wait(3)
         pipe.timed.refuse_page = lambda n: n == 1
-        pipe.email(NOW)
+        jobs, _, _ = pipe.email(NOW)
         log = pipe.timed.log
-        assert [e[2] for e in log[:3]] == ["1", "1", "2"]
+        assert [e[1] for e in log[:2]] == ["page", "search"]
         assert log[1][0] - log[0][0] >= 60
+        assert not any(j["id"].startswith("w") for j in jobs) and len(jobs) == 3
+        assert scrapers.LINKEDIN_REPORT["waiting_texts"] == {"offered": 3, "asked": 1, "got": 0, "failed": []}
 
-    def test_when_linkedin_refuses_to_the_end_no_search_is_asked_and_nothing_counts_as_read(self, pipe):
+    @pytest.mark.parametrize("waiting", [0, 1, 6])
+    def test_job_pages_refused_all_the_time_never_cost_a_read_its_searches(self, pipe, waiting):
+        self._wait(waiting)
+        pipe.timed.refuse_page = lambda n: True
+        jobs, _, _ = pipe.email(NOW)
+        assert len(pipe.timed.calls) == 1 and len(jobs) == 3
+
+    @pytest.mark.parametrize("refused", [False, True])
+    def test_an_ad_a_search_lists_too_is_asked_once_and_handed_over_once(self, pipe, refused):
+        number = pipe.timed.posts[("Werkstudent", NRW)][0][0]
+        pipe.email(NOW, delivered=False)
+        listed = next(j for j in scrapers._LI_SWEEP_PARTIAL if str(number) in j["url"])
+        scrapers.WAITING_TEXTS = [dict(listed, title=STUDENT, description="")]
+        pipe.timed.refuse_page = lambda n: refused and n == 1
+        jobs, _, _ = pipe.email(NOW)
+        assert sum(str(number) in w for _k, w in self._log(pipe)) == 1
+        assert [j["id"] for j in jobs].count(listed["id"]) == (0 if refused else 1)    # refused: still a kept row
+
+    def test_when_linkedin_refuses_everything_one_page_is_asked_and_nothing_counts_as_read(self, pipe):
         self._wait(3)
         pipe.timed.refuse_any = lambda n: True
         jobs, _, _ = pipe.email(NOW)
-        assert jobs == [] and pipe.timed.calls == []
+        assert jobs == [] and [k for k, _w in self._log(pipe)].count("page") == 1
+        assert len(pipe.timed.log) == 5          # the waits after a refusal go on from the page to the searches
         assert scrapers.LINKEDIN_REPORT["halt"] == "refused" and scrapers.LINKEDIN_REPORT["done"] == 0
         assert scrapers.LINKEDIN_REPORT["waiting_texts"]["failed"] == []
 

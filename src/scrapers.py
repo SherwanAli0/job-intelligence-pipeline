@@ -6602,7 +6602,7 @@ def scrape_linkedin(with_inbox: bool = True) -> list[dict]:
             print(f"  [LinkedIn] {what}: the {wait}s wait no longer fits the lane's time; "
                   f"LinkedIn is not asked again before {until:%H:%M:%S} UTC")
 
-    def page_text(j: dict, owner: dict) -> bool:
+    def page_text(j: dict, owner: dict, again: bool = True) -> bool:
         """The job page of one new card, asked like a search page (2026-12-04):
         a pause before it, one request, and after a refusal the lane's wait and
         the slower pace; a refused page is asked again only after that wait,
@@ -6619,7 +6619,8 @@ def scrape_linkedin(with_inbox: bool = True) -> list[dict]:
         job pages (simulations of 4 December: with the read's own average
         instead, 17% refused and the lists behind, a read sent up to 209
         requests against its 164). Without refusals all of this is the lane's
-        pause, as before. False: the lane stops."""
+        pause, as before. False: the lane stops. With `again` off a refused page
+        is left after the lane's wait instead of asked again (2026-12-25)."""
         nonlocal pace, streak, halt, clean, top
         while True:
             searches = max(1, counts["requests"])
@@ -6668,6 +6669,8 @@ def scrape_linkedin(with_inbox: bool = True) -> list[dict]:
                 pace = min(pace * _LI_SLOWER, _LI_PACE_MAX)
                 top = max(top, pace)
                 clean = 0
+                if not again:
+                    return True
                 continue
             silent[0] = 0
             if tally[0] == fetched:
@@ -6709,7 +6712,10 @@ def scrape_linkedin(with_inbox: bool = True) -> list[dict]:
 
     def waiting_texts() -> bool:
         """The pages of wanted ads that wait for their text, before the first search
-        (2026-12-25, see WAITING_TEXTS). False: the lane must stop."""
+        (2026-12-25, see WAITING_TEXTS). LinkedIn's first refusal ends them: it is waited
+        out and the searches go on, so refused job pages never take a read's searches.
+        A page asked here is not asked again in this read when a search lists its ad.
+        False: the lane must stop."""
         most = _li_waiting_texts_max() if on else 0
         offered = [r for r in WAITING_TEXTS if r.get("id") not in KNOWN_JOB_IDS and r.get("url")]
         if not most or not offered:
@@ -6724,9 +6730,13 @@ def scrape_linkedin(with_inbox: bool = True) -> list[dict]:
             if held is not None and len(held.get("description") or "") >= 400:
                 continue
             j = held if held is not None else dict(r)
-            asked, missed = texts["asked"], texts["failed"]
-            going = page_text(j, {})
-            report["asked"] += texts["asked"] > asked
+            asked, missed, refused = texts["asked"], texts["failed"], texts["refused"]
+            going = page_text(j, {}, again=False)
+            if texts["asked"] > asked:
+                report["asked"] += 1
+                seen_urls.add(j["url"])
+            if texts["refused"] > refused:
+                break
             if texts["failed"] > missed:
                 report["failed"].append(j["id"])
             elif going and texts["asked"] > asked:

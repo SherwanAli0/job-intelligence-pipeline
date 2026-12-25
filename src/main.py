@@ -2462,7 +2462,7 @@ def _fill_missing_bodies_inner(jobs: list[dict]) -> list[str]:
 
 # -- Whose page is asked first (2026-12-25) -----------------------------------------------
 # LinkedIn answers few job pages a day, and they went to ads in the order found: on 25
-# December 230 rows waited for their text, 41 of the 198 from LinkedIn with a senior or
+# December 230 rows waited for their text, 46 of the 198 from LinkedIn with a senior or
 # lead title that the Senior-title filter drops whatever the ad says. Now such a title
 # is dropped before the text fetch asks its page (_senior_by_title), and the wanted ads are asked
 # first: here, and in the LinkedIn lane (scrapers.WAITING_TEXTS, scrapers.TEXT_RANK),
