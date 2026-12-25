@@ -130,7 +130,7 @@ class TestAFailedReadOfTheRowsWithoutText:
         world([])                                                             # 15 listed, 2 wait for the next
         waiting = world.file("body_retry_jobs.json")
         assert len(waiting) == 2 and all(r["_text_by_hand"] for r in waiting.values())
-        _fail_first_reads(monkeypatch, "body_retry_jobs.json")
+        _fail_first_reads(monkeypatch, "body_retry_jobs.json", 2)            # before and after the scrape
         world([])                                                             # cannot see them
         assert world.file("body_retry_jobs.json") == waiting                  # they stay
         assert not set(waiting) & set(world.seen())

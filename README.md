@@ -206,7 +206,7 @@ the repository.
 | [handler.py](src/handler.py) / [storage.py](src/storage.py) | AWS entrypoint, S3 state and the overlap claim guard |
 | [secrets_loader.py](src/secrets_loader.py) / [metrics.py](src/metrics.py) | SSM secrets into the environment; optional CloudWatch metrics |
 | [robots.py](src/robots.py) / [robots_audit.py](src/robots_audit.py) | robots.txt rules every scraper request is checked against, and the audit that lists what they do not allow |
-| [tests/](tests/) | 5,319 offline tests (`pytest --collect-only -q`, 2026-12-17), run on every push to `main` and every pull request |
+| [tests/](tests/) | 5,355 offline tests (`pytest --collect-only -q`, 2026-12-25), run on every push to `main` and every pull request |
 | [data/](data/) | The two state files the rollback workflow commits: a snapshot from July 2026, production state lives in S3 |
 | [examples/](examples/) | Fictional profile file that shows the schema of the private one |
 | [aws/](aws/) | Task, schedule and IAM definitions, and `run-now.ps1` for a manual run |
@@ -1954,6 +1954,31 @@ Read again offline on saved state:
   and 59 as a menu.
 
 Not measured: a production run with these changes.
+
+## Whose LinkedIn page is asked first (25 December 2026)
+
+From 18 to 25 December all 37 runs worked, but the ads kept without their text grew from 97 to
+230, 198 of them from LinkedIn. LinkedIn answers few job pages a day, and the later text fetch,
+which comes after the LinkedIn lane, got none of its 165 LinkedIn pages on 25 December. The pages
+LinkedIn does answer went to ads in the order found, senior roles included.
+
+- An ad without its text whose title the Senior-title filter drops whatever the ad says is dropped
+  before the text fetch asks its page (50 of the 230 waiting ads; none of the 127 jobs emailed in
+  those eight days has such a title). When its attempts ended, such an ad could still reach the
+  list to check by hand; now it does not.
+- The text fetch and the LinkedIn lane ask the wanted titles first: student and internship titles
+  that name tech work, then junior ones, then other tech work.
+- The lane begins each read with up to six pages of wanted ads that wait from earlier reads and
+  runs, the newest first, at its own pace and inside its own time: they take the place of other
+  requests. An ad that gets its text in a LinkedIn-only read reaches the next email run. A page
+  answered without a text is offered to the lane twice at most (`linkedin_text_misses.json`).
+  LinkedIn's first refusal ends this step for the read: it is waited out, and the searches go on.
+
+`JOBHUNTER_TEXT_ORDER=off` restores the order found; `JOBHUNTER_LINKEDIN_WAITING_TEXTS` sets the
+number of pages the lane begins with (6; 0 or off: none). Limits: LinkedIn still decides how many
+pages it answers, so the pile of less wanted ads can go on growing up to its cap of 300 rows; the
+searches get up to six requests a read less, and a refusal in that step costs them its wait
+and a slower pace; "wanted" is read from the title alone.
 
 ## Evidence retrieval (RAG)
 

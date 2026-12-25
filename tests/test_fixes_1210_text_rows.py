@@ -50,7 +50,7 @@ class TestAFailedReadOfTheKeptRows:
         assert world(rows) is None
         assert world.file("body_retry.json") == {"b0": 1, "b1": 1}
         kept = world.store["body_retry_jobs.json"]
-        _fail_reads(world, monkeypatch, "body_retry_jobs.json", 1)
+        _fail_reads(world, monkeypatch, "body_retry_jobs.json", 2)   # since 2026-12-25 before and after the scrape
         asked = len(world.sites.asked)
         assert world([]) is None                                          # the run cannot see the kept rows
         assert len(world.sites.asked) == asked                            # so it asks nothing for them
@@ -70,11 +70,11 @@ class TestAFailedReadOfTheKeptRows:
         world(rows)
         kept, counts = world.store["body_retry_jobs.json"], world.file("body_retry.json")
         assert sorted(json.loads(kept)) == ["li0", "li1"]
-        left = _fail_reads(world, monkeypatch, "body_retry_jobs.json", 1 + main._RETRY_READ_TRIES)
+        left = _fail_reads(world, monkeypatch, "body_retry_jobs.json", 2 + main._RETRY_READ_TRIES)
         stats = len(world.stats())
         with pytest.raises(storage.StorageUnavailable):
             world([])
-        assert left["n"] == 0                                             # read at the start, tried 3 times in node_filter
+        assert left["n"] == 0                                             # read before and after the scrape, tried 3 times in node_filter
         assert world.store["body_retry_jobs.json"] == kept and world.file("body_retry.json") == counts
         assert len(world.stats()) == stats                                # nothing written, not even the stats
         world([])                                                         # the next run reads it
@@ -105,7 +105,7 @@ class TestAFailedReadOfTheKeptRows:
         world.sites.scripts = {_board(0): [404] * 9}
         world([_row("b0", _board(0), "Personio")])
         assert world.file("body_retry.json") == {"b0": 1}
-        _fail_reads(world, monkeypatch, "body_retry_jobs.json", 1)
+        _fail_reads(world, monkeypatch, "body_retry_jobs.json", 2)   # since 2026-12-25 before and after the scrape
         world([])
         assert world.file("body_retry.json") == {"b0": 1}
 
