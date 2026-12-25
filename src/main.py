@@ -2401,6 +2401,9 @@ def _fill_missing_bodies_inner(jobs: list[dict]) -> list[str]:
     form = [j for j in need if j.get("_form_waits")]
     form = [j for j in form if j.get("_body_kept")] + [j for j in form if not j.get("_body_kept")]
     need = [j for j in need if not j.get("_form_waits")]
+    # The wanted titles first, at the cap below and in each site's queue (2026-12-25).
+    if _text_order_on():
+        need.sort(key=lambda j: _text_rank(j.get("title") or ""))
     # A catch-up day re-reads weeks of employer boards at once; the normal
     # cap would leave most of that backlog unread.
     from config import is_catchup
@@ -2455,6 +2458,101 @@ def _fill_missing_bodies_inner(jobs: list[dict]) -> list[str]:
     except Exception:
         pass
     return [j["id"] for j in unresolved if j.get("id")]
+
+
+# -- Whose page is asked first (2026-12-25) -----------------------------------------------
+# LinkedIn answers few job pages a day, and they went to ads in the order found: on 25
+# December 230 rows waited for their text, 41 of the 198 from LinkedIn with a senior or
+# lead title that the Senior-title filter drops whatever the ad says. Now such a title
+# is dropped before the text fetch asks its page (_senior_by_title), and the wanted ads are asked
+# first: here, and in the LinkedIn lane (scrapers.WAITING_TEXTS, scrapers.TEXT_RANK),
+# which begins with wanted ads that wait from earlier runs. No request is added.
+# A page the lane was answered without a text (an ad taken down) is counted in
+# linkedin_text_misses.json and offered to the lane _LANE_MISSES_MAX times at most; the
+# text fetch still asks it under its own count. JOBHUNTER_TEXT_ORDER=off: as before.
+_LANE_MISSES_FILE = "linkedin_text_misses.json"
+_LANE_MISSES_MAX = 2
+
+
+def _text_order_on() -> bool:
+    return os.environ.get("JOBHUNTER_TEXT_ORDER", "on").strip().lower() != "off"
+
+
+def _text_rank(title: str) -> int:
+    """How soon the page of an ad with this title is asked: 0 a student or internship
+    title that names tech work, 1 a junior one, 2 other tech work, 3 a student or
+    internship title without it, 4 the rest."""
+    tech = _is_tech_relevant({"title": title, "description": ""})
+    if _RE_STUDENT_ROLE.search(title) or _RE_STUDENT_WORK_MARKER.search(title):
+        return 0 if tech else 3
+    if not tech:
+        return 4
+    return 1 if _junior_qualifier_in_title(title.lower()) else 2
+
+
+def _senior_by_title(j: dict) -> bool:
+    """Does the Senior-title filter drop the row whatever its ad says?"""
+    return not _not_fulltime_senior({"title": j.get("title") or "", "description": ""})
+
+
+def _lane_misses() -> dict:
+    try:
+        raw = json.loads(storage.read_text(_LANE_MISSES_FILE) or "{}")
+        return {str(k): int(v) for k, v in raw.items()} if isinstance(raw, dict) else {}
+    except Exception:
+        return {}
+
+
+def _offer_waiting_texts(seen, inbox: list[dict], reads: dict | None = None) -> None:
+    """Hand the LinkedIn lane its order and the wanted ads still without their text: the
+    rows kept by earlier runs and those of the reads in between. Never raises: without
+    them the lane reads as before. A file read here goes into `reads`, so an email run
+    still reads it once; one that could not be read is tried again after the scrape."""
+    import scrapers as _scrapers
+    _scrapers.TEXT_RANK = _text_rank if _text_order_on() else None
+    _scrapers.WAITING_TEXTS = []
+    if not _text_order_on():
+        return
+    try:
+        kept = {}
+        if _body_retry_rows_on():
+            raw = _retry_text("body_retry_jobs.json", reads)
+            if isinstance(reads, dict):
+                reads["body_retry_jobs.json"] = raw
+            kept = json.loads(raw) if raw else {}
+        rows = {i: dict({k: r[k] for k in _BODY_ROW_FIELDS if k in r}, id=i)
+                for i, r in kept.items() if isinstance(r, dict) and not r.get("_text_by_hand")}
+        for r in inbox:
+            rows.setdefault(r["id"], dict(r))
+        have = {r["id"] for r in inbox if len(r.get("description") or "") >= 400}
+        misses = _lane_misses()
+        out = [r for i, r in rows.items()
+               if i not in seen and i not in have and r.get("source") == "linkedin"
+               and "linkedin.com" in str(r.get("url")) and _without_ad_text(r)
+               and misses.get(i, 0) < _LANE_MISSES_MAX
+               and _text_rank(str(r.get("title") or "")) <= 1
+               and _is_eligible_form(r) and not _senior_by_title(r)
+               and _filters.title_is_worth_fetching(str(r.get("title") or ""))]
+        out.sort(key=lambda r: str(r.get("posted_at") or ""), reverse=True)      # the newest first
+        out.sort(key=lambda r: _text_rank(str(r.get("title") or "")))
+        _scrapers.WAITING_TEXTS = out
+    except Exception as e:
+        print(f"[LinkedIn] the ads that wait for their text could not be offered ({type(e).__name__})")
+
+
+def _note_lane_misses(dry_run: bool) -> None:
+    """Count the pages the lane was answered without a text (see above)."""
+    import scrapers as _scrapers
+    failed = (_scrapers.LINKEDIN_REPORT.get("waiting_texts") or {}).get("failed") or []
+    if dry_run or not failed:
+        return
+    try:
+        misses = _lane_misses()
+        for i in failed:
+            misses[i] = misses.pop(i, 0) + 1                 # the latest last
+        storage.write_text(_LANE_MISSES_FILE, json.dumps(dict(list(misses.items())[-500:])))
+    except Exception as e:
+        print(f"[LinkedIn] the pages without a text could not be counted ({type(e).__name__})")
 
 
 # -- The pages of LinkedIn cards that wait for their form, asked last (2026-12-17) --------
@@ -5877,7 +5975,12 @@ def node_scrape(state: dict) -> dict:
             print(f"[Window] could not work out the since-last-run window "
                   f"({type(e).__name__}): normal window")
 
+    # The wanted ads still without their text, kept by earlier runs or found by the
+    # LinkedIn reads in between, for the lane to begin with (2026-12-25).
+    import li_inbox as _li_inbox
+    _offer_waiting_texts(seen, _li_inbox.load(skip_ids=set(seen)) if _text_order_on() else [], retry_reads)
     all_jobs = scrape_all()
+    _note_lane_misses(bool(state.get("dry_run")))
 
     from collections import Counter as _Counter
     src_counts = dict(_Counter(j.get("source", "?") for j in all_jobs))
@@ -6362,6 +6465,11 @@ def node_filter(state: dict) -> dict:
     # fetch leaves it out.
     by_hand = [j for j in new_jobs if j.get("_by_hand")]
     new_jobs = [j for j in new_jobs if not j.get("_by_hand")]
+    if _text_order_on():
+        # No page is asked for a title the Senior-title filter below drops whatever
+        # the ad says (2026-12-25, _senior_by_title).
+        new_jobs = _apply_filter(new_jobs, lambda j: not (_without_ad_text(j) and _senior_by_title(j)),
+                                 "Senior-title filter (before the text fetch)")
     body_unresolved = _fill_missing_bodies(new_jobs)
     # A row still without its text waits for it before the two checks that
     # read the text (2026-12-10, _rows_wait_for_text_on).
@@ -6935,7 +7043,9 @@ def read_linkedin_only(dry_run: bool = False) -> dict:
     # the second email run of the day, not for a whole day or an internship week.
     since = _sweep.hours_unread("linkedin|nrw|werkstudent")
     _cfg.set_source_window_hours(math.ceil(since) + _sweep.SLACK_HOURS if since else None)
+    _offer_waiting_texts(seen, waiting)
     found = _scrapers.scrape_linkedin(with_inbox=False)
+    _note_lane_misses(dry_run)
     report = dict(_scrapers.LINKEDIN_REPORT)
     if dry_run:
         print(f"[LinkedIn read] {len(found)} postings found; dry run: nothing kept, no search marks moved")

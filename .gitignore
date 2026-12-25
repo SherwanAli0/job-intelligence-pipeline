@@ -32,6 +32,7 @@ body_retry_from.json
 body_retry_jobs.json
 # Roles an email listed to check by hand, remembered for 60 days (2026-12-11).
 by_hand_listed.jsonl
+linkedin_text_misses.json
 # How far each search was read (sweep.py): per-run state as well.
 search_marks.json
 # What web search spent per day, and when the slow sources were read (2026-12-04).
