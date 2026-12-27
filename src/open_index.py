@@ -179,7 +179,8 @@ def _pay(r: dict) -> str:
     amounts = [f"{v:,.0f}" for v in dict.fromkeys(v for v in (low, high) if isinstance(v, (int, float)) and v > 0)]
     if not amounts:
         return ""
-    period = f" a {e['salary_period']}" if e.get("salary_period") else ""
+    period = str(e.get("salary_period") or "")
+    period = f" {'an' if period == 'hour' else 'a'} {period}" if period else ""
     return f"{'-'.join(amounts)} {e.get('salary_currency') or ''}".strip() + period
 
 
