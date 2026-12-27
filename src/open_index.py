@@ -2,10 +2,10 @@
 open_index.py - two open job APIs that cover what no list of employers can
 (27 December 2026).
 
-freehire.me (source "FreeHire") collects the job pages of employers on some
-240 systems (softgarden, Personio, SuccessFactors, rexx, Workday, d.vinci,
-JOIN, Umantis, Phenom and more) and serves them as one open API with the full
-ad text. On 27 December it held 594,000 open jobs in Germany, 77,000 of them
+freehire.me (source "FreeHire") collects the job pages of employers on 187
+recruiting systems (softgarden, Personio, SuccessFactors, rexx, Workday,
+d.vinci, JOIN, Umantis, Phenom and more) and some 270 job boards, and serves
+them as one open API with the full ad text. On 27 December it held 594,000 open jobs in Germany, 77,000 of them
 internships and student jobs. Without a key it is free for "your own job
 search, research, or a tool you run for yourself" (its terms, 28 October
 2026); its robots.txt allows the API except /api/v1/go/, the links that lead

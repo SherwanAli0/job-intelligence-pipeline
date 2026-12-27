@@ -4101,7 +4101,7 @@ def _is_tech_relevant(j: dict) -> bool:
 # A student or internship ad has no check for tech work in its title here: the boards
 # read until now bring few others, and the scorer judges those. The open index
 # (open_index.py) brings care, restaurant and sales internships from all of Germany:
-# 538 of the 896 ads of its week to 27 December that passed every filter. So a row that
+# 514 of the 896 ads of its week to 27 December that passed every filter. So a row that
 # only it or the student board holds must name tech work in its title, be marked as a
 # tech job there, or name one of these tools or methods in its text.
 _OPEN_INDEX_SOURCES = frozenset({"FreeHire", "WorkingStudentJobs"})
@@ -4666,7 +4666,7 @@ _RE_DEGREE_LIST_IN_TITLE = re.compile(
 # School pupils' placements, the practical year of a vocational secondary school (FOS),
 # placements before a degree, and apprenticeships whose title adds "Praktikum
 # möglich": the word Praktikum let them pass as internships. The open index brings
-# them from all of Germany (2026-12-27: 120 of the 896 ads of its week that passed
+# them from all of Germany (2026-12-27: 122 of the 896 ads of its week that passed
 # every filter). A title that also names students stays ("Praktikum für Schüler und
 # Studierende").
 _RE_SCHOOL_PLACEMENT_TITLE = re.compile(

@@ -193,6 +193,8 @@ the repository.
 | [main.py](src/main.py) | Orchestrator: scrape → dedup → filter → score → rank → notify |
 | [scrapers.py](src/scrapers.py) | All source integrations |
 | [web_search.py](src/web_search.py) / [source_cadence.py](src/source_cadence.py) | Web search through the Claude API until 13 December 2026, within a daily cap; the sources a run leaves out on purpose, and when the slow ones were last read |
+| [open_index.py](src/open_index.py) | Two open job APIs: an index of employers' own job pages and a board of student jobs (28 December 2026) |
+| [ad_texts.py](src/ad_texts.py) | What an ad's text says about it: copies of an emailed ad, ads of employers that do not seem to exist |
 | [scorer.py](src/scorer.py) | Pre-screen + Claude Haiku scoring, Batches API layer |
 | [graph.py](src/graph.py) | LangGraph state machine that sequences the stages in `main.py` |
 | [filters.py](src/filters.py) | Shared Germany-eligibility term lists (single source of truth) |
@@ -206,7 +208,7 @@ the repository.
 | [handler.py](src/handler.py) / [storage.py](src/storage.py) | AWS entrypoint, S3 state and the overlap claim guard |
 | [secrets_loader.py](src/secrets_loader.py) / [metrics.py](src/metrics.py) | SSM secrets into the environment; optional CloudWatch metrics |
 | [robots.py](src/robots.py) / [robots_audit.py](src/robots_audit.py) | robots.txt rules every scraper request is checked against, and the audit that lists what they do not allow |
-| [tests/](tests/) | 5,355 offline tests (`pytest --collect-only -q`, 2026-12-25), run on every push to `main` and every pull request |
+| [tests/](tests/) | 5,496 offline tests (`pytest --collect-only -q`, 2026-12-28), run on every push to `main` and every pull request |
 | [data/](data/) | The two state files the rollback workflow commits: a snapshot from July 2026, production state lives in S3 |
 | [examples/](examples/) | Fictional profile file that shows the schema of the private one |
 | [aws/](aws/) | Task, schedule and IAM definitions, and `run-now.ps1` for a manual run |
@@ -1838,7 +1840,7 @@ Neither change adds a request.
 | `JOBHUNTER_FORM_WAITS_FOR_TEXT` | `off`: a LinkedIn card without its text is judged by the Full-time title filter on its title, before the text fetch | on |
 | `JOBHUNTER_WORKDAY_LEGACY_REFUSALS` | `off`: the older Workday source asks every data centre for every keyword, as before | on |
 | `JOBHUNTER_BUND_STOP_ON_404` | `off`: service.bund.de is asked for all five searches whatever it answers | on |
-| `JOBHUNTER_LINKEDIN_LIST_GAP_MIN` | minutes after a list's last read before it is due again; `0` or `off` asks the lists in every read | 100 |
+| `JOBHUNTER_LINKEDIN_LIST_GAP_MIN` | minutes after a list's last read before it is due again; `0` or `off` asks the lists in every read | 100 (300 since 28 December) |
 | `JOBHUNTER_LINKEDIN_TEXT_GATE` | `off`: a job page for every unseen card the title screen lets through | on |
 
 **The schedule.** The back-to-back runs (`job-hunter-back-to-back`) ended on 16 December
@@ -1979,6 +1981,73 @@ number of pages the lane begins with (6; 0 or off: none). Limits: LinkedIn still
 pages it answers, so the pile of less wanted ads can go on growing up to its cap of 300 rows; the
 searches get up to six requests a read less, and a refusal in that step costs them its wait
 and a slower pace; "wanted" is read from the title alone.
+
+## Two open job APIs, LinkedIn's pages shared out, repeats found by their text (28 December 2026)
+
+A check of the runs from 16 to 27 December, before the busy weeks of January. All of them worked,
+but the emails held ads of employers that do not seem to exist, jobs already sent under another
+name, and little from LinkedIn's keyword searches.
+
+**New sources** ([open_index.py](src/open_index.py))
+
+- **FreeHire** (freehire.me): an open index of the job pages of employers on 187 recruiting systems
+  and of some 270 job boards, with the full ad text. On 27 December it held 594,000 open jobs in Germany, 77,000 of
+  them internships and student jobs, also of employers this pipeline cannot read itself or is often
+  refused by. Its API is free for one's own job search and its robots.txt allows it. Eight searches
+  are read back to their last read by a delivered run: about ten requests a run. An ad recorded
+  since then counts as new also when it prints an earlier date, up to two weeks.
+- **WorkingStudentJobs** (workingstudentjobs.de): student jobs and internships, asked only for those
+  for which English is enough. Its terms allow programs the API alone, and that gives no ad text, so
+  a row holds a summary of the API's fields and says so.
+- An internship in Germany passes most filters whatever the work is. A row that only these two hold
+  must name tech work in its title, be marked as a tech job there, or name a data tool in its text.
+- School placements and apprenticeships whose title adds "Praktikum möglich" are no internships. In
+  the index's week to 27 December these two rules leave 353 of 896 ads for the scorer.
+- **The job agency** is asked for student jobs and internships in all of Germany (its own class,
+  nine searches), not only around Bonn. The three nearest **Workday** employers are asked before the
+  43 others: after them they were refused at the first request on five mornings.
+
+**LinkedIn's pages take turns.** From 16 to 18 December the two lists for North Rhine-Westphalia took
+all 390 answered search pages, and none of the 112 keyword searches was asked. Since 19 November
+6,927 pages of the lists brought 1,308 new ads and 4,330 pages of the keyword searches 9,330; counting
+how many of each kind fitted, a keyword page brought about three times as many fitting ads. Now one page
+goes to the lists, then two to the keyword searches; a list is due after 300 minutes instead of 100,
+so the email runs leave the lists to the three LinkedIn-only reads; a keyword search takes 60 results
+in one read instead of 200; and the hours a student search has waited count three times. A card whose
+title names neither tech work nor a student form waits for the later text fetch. No request is added.
+
+**What an ad's text says** ([ad_texts.py](src/ad_texts.py)), checked after every other filter:
+
+- *Repeats.* The memory of emailed jobs knows a job by employer and title, and the same ad comes back
+  under the name of the group, the industry or the board that copied it. Its text is now compared
+  with the emailed ones of the last 45 days. An employer also uses one text for several jobs, so
+  there the titles must agree too, and the same ad for another town stays another job. Replayed over
+  the 815 jobs emailed since 20 November, 56 repeats would have been left out and 16 more merged into
+  one row within their email.
+- *Employers that do not seem to exist.* A series of ads shares one pattern of text under changing
+  names: remote from anywhere in Germany, a team hours away, German benefits. All 32 such ads judged
+  since 20 November have it, and none of the 4,580 others. The email names what was left out, with links.
+
+**Small things.** A run that finds nothing sends one line that says what was read and how close the
+best ad came, so a quiet day does not look like a failed run. A web-search row without its ad text is
+listed by hand only when it names a job, in Germany or remote (14 of 34 entries were news, lists or
+jobs abroad).
+
+| Setting | Meaning | Default |
+|---|---|---|
+| `JOBHUNTER_OPEN_INDEX`, `JOBHUNTER_STUDENT_BOARD`, `JOBHUNTER_BA_STUDENT` | `off` leaves out FreeHire, WorkingStudentJobs, the job agency's nationwide pass | on |
+| `JOBHUNTER_LINKEDIN_TURNS` | `off` puts the lists first again | on |
+| `JOBHUNTER_LINKEDIN_DEPTH`, `JOBHUNTER_LINKEDIN_LIST_GAP_MIN` | results of a keyword search in one read; minutes until a list is due | 60, 300 |
+| `JOBHUNTER_TEXT_REPEATS`, `JOBHUNTER_INVENTED` | `off` switches the check off | on |
+| `JOBHUNTER_QUIET_EMAIL`, `JOBHUNTER_HAND_CHECK` | `off`: no email on an empty run; every web-search row is listed | on |
+
+Limits: the index finds an ad three hours to four days after its employer posted it, depending on the
+system; ads it takes from Adzuna are previews without a town; the student board's rows rest on a
+summary; and a rule about texts can be wrong about an ad, which is why the email names what it left out.
+
+Tests: [test_fixes_1228_sources.py](tests/test_fixes_1228_sources.py),
+[test_fixes_1228_linkedin_turns.py](tests/test_fixes_1228_linkedin_turns.py),
+[test_fixes_1228_texts.py](tests/test_fixes_1228_texts.py).
 
 ## Evidence retrieval (RAG)
 

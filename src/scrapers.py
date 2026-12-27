@@ -6181,19 +6181,19 @@ _LI_LIST_GAP_MIN = 300
 
 # -- Taking turns (2026-12-28) ------------------------------------------------------
 # The lists went first, and on working days nothing was left after them: from 16 to 18
-# December they took all 362 answered search pages of fifteen reads, on 19 December the
+# December they took all 390 answered search pages of fifteen reads, on 19 December the
 # hours they had given up took 142 more, and in twelve days 23 of the 112 keyword
 # searches got a turn ("werkstudent data science" none since 12 December). A page of
-# them is worth less: since November 6,927 pages of the lists brought 1,308 ads the
+# them is worth less: since 19 November 6,927 pages of the lists brought 1,308 ads the
 # pipeline did not have, 4,330 pages of the keyword searches 9,330. Of the December ads
-# 6.5 in 100 fitted in the first group and 1.9 in the second, so a keyword page brought
-# about three times as many fitting ads. Now the pages take turns: one for the lists
+# 6.5 in 100 of the kind the lists keep fitted and 1.9 in 100 of the others, so a
+# keyword page brought about three times as many fitting ads. Now the pages take turns: one for the lists
 # (their new hours, then the hours they gave up), _LI_WORD_PAGES for the keyword
 # searches; whoever has nothing left to read gives its turns to the other.
 #
 # Among the keyword searches the one that has waited longest still goes first, but the
 # hours of a search for student jobs, internships or trainee posts count three times: of
-# those ads with tech work in the title 6.6 in 100 fitted, of the full-time ones 0.9.
+# those ads with tech work in the title 6.6 in 100 fitted, of the full-time ones 1.0.
 # Of the new cards, those whose title names neither tech work nor a student form (2 of
 # 1,114 fitted) are not asked for their page here; the later text fetch does that by its
 # own rules. No request is added. JOBHUNTER_LINKEDIN_TURNS=off: as before.
@@ -8817,7 +8817,7 @@ def scrape_all() -> list[dict]:
         # The function is kept defined in case we want it back with cleaning.
         # scrape_hn_who_is_hiring,
         scrape_arbeitsagentur,     # Official German employment agency API
-        scrape_open_index,         # freehire.me - employers' own pages on some 240 systems (2026-12-27)
+        scrape_open_index,         # freehire.me - employers' own pages on 187 systems, and boards (2026-12-27)
         scrape_student_board,      # workingstudentjobs.de - student jobs in English (2026-12-27)
         scrape_stellenwerk,        # Uni Bonn + H-BRS + Köln + Düsseldorf student boards
         scrape_research_institutes,  # Fraunhofer (IAIS/FKIE) + DLR student roles

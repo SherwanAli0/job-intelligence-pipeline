@@ -5,8 +5,8 @@ Repeats. The memory of emailed jobs knows a job by its employer and title. The
 same ad comes back under another name: the group instead of the company
 ("BoschGroup", "Bosch"), the industry instead of the employer (Adzuna writes
 "Baugewerbe/-industrie"), or the board that copied it. Of the 815 jobs emailed
-from 20 November to 27 December, 80 to 90 were such repeats, 59 of them under a
-name the memory could not connect. Two copies of one ad share nearly every run of
+from 20 November to 27 December, 80 were such repeats, 60 of them under a name
+the memory could not connect. Two copies of one ad share nearly every run of
 five words, whatever the name above them, so the texts are compared (same_ad).
 An employer also uses one text for several jobs ("Software Engineer - Kafka" and
 "... - OpenSearch"; an internship and a working-student job in one team), so for
@@ -94,8 +94,9 @@ def same_ad(a: AdText, b: AdText, same_employer: bool) -> bool:
 # -- The series of invented employers --------------------------------------------------
 # What its ads have in common, in changing words: the work can be done from anywhere in
 # Germany, the team sits hours away in the United States, and a German pension or 30
-# days off are promised. On the ads judged from 1 to 27 December the three together
-# are in all 31 ads of the series and in none of the 4,049 others; each alone is common.
+# days off are promised. On the ads judged from 20 November to 27 December the three
+# together are in all 32 ads of the series and in none of the 4,580 others; each alone
+# is common.
 _ANYWHERE = re.compile(
     r"anywhere in (?:germany|the country)|any city in germany|working remotely within germany"
     r"|remote(?:ly)? (?:from )?(?:anywhere )?(?:with)?in germany",
