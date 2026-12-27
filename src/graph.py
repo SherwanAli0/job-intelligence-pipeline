@@ -45,6 +45,7 @@ class RunState(TypedDict, total=False):
     drop_by_filter_track: Any
     body_unresolved: list[str]
     by_hand: list[dict]          # rows known by title only, listed in the digest without a score
+    quiet_note: bool             # nothing to score or list: one line by email (main._quiet_line)
     held_over: list[str]         # ids that wait for a later run (limit of old-dated ads per run)
     text_retry: dict             # rows still without their ad text: kept for the next runs or listed by hand
     body_rows_unread: bool       # the kept rows without text could not be read: their counts are kept
@@ -113,7 +114,8 @@ def build_graph(nodes: dict):
         if state.get("new_jobs"):
             return first_scoring_stage
         # Nothing to score, but roles to check by hand: the digest still goes out.
-        return "notify" if state.get("by_hand") else "persist"
+        # The same for the short email about a run that found nothing (2026-12-28).
+        return "notify" if state.get("by_hand") or state.get("quiet_note") else "persist"
 
     g.add_conditional_edges("filter", _has_new_jobs,
                             {first_scoring_stage: first_scoring_stage, "notify": "notify",

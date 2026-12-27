@@ -128,12 +128,16 @@ _SOURCE_PRIORITY: dict[str, int] = {
     "MaxPlanck":        66,
     "Arbeitsagentur":   60,
     "GetInIT":          58,
+    # The open index holds the employer's own text, often copied from a board that
+    # stands above (2026-12-27); the student board gives a summary only.
+    "FreeHire":         57,
     "Absolventa":       56,
     "HiringCafe":       42,
     "Arbeitnow":        55,
     "Remotive":         50,
     # Tier 3 - HN, search
     "HN-Hiring":        40,
+    "WorkingStudentJobs": 30,
     "Adzuna":           38,
     "BraveSearch":      20,
     "DuckDuckGoSearch": 18,
@@ -4093,6 +4097,26 @@ def _is_tech_relevant(j: dict) -> bool:
     return bool(_TECH_TERMS_LOWER.search(raw.lower()))
 
 
+# -- The open index lists every internship in Germany (2026-12-27) ---------------------
+# A student or internship ad has no check for tech work in its title here: the boards
+# read until now bring few others, and the scorer judges those. The open index
+# (open_index.py) brings care, restaurant and sales internships from all of Germany:
+# 538 of the 896 ads of its week to 27 December that passed every filter. So a row that
+# only it or the student board holds must name tech work in its title, be marked as a
+# tech job there, or name one of these tools or methods in its text.
+_OPEN_INDEX_SOURCES = frozenset({"FreeHire", "WorkingStudentJobs"})
+_RE_DATA_TOOLS = re.compile(
+    r"\bpython\b|\bsql\b|machine[\s-]+learning|maschinelle\w*\s+lernen|data\s+science|power\s?bi\b|\btableau\b",
+    re.IGNORECASE,
+)
+
+
+def _index_row_is_tech(j: dict) -> bool:
+    if not set(j.get("_seen_on") or [j.get("source")]) <= _OPEN_INDEX_SOURCES:
+        return True
+    return bool(j.get("_tech") or _title_names_tech(j) or _RE_DATA_TOOLS.search(j.get("description") or ""))
+
+
 # Student-role requirement: Werkstudent-class roles AND internships.
 # Still excluded: full-time posts, Ausbildung, and thesis positions
 # (Abschlussarbeit / Masterarbeit), which are a different search.
@@ -4585,6 +4609,21 @@ _RE_DEGREE_LIST_IN_TITLE = re.compile(
 )
 
 
+# School pupils' placements, the practical year of a vocational secondary school (FOS),
+# placements before a degree, and apprenticeships whose title adds "Praktikum
+# möglich": the word Praktikum let them pass as internships. The open index brings
+# them from all of Germany (2026-12-27: 120 of the 896 ads of its week that passed
+# every filter). A title that also names students stays ("Praktikum für Schüler und
+# Studierende").
+_RE_SCHOOL_PLACEMENT_TITLE = re.compile(
+    r"^\W*(?:berufs)?(?:ausbildung|auszubildende|azubi|umschulung)"
+    r"|\bsch(?:ü|ue)ler(?!\w*hilfe)|(?<!hoch)schulprakti|schnupperprakti|vorprakti"
+    r"|\bfos\b|fachoberschul",
+    re.IGNORECASE,
+)
+_RE_STUDENTS_NAMED = re.compile(r"student|studier|werkstud|pflichtprakti", re.IGNORECASE)
+
+
 def _is_eligible_form(j: dict) -> bool:
     """Employment-form gate: every regular form, except thesis, Ausbildung /
     dual study, PhD, professorships and freelance work (and pages that are not
@@ -4603,7 +4642,7 @@ def _is_eligible_form(j: dict) -> bool:
     title = _RE_DEGREE_LIST_IN_TITLE.sub(" ", title)
     if _RE_NOT_A_JOB_TITLE.search(title) and not _RE_STUDENT_WORK_MARKER.search(title):
         return False
-    return True
+    return not (_RE_SCHOOL_PLACEMENT_TITLE.search(title) and not _RE_STUDENTS_NAMED.search(title))
 
 
 def _fulltime_title_ok(j: dict) -> bool:
@@ -6100,6 +6139,8 @@ def _audit_row(j: dict, stage: str, **extra) -> dict:
            "source": j.get("source", ""), "form": j.get("_form", ""),
            "where": j.get("_where", ""), "url": j.get("url", ""),
            "seen_on": ",".join(j.get("_seen_on") or [j.get("source", "")])}
+    if j.get("_origin"):                    # where the open index found it (2026-12-27)
+        row["origin"] = j["_origin"]
     row.update(extra)
     return row
 
@@ -6258,6 +6299,144 @@ def _by_hand_kept(rows: list[dict]) -> list[dict]:
         else:
             kept.append(j)
     return kept
+
+
+# -- An ad's text against the emailed ones (2026-12-28, ad_texts.py) ---------------------
+# After every other filter, on the few ads that are left: an ad of the series of
+# invented employers goes, a copy of an emailed ad goes, and copies of one ad in this
+# run become one row before the model is paid for each. The texts of the emailed ads are
+# in postings_<date>.jsonl; the last _EMAILED_TEXT_DAYS of them are read. What was left
+# out is said in one line of the email, the first kind with its links, as a rule about
+# texts can be wrong about an ad.
+_EMAILED_TEXT_DAYS = 45
+_LEFT_OUT_NAMED = 4          # of each kind in that line
+
+
+def _emailed_texts(today=None) -> list[dict]:
+    """The emailed ads of the last weeks with what their texts are compared by, newest
+    first. Empty when they cannot be read: this check is a refinement, and the memory of
+    employers and titles has blocked what it knows by now."""
+    from datetime import datetime, timedelta, timezone
+    import ad_texts
+    day = today or datetime.now(timezone.utc).date()
+    out: list[dict] = []
+    try:
+        for back in range(_EMAILED_TEXT_DAYS + 1):
+            for line in reversed((storage.read_text(f"postings_{day - timedelta(days=back)}.jsonl") or "").splitlines()):
+                try:
+                    rec = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(rec, dict) and rec.get("description"):
+                    out.append({"rec": rec, "text": ad_texts.ad_text(rec), "ident": _ident(rec, day.toordinal())})
+    except Exception as e:
+        print(f"[Repeats] the texts of the emailed ads could not be read ({type(e).__name__}): "
+              "no comparison by text in this run")
+        return []
+    return out
+
+
+def _text_names(text: str, towns) -> bool:
+    """Does the ad name one of these towns (folded keys of _place_keys) in its text?"""
+    folded = _fold_place(text)
+    names = set(towns) | {alias for alias, town in _PLACE_ALIAS.items() if town in towns}
+    return any(re.search(rf"\b{re.escape(n)}\b", folded) for n in names)
+
+
+def _another_town(j: dict, earlier: dict) -> bool:
+    """The same ad for another town is another job (the owner's rule, _other_site_on).
+    Not when only the place above the ad differs: a board that copied it can write its
+    own town there (an internship in Düsseldorf stood on LinkedIn under a student portal
+    in Hamburg), and the text still names the town of the earlier one alone."""
+    if not _other_site_on():
+        return False
+    here, there = (_site_towns(_named_places(str(a.get("title") or ""), str(a.get("location") or ""))
+                               | _near_towns(str(a.get("location") or ""))) for a in (j, earlier))
+    if not here or not there or here & there:
+        return False
+    if any(a.startswith(f"{b}-") or b.startswith(f"{a}-") for a in here for b in there):
+        return False                         # "Hannover-Stöcken" is in Hannover
+    text = str(j.get("description") or "")
+    return not (_text_names(text, there) and not _text_names(text, here))
+
+
+def _copy_of(j: dict, text, ident, others: list[dict]) -> dict | None:
+    """The first of `others` (as _emailed_texts gives them) that `j` is a copy of."""
+    import ad_texts
+    for o in others:
+        if ad_texts.same_ad(text, o["text"], _same_employer(ident, o["ident"])) and not _another_town(j, o["rec"]):
+            return o["rec"]
+    return None
+
+
+def _ad_name(j: dict) -> str:
+    return f"{str(j.get('title') or '?')[:70]} at {str(j.get('company') or '?')[:40]}"
+
+
+def _text_checks(jobs: list[dict], apply_filter) -> tuple[list[dict], list[str]]:
+    """The checks above on the jobs that passed every filter. Returns (the jobs left, the
+    lines for the email)."""
+    from datetime import date as _date
+    import ad_texts
+    lines: list[str] = []
+
+    def more(items):
+        return f" and {len(items) - _LEFT_OUT_NAMED} more" if len(items) > _LEFT_OUT_NAMED else ""
+
+    if jobs and ad_texts.invented_on():
+        hits = [j for j in jobs if ad_texts.invented_series(j.get("description") or "")]
+        for j in hits:
+            j["_drop_note"] = "remote from anywhere in Germany, a team hours away and German benefits: the series"
+        marked = {id(j) for j in hits}
+        jobs = apply_filter(jobs, lambda j: id(j) not in marked, "Invented-employer filter (one text pattern, many names)")
+        if hits:
+            lines.append(f"Left out {len(hits)} ad{'' if len(hits) == 1 else 's'} of the series by employers that do not "
+                         "seem to exist: "
+                         + "; ".join(f"{_ad_name(j)} {j.get('url') or ''}".strip() for j in hits[:_LEFT_OUT_NAMED])
+                         + more(hits) + ".")
+    if not jobs or not ad_texts.repeats_on():
+        return jobs, lines
+    emailed = _emailed_texts()
+    today = _date.today().toordinal()
+    mine = {id(j): {"rec": j, "text": ad_texts.ad_text(j), "ident": _ident(j, today)} for j in jobs}
+    repeats: list[dict] = []
+
+    def not_a_copy(j: dict) -> bool:
+        rec = _copy_of(j, mine[id(j)]["text"], mine[id(j)]["ident"], emailed)
+        if rec is None:
+            return True
+        j["_drop_note"] = (f"the text of {_ad_name(rec)} ({rec.get('source') or '?'}), "
+                           f"emailed {str(rec.get('archived_at') or '')[:10]}")
+        repeats.append(j)
+        return False
+
+    jobs = apply_filter(jobs, not_a_copy, "Repeat filter (the text of an emailed ad under another name)")
+    if repeats:
+        lines.append(f"Left out {len(repeats)} cop{'y' if len(repeats) == 1 else 'ies'} of jobs you already got, under "
+                     "another name: " + "; ".join(_ad_name(j) for j in repeats[:_LEFT_OUT_NAMED]) + more(repeats) + ".")
+    # Copies of one ad within the run: one row, the best copy of them (_better_copy).
+    groups: list[list[dict]] = []
+    for j in jobs:
+        for g in groups:
+            if _copy_of(j, mine[id(j)]["text"], mine[id(j)]["ident"], [mine[id(g[0])]]) is not None:
+                g.append(j)
+                break
+        else:
+            groups.append([j])
+    kept_jobs = []
+    for g in groups:
+        kept = g[0]
+        for j in g[1:]:
+            if _better_copy(j, kept):
+                kept = j
+        if len(g) > 1:
+            _merge_copies(kept, g)
+            for c in g:
+                if c is not kept:
+                    _RUN_AUDIT.append(_merged_audit_row(c, kept, "the same ad text in one run"))
+            print(f"[Repeats] {_ad_name(kept)}: {len(g)} copies of one ad in this run, one row")
+        kept_jobs.append(kept)
+    return kept_jobs, lines
 
 
 def node_filter(state: dict) -> dict:
@@ -6436,6 +6615,8 @@ def node_filter(state: dict) -> dict:
     # ...and a row kept for its ad text, also one waiting for the list to check
     # by hand, which has no count left (2026-12-09, follow-up).
     retrying |= {j["id"] for j in new_jobs if j.get("_body_kept")}
+    new_jobs = _apply_filter(new_jobs, _index_row_is_tech,
+                             "Open-index filter (tech work in the title, the index's mark or the text)")
     # An ad that is new on a board read before is new, whatever date it prints.
     _, over_the_limit = _mark_new_on_read_boards(new_jobs, retrying)
     new_jobs = _apply_filter(new_jobs, lambda j: j["id"] in retrying or _fresh_or_noted(j),
@@ -6562,6 +6743,7 @@ def node_filter(state: dict) -> dict:
     new_jobs = _apply_filter(new_jobs, _no_experience_overload, "ExperienceFilter (>=2 years)")
     new_jobs = _apply_filter(new_jobs, _not_fulltime_senior, "Senior-title filter")
     new_jobs = _apply_filter(new_jobs, _no_masters_required, "MastersFilter")
+    new_jobs, left_out = _text_checks(new_jobs, _apply_filter)
     # Web-search rows with too little text to judge are listed by hand after
     # every check, not scored (2026-12-01, _web_rows_by_hand), and since
     # 2026-12-11 every web-search or Brave row whose page is not the ad.
@@ -6614,8 +6796,14 @@ def node_filter(state: dict) -> dict:
     out = {"new_jobs": new_jobs, "drop_by_filter_track": drop_by_filter_track,
            "body_unresolved": body_unresolved, "by_hand": by_hand, "held_over": held_over,
            "retry_reads": retry_reads}
+    if not new_jobs and not by_hand and _quiet_email_on():
+        out["quiet_note"] = True         # the graph goes to node_notify for its one line
     if text_retry:
         out["text_retry"] = text_retry
+    if left_out:                         # first: the email shows five notes
+        for line in left_out:
+            print(f"NOTE: {line}")
+        out["run_notes"] = left_out + list(state.get("run_notes") or [])
     if over_the_limit:
         # A newly added board with many ads, or far more new ads than usual
         # on known boards: seen_jobs emptied, or a board that changed every link.
@@ -6818,6 +7006,26 @@ def node_rank(state: dict) -> dict:
     return out
 
 
+# -- An email also when there is nothing (2026-12-28) ------------------------------------
+# On 27 December the 10:00 run found nothing for the first time and sent nothing, which
+# looks the same as a run that did not take place. It now sends one line: what was read
+# and how close the best ad came. The email is a courtesy: when it cannot be sent, the run
+# still counts as delivered. JOBHUNTER_QUIET_EMAIL=off sends nothing, as before.
+def _quiet_email_on() -> bool:
+    return os.environ.get("JOBHUNTER_QUIET_EMAIL", "on").strip().lower() != "off"
+
+
+def _quiet_line(state: dict) -> str:
+    seen = state.get("seen") or {}
+    new = sum(1 for j in state.get("all_jobs") or [] if j.get("id") not in seen)
+    judged = [j for j in state.get("scored") or [] if not j.get("disqualified_category")]
+    line = (f"No new job for you in this run. {len(state.get('src_counts') or {})} sources delivered, "
+            f"{new:,} ads were new to the pipeline, {len(judged)} passed your rules and were scored")
+    if judged:
+        line += f"; the best got {max(j.get('score', 0) for j in judged)} points ({MIN_SCORE} are needed)"
+    return line + "."
+
+
 def node_notify(state: dict) -> dict:
     top, near = state.get("top", []), state.get("near", [])
     by_hand = state.get("by_hand") or []
@@ -6836,6 +7044,16 @@ def node_notify(state: dict) -> dict:
         if top:
             add_to_notion(top)
         return {"email_ok": ok}
+    if _quiet_email_on():
+        try:
+            from notifier import send_quiet_note
+            sent = send_quiet_note(_quiet_line(state), warnings=state.get("health_warnings"),
+                                   notes=state.get("run_notes"))
+        except Exception as e:
+            print(f"  [Email] the short email about a run without matches failed: {type(e).__name__}")
+            sent = False
+        print("No jobs above threshold - " + ("a short email says so." if sent else "no notifications sent."))
+        return {"email_ok": True}
     print("No jobs above threshold - no notifications sent.")
     return {"email_ok": True}
 

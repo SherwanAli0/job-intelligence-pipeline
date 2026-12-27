@@ -2798,6 +2798,20 @@ def scrape_claude_web_search() -> list[dict]:
     return web_search.run()
 
 
+# -- 10c. Two open job APIs (2026-12-27, open_index.py) ------------------------
+
+def scrape_open_index() -> list[dict]:
+    """The open index of employers' own job pages (freehire.me)."""
+    import open_index
+    return open_index.read_index()
+
+
+def scrape_student_board() -> list[dict]:
+    """Student jobs and internships for which English is enough (workingstudentjobs.de)."""
+    import open_index
+    return open_index.read_student_board()
+
+
 # -- 11. Web search (DuckDuckGo - finds jobs on ANY company website) -----------
 
 # Domains already covered by other scrapers - skip to avoid duplicates
@@ -8714,6 +8728,8 @@ def scrape_all() -> list[dict]:
         # The function is kept defined in case we want it back with cleaning.
         # scrape_hn_who_is_hiring,
         scrape_arbeitsagentur,     # Official German employment agency API
+        scrape_open_index,         # freehire.me - employers' own pages on some 240 systems (2026-12-27)
+        scrape_student_board,      # workingstudentjobs.de - student jobs in English (2026-12-27)
         scrape_stellenwerk,        # Uni Bonn + H-BRS + Köln + Düsseldorf student boards
         scrape_research_institutes,  # Fraunhofer (IAIS/FKIE) + DLR student roles
         scrape_research_feeds,     # Helmholtz job XML + Max Planck RSS (2026-11-13)
