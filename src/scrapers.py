@@ -5890,7 +5890,9 @@ _LI_PACE = float(os.environ.get("JOBHUNTER_LINKEDIN_PACE", "3"))          # seco
 # Since 24 November 2026 a keyword search is read to its end (see above), so
 # this is only the most one search may take in one read: 200 results, 20
 # requests, a fifth of a daytime read, so one broad search cannot eat a read.
-_LI_DEPTH = int(os.environ.get("JOBHUNTER_LINKEDIN_DEPTH", "200"))
+# Since 28 December 2026 60 results: LinkedIn answers some 40 search pages in a read,
+# and two searches of 200 took them all (see "Taking turns" below).
+_LI_DEPTH = int(os.environ.get("JOBHUNTER_LINKEDIN_DEPTH", "60"))
 # The lane's time, waits and description fetches included. python-jobspy's
 # LinkedIn lane ran for about 33 minutes of a run (the 14 minutes of the
 # other sources plus 19 on its own); the scrape as a whole took 40.
@@ -6148,7 +6150,47 @@ def linkedin_handover_on() -> bool:
 # first. The five usual runs are at least 3.5 hours apart, so then the lists are
 # always due. JOBHUNTER_LINKEDIN_LIST_GAP_MIN=0 (or off) asks the lists in every
 # read, as before.
-_LI_LIST_GAP_MIN = 100
+# 2026-12-28: 300 minutes. The two email runs come 3.5 hours after a LinkedIn-only read,
+# so they leave the lists to those three reads, which cover the same hours, and give
+# their own requests to the keyword searches.
+_LI_LIST_GAP_MIN = 300
+
+
+# -- Taking turns (2026-12-28) ------------------------------------------------------
+# The lists went first, and on working days nothing was left after them: from 16 to 18
+# December they took all 362 answered search pages of fifteen reads, on 19 December the
+# hours they had given up took 142 more, and in twelve days 23 of the 112 keyword
+# searches got a turn ("werkstudent data science" none since 12 December). A page of
+# them is worth less: since November 6,927 pages of the lists brought 1,308 ads the
+# pipeline did not have, 4,330 pages of the keyword searches 9,330. Of the December ads
+# 6.5 in 100 fitted in the first group and 1.9 in the second, so a keyword page brought
+# about three times as many fitting ads. Now the pages take turns: one for the lists
+# (their new hours, then the hours they gave up), _LI_WORD_PAGES for the keyword
+# searches; whoever has nothing left to read gives its turns to the other.
+#
+# Among the keyword searches the one that has waited longest still goes first, but the
+# hours of a search for student jobs, internships or trainee posts count three times: of
+# those ads with tech work in the title 6.6 in 100 fitted, of the full-time ones 0.9.
+# Of the new cards, those whose title names neither tech work nor a student form (2 of
+# 1,114 fitted) are not asked for their page here; the later text fetch does that by its
+# own rules. No request is added. JOBHUNTER_LINKEDIN_TURNS=off: as before.
+_LI_WORD_PAGES = 2
+_LI_STUDENT_WEIGHT = 3
+_LI_STUDENT_SEARCH = re.compile(
+    r"werkstud|working student|student|praktik|praxissemester|\bintern(?:ship)?\b|hilfskraft|\bhiwi\b|trainee", re.IGNORECASE)
+
+
+def linkedin_turns_on() -> bool:
+    return os.environ.get("JOBHUNTER_LINKEDIN_TURNS", "on").strip().lower() != "off"
+
+
+def _li_no_page_here(j: dict) -> bool:
+    """A card of the last group of TEXT_RANK (main._text_rank): its title names neither
+    tech work nor a student form."""
+    try:
+        return text_order_on() and TEXT_RANK is not None and TEXT_RANK(j.get("title") or "") >= 4
+    except Exception:
+        return False
 
 
 def _li_list_gap_min() -> float:
@@ -6230,11 +6272,17 @@ def _li_order(plan: list[dict], on: bool = False, again: list | tuple = ()):
     each until it is done (see above). With the lane of 4 December (`on`) the
     lists ask only for their new hours; after them come `again`, the hours the
     lists gave up before, read again, and then the keyword searches. A keyword
-    search that goes on where an earlier read stopped comes first among them."""
+    search that goes on where an earlier read stopped comes first among them.
+    Since 28 December 2026 the lists and the keyword searches take turns."""
+    turns = on and linkedin_turns_on()
+
+    def waited(s: dict) -> float:
+        return s["unread"] * (_LI_STUDENT_WEIGHT if turns and not s["pool"] and _LI_STUDENT_SEARCH.search(s["words"]) else 1)
+
     def still_open(stages):
         group = [s for s in plan if s["stage"] in stages and not s["status"]]
         # going on where an earlier read stopped, then the longest unread: first
-        return sorted(group, key=lambda s: (not s.get("continued"), -s["unread"]))
+        return sorted(group, key=lambda s: (not s.get("continued"), -waited(s)))
 
     def keyword():
         for s in still_open((2, 4)):
@@ -6248,31 +6296,46 @@ def _li_order(plan: list[dict], on: bool = False, again: list | tuple = ()):
             yield from still_open((3,))
         yield from keyword()
         return
-    turn = 0
-    for stage in (1, 3):
-        last, answered = None, 0
-        while True:
-            group = still_open((stage,))
-            if not group:
-                break
-            if last is not None and last.get("pages", 0) == answered and len(group) > 1:
-                # The list just asked got no answer (refused, failed): the other
-                # list goes first, as in the lists-first order, so the refused
-                # request is not asked again one pause sooner (a check of
-                # 4 December: 60.8 s after the refusal against 66.1 s before).
-                group = [s for s in group if s is not last] or group
-            # The list with the fewest pages answered in this read, between
-            # equals the one asked longest ago: the lists stay level after a
-            # refusal (with three requests in eight refused and a strict turn,
-            # one list got 40 cards a read and the other 120).
-            last = min(group, key=lambda s: (s.get("pages", 0), s.get("turn", -1)))
-            answered, turn = last.get("pages", 0), turn + 1
-            last["turn"] = turn
-            yield last
-    for s in again:
-        while not s["status"]:
-            yield s
-    yield from keyword()
+
+    def lists():
+        turn = 0
+        for stage in (1, 3):
+            last, answered = None, 0
+            while True:
+                group = still_open((stage,))
+                if not group:
+                    break
+                if last is not None and last.get("pages", 0) == answered and len(group) > 1:
+                    # The list just asked got no answer (refused, failed): the other
+                    # list goes first, as in the lists-first order, so the refused
+                    # request is not asked again one pause sooner (a check of
+                    # 4 December: 60.8 s after the refusal against 66.1 s before).
+                    group = [s for s in group if s is not last] or group
+                # The list with the fewest pages answered in this read, between
+                # equals the one asked longest ago: the lists stay level after a
+                # refusal (with three requests in eight refused and a strict turn,
+                # one list got 40 cards a read and the other 120).
+                last = min(group, key=lambda s: (s.get("pages", 0), s.get("turn", -1)))
+                answered, turn = last.get("pages", 0), turn + 1
+                last["turn"] = turn
+                yield last
+        for s in again:
+            while not s["status"]:
+                yield s
+
+    if not turns:
+        yield from lists()
+        yield from keyword()
+        return
+    waiting = {"lists": lists(), "words": keyword()}
+    while waiting:
+        for name in ("lists",) + ("words",) * _LI_WORD_PAGES:
+            if name in waiting:
+                s = next(waiting[name], None)
+                if s is None:
+                    del waiting[name]
+                else:
+                    yield s
 
 
 def _li_going_on(s: dict) -> tuple[int, int, int] | None:
@@ -6510,6 +6573,7 @@ def scrape_linkedin(with_inbox: bool = True) -> list[dict]:
     plan = _linkedin_plan()
     base = _max_age_hours()
     on = linkedin_share_on()
+    turns = on and linkedin_turns_on()
     catchup = _cfg.is_catchup()
     keep = on and not catchup                   # the windows, marks and hours given up of 2026-12-04
     now = sweep.run_start()
@@ -6707,7 +6771,9 @@ def scrape_linkedin(with_inbox: bool = True) -> list[dict]:
         going = not owing
         for j in _by_text_rank(unseen):              # the wanted titles first (2026-12-25)
             if on:
-                if going:
+                if going and turns and _li_no_page_here(j):
+                    counts["texts_left"] += 1        # neither tech work nor a student form (2026-12-28)
+                elif going:
                     going = page_text(j, made_by.get(j["url"], {}))
                 else:
                     counts["texts_left"] += 1

@@ -79,12 +79,12 @@ def _filter(monkeypatch, jobs, state=None):
     return out, {r["id"]: r for r in main._RUN_AUDIT}
 
 
-# -- 1. LinkedIn: five pages (since 24 November 2026: to the end, at most twenty) ----
+# -- 1. LinkedIn: five pages (since 24 November 2026: to the end, at most twenty; since 28 December six) ----
 class TestLinkedInReadsFivePagesAgain:
-    def test_every_keyword_search_is_planned_to_its_end_up_to_twenty_pages(self):
+    def test_every_keyword_search_is_planned_to_its_end_up_to_six_pages(self):
         plan = scrapers._linkedin_plan()
-        assert scrapers._LI_DEPTH == 200
-        assert {s["depth"] for s in plan if not s["pool"]} == {200}
+        assert scrapers._LI_DEPTH == 60
+        assert {s["depth"] for s in plan if not s["pool"]} == {60}
 
     def test_the_lane_has_forty_minutes(self):
         assert scrapers._LI_SECONDS == 2400

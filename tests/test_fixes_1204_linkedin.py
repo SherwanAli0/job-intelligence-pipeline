@@ -41,6 +41,9 @@ def _offline(monkeypatch):
     monkeypatch.setattr(socket, "create_connection", blocked)
     monkeypatch.setattr(socket, "getaddrinfo", blocked)
     monkeypatch.delenv("JOBHUNTER_LINKEDIN_SHARE", raising=False)
+    # The order and the gap of before 28 December 2026: tests/test_fixes_1228_linkedin_turns.py has the new ones.
+    monkeypatch.setenv("JOBHUNTER_LINKEDIN_TURNS", "off")
+    monkeypatch.setattr(scrapers, "_LI_LIST_GAP_MIN", 100)
 
 
 def _iso(when):
