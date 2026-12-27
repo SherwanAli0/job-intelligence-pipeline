@@ -34,8 +34,10 @@ import math
 import os
 import re
 import time
+import urllib.parse
 from datetime import datetime, timedelta, timezone
 
+import filters
 import scrapers
 import sweep
 
@@ -54,6 +56,7 @@ _WAIT_MAX = 60               # the longest wait one refusal is given
 _FIRST_HOURS = 72            # the first read of a search
 _FRESH_HOURS = 48            # an ad older than this by its date needs the mark "new on this board"
 _OVERLAP_HOURS = 3
+_LEAST_WORDS = 30            # an ad with fewer goes to the list to check by hand
 _MAX_DAYS = 14               # never further back; and an older ad counts by the date it prints
 
 # Apprenticeships and dual study are most of the index's "intern" level.
@@ -63,7 +66,9 @@ _TECH = ("data_engineering,data_science,data_analytics,ml_ai,ai_engineering,soft
          "fullstack,devops,qa,business_analysis,it_support,solutions_engineering")
 # What the owner's rules can keep: every student and internship ad in Germany,
 # full-time ones only in English, part-time ones in tech. The two title searches
-# catch the ads the index gave neither the intern level nor the internship type.
+# catch the ads the index gave neither the intern level nor the internship type. Remote
+# work that is open to Germany carries Germany among its countries; a search for all of
+# the EU brought jobs in Ukraine, Albania and England instead (28 December).
 SEARCHES = (
     ("student", {"countries": "DE", "seniority": "intern", "q": _NO_APPRENTICE, "q_fields": "title"}),
     ("internship", {"countries": "DE", "employment_type": "internship", "seniority_exclude": "intern",
@@ -78,7 +83,6 @@ SEARCHES = (
     ("part-time", {"countries": "DE", "employment_type": "part_time", "is_tech": "tech"}),
     ("tech", {"countries": "DE", "category": _TECH, "posting_language": "en",
               "seniority_exclude": "intern,junior,senior,lead,staff,principal,c_level"}),
-    ("remote", {"regions": "eu", "work_mode": "remote", "seniority": "intern,junior", "is_tech": "tech"}),
 )
 
 REPORT: dict = {}            # source -> what its last read did
@@ -159,16 +163,22 @@ def _employer(name) -> str:
     return parts[-1].replace("-", " ").title() if parts else name
 
 
+def _list(value) -> list:
+    return value if isinstance(value, list) else []
+
+
 def _place(r: dict) -> str:
     """The place with its country, which many ads leave out: the location filter
-    would take "Bickendorf, Köln" but not every village."""
-    countries = [str(c).lower() for c in r.get("countries") or []]
+    would take "Bickendorf, Köln" but not every village. A place abroad stays as it
+    is, also when the index counts the ad to Germany."""
+    countries = [str(c).lower() for c in _list(r.get("countries"))]
     loc = " ".join(str(r.get("location") or "").split())
     if not loc:
-        loc = ", ".join(str(c) for c in (r.get("cities") or [])[:2])
+        loc = ", ".join(str(c) for c in _list(r.get("cities"))[:2])
     if not loc and r.get("work_mode") == "remote":
         loc = "Remote"
-    if countries == ["de"] and not re.search(r"germany|deutschland", loc, re.IGNORECASE):
+    if (countries == ["de"] and not re.search(r"germany|deutschland", loc, re.IGNORECASE)
+            and not filters.is_foreign_location(loc)):
         loc = f"{loc}, Germany" if loc else "Germany"
     return loc
 
@@ -196,7 +206,25 @@ def index_row(r: dict, now: datetime) -> dict | None:
                        apply_url=str(r.get("apply_url") or ""), salary=_pay(r))
     row["_origin"] = str(r.get("source") or "")
     row["_tech"] = r.get("is_tech") == "tech"        # its own mark, for main._index_row_is_tech
+    if len(row["description"].split()) < _LEAST_WORDS:
+        # Without a text there is nothing to judge, and the index's own page would give no
+        # more: listed by hand, so no later step asks for that page.
+        row["_by_hand"] = True
+        row["_hand_note"] = "The job index has no text for it, so it has no score."
     return _note_new(row, posted, now)
+
+
+def _rows(items, make) -> list[dict]:
+    """The rows of the ads that can be read; one odd ad never costs the others."""
+    out = []
+    for item in items:
+        try:
+            row = make(item) if isinstance(item, dict) else None
+        except Exception:
+            row = None
+        if row is not None:
+            out.append(row)
+    return out
 
 
 def _read_search(query: dict, since: datetime, now: datetime, until: float) -> tuple[list[dict], bool, int, object]:
@@ -215,7 +243,8 @@ def _read_search(query: dict, since: datetime, now: datetime, until: float) -> t
         if not isinstance(found, list):
             return ads, False, page + 1, status
         ads.extend(r for r in found if isinstance(r, dict))
-        total = (data.get("meta") or {}).get("total")
+        meta = data.get("meta")
+        total = meta.get("total") if isinstance(meta, dict) else None
         recorded = [w for w in (_when(r.get("created_at")) for r in found if isinstance(r, dict)) if w]
         # A page can hold fewer ads than asked for (closed ones are taken out), so
         # the end is the total, an empty page or an ad recorded before `since`.
@@ -241,10 +270,8 @@ def read_index() -> list[dict]:
         ads, done, sent, status = _read_search(query, _since(key, now), now, until)
         requests += sent
         before = len(rows)
-        for r in ads:
-            row = index_row(r, now)
-            if row is not None:
-                rows.setdefault(row["url"], row)
+        for row in _rows(ads, lambda r: index_row(r, now)):
+            rows.setdefault(row["url"], row)
         if done:
             read.append(name)
         parts.append(f"{name} {len(rows) - before}" + ("" if done else f" (cut short: {status})"))
@@ -334,7 +361,7 @@ def read_student_board() -> list[dict]:
     url: str = BOARD_API
     params: dict | None = {"ref": CLIENT, "language": "en", "limit": 300,
                            "since": since.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
-    rows, requests, done, status = [], 0, False, None
+    rows, requests, done, status, followed = [], 0, False, None, set()
     while requests < _MAX_PAGES and time.monotonic() < until:
         if requests:
             time.sleep(1.0)                          # it allows 60 requests a minute
@@ -343,12 +370,17 @@ def read_student_board() -> list[dict]:
         found = data.get("data") if data else None
         if not isinstance(found, list):
             break
-        rows += [row for row in (board_row(x, now) for x in found if isinstance(x, dict)) if row is not None]
-        following = (data.get("links") or {}).get("next")
-        if not found or not isinstance(following, str) or not following.startswith(BOARD_API):
+        rows += _rows(found, lambda x: board_row(x, now))
+        links = data.get("links")
+        following = links.get("next") if isinstance(links, dict) else None
+        if not found or not following:
             done = True
             break
-        url, params = following, None                # the link carries the filters
+        url, params = urllib.parse.urljoin(BOARD_API, str(following)), None      # the link carries the filters
+        if not url.startswith(BOARD_API) or url in followed:
+            status = "a link that leads elsewhere"
+            break
+        followed.add(url)
     if done and rows:
         scrapers._board_read("scrape_student_board", BOARD, "english", [])
     REPORT[BOARD] = {"rows": len(rows), "requests": requests, "read_to_the_end": done}

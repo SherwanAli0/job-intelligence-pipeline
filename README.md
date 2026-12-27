@@ -1993,7 +1993,7 @@ name, and little from LinkedIn's keyword searches.
 - **FreeHire** (freehire.me): an open index of the job pages of employers on 187 recruiting systems
   and of some 270 job boards, with the full ad text. On 27 December it held 594,000 open jobs in Germany, 77,000 of
   them internships and student jobs, also of employers this pipeline cannot read itself or is often
-  refused by. Its API is free for one's own job search and its robots.txt allows it. Eight searches
+  refused by. Its API is free for one's own job search and its robots.txt allows it. Seven searches
   are read back to their last read by a delivered run: about ten requests a run. An ad recorded
   since then counts as new also when it prints an earlier date, up to two weeks.
 - **WorkingStudentJobs** (workingstudentjobs.de): student jobs and internships, asked only for those
@@ -2002,7 +2002,7 @@ name, and little from LinkedIn's keyword searches.
 - An internship in Germany passes most filters whatever the work is. A row that only these two hold
   must name tech work in its title, be marked as a tech job there, or name a data tool in its text.
 - School placements and apprenticeships whose title adds "Praktikum möglich" are no internships. In
-  the index's week to 27 December these two rules leave 353 of 896 ads for the scorer.
+  the index's week to 27 December these two rules leave 360 of 896 ads for the scorer.
 - **The job agency** is asked for student jobs and internships in all of Germany (its own class,
   nine searches), not only around Bonn. The three nearest **Workday** employers are asked before the
   43 others: after them they were refused at the first request on five mornings.
@@ -2020,12 +2020,12 @@ title names neither tech work nor a student form waits for the later text fetch.
 
 - *Repeats.* The memory of emailed jobs knows a job by employer and title, and the same ad comes back
   under the name of the group, the industry or the board that copied it. Its text is now compared
-  with the emailed ones of the last 45 days. An employer also uses one text for several jobs, so
-  there the titles must agree too, and the same ad for another town stays another job. Replayed over
-  the 815 jobs emailed since 20 November, 56 repeats would have been left out and 16 more merged into
-  one row within their email.
+  with the emailed ones of the last 45 days. An employer also uses one text for several jobs, so a
+  word that only one of the two titles has must stand in the other ad's text, and the same ad for
+  another town stays another job. Replayed over the 815 jobs emailed since 20 November, 52 repeats
+  would have been left out and 15 more merged into one row within their email.
 - *Employers that do not seem to exist.* A series of ads shares one pattern of text under changing
-  names: remote from anywhere in Germany, a team hours away, German benefits. All 32 such ads judged
+  names: remote from anywhere in Germany, a team so many "hours behind", German benefits. All 32 judged
   since 20 November have it, and none of the 4,580 others. The email names what was left out, with links.
 
 **Small things.** A run that finds nothing sends one line that says what was read and how close the
@@ -2043,7 +2043,8 @@ jobs abroad).
 
 Limits: the index finds an ad three hours to four days after its employer posted it, depending on the
 system; ads it takes from Adzuna are previews without a town; the student board's rows rest on a
-summary; and a rule about texts can be wrong about an ad, which is why the email names what it left out.
+summary; what a keyword search on LinkedIn lists past its 60th result is not asked for again; and a
+rule about texts can be wrong about an ad, which is why the email names what it left out.
 
 Tests: [test_fixes_1228_sources.py](tests/test_fixes_1228_sources.py),
 [test_fixes_1228_linkedin_turns.py](tests/test_fixes_1228_linkedin_turns.py),

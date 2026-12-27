@@ -4101,7 +4101,7 @@ def _is_tech_relevant(j: dict) -> bool:
 # A student or internship ad has no check for tech work in its title here: the boards
 # read until now bring few others, and the scorer judges those. The open index
 # (open_index.py) brings care, restaurant and sales internships from all of Germany:
-# 514 of the 896 ads of its week to 27 December that passed every filter. So a row that
+# 506 of the 896 ads of its week to 27 December that passed every filter. So a row that
 # only it or the student board holds must name tech work in its title, be marked as a
 # tech job there, or name one of these tools or methods in its text.
 _OPEN_INDEX_SOURCES = frozenset({"FreeHire", "WorkingStudentJobs"})
@@ -4109,12 +4109,15 @@ _RE_DATA_TOOLS = re.compile(
     r"\bpython\b|\bsql\b|machine[\s-]+learning|maschinelle\w*\s+lernen|data\s+science|power\s?bi\b|\btableau\b",
     re.IGNORECASE,
 )
+# Title words of tech work that the check of the LinkedIn cards does not know.
+_RE_INDEX_TITLE = re.compile(r"\bweb\w*|digital|\bsap\b|\bcrm\b|\berp\b|robot|cyber|\binformati\w*", re.IGNORECASE)
 
 
 def _index_row_is_tech(j: dict) -> bool:
     if not set(j.get("_seen_on") or [j.get("source")]) <= _OPEN_INDEX_SOURCES:
         return True
-    return bool(j.get("_tech") or _title_names_tech(j) or _RE_DATA_TOOLS.search(j.get("description") or ""))
+    return bool(j.get("_tech") or _title_names_tech(j) or _RE_INDEX_TITLE.search(j.get("title") or "")
+                or _RE_DATA_TOOLS.search(j.get("description") or ""))
 
 
 # Student-role requirement: Werkstudent-class roles AND internships.
@@ -4547,9 +4550,9 @@ def _page_not_ad(j: dict) -> bool:
 
 # What the web search must have said for a row to be worth a look by hand (2026-12-28).
 # No ad text was read of these rows, and of the 34 entries listed from 18 to 27 December
-# 14 were news ("... Why Bobby Patel is Facing Ire"), lists of jobs, a program's page or
-# jobs in the United States. The title must name a job, and the title, the snippet or the
-# address must show that it is in Germany or remote without a country.
+# 14 were news, lists of jobs, a program's page or jobs abroad. The title must name a job,
+# and the title, the place, the snippet or the address must show that it is in Germany or
+# remote without a country.
 # JOBHUNTER_HAND_CHECK=off lists them all.
 _RE_HAND_JOB = re.compile(
     r"werkstud|student|praktik|\bintern(?:ship)?s?\b|trainee|junior|hilfskraft|\bhiwi\b|aushilfe|mitarbeit|engineer"
@@ -4557,7 +4560,7 @@ _RE_HAND_JOB = re.compile(
     r"|spe[cz]ialist|researcher|referent|controller|architect|architekt|koordinator|coordinator|support",
     re.IGNORECASE)
 _RE_HAND_ARTICLE = re.compile(
-    r"\bgithub\b|\bapi\b|\?|\b(?:what|why|how|warum|wieso|lohnt)\b|(?<![.\w])jobs\s+(?:worldwide|weltweit|[—–]\s)",
+    r"^\W*github\b|\?|\b(?:what|why|how|warum|wieso|lohnt)\b|(?<![.\w])jobs\s+(?:worldwide|weltweit|[—–]\s)",
     re.IGNORECASE)
 _RE_HAND_GERMANY = re.compile(
     r"german|deutsch|\bgmbh\b|\bmbh\b|\be\.\s?v\.|werkstud|praktik|hilfskraft|studentische|mitarbeit|\ball genders?\b",
@@ -4570,20 +4573,26 @@ def _not_worth_a_look(j: dict) -> str:
     if os.environ.get("JOBHUNTER_HAND_CHECK", "on").strip().lower() == "off":
         return ""
     import urllib.parse
-    from filters import FOREIGN_CITIES, FOREIGN_COUNTRIES
+    from filters import FOREIGN_CITIES, FOREIGN_COUNTRIES, is_german_location
     title = str(j.get("title") or "")
-    if _RE_HAND_ARTICLE.search(title) or not _RE_HAND_JOB.search(title):
+    marked = bool(_RE_GENDER_MARKER.search(title))       # "(m/w/d)": an ad, whatever else the title says
+    if not marked and (_RE_HAND_ARTICLE.search(title) or not _RE_HAND_JOB.search(title)):
         return "its title names no job"
     _, towns = _place_lists()
+
+    def names_a_town(text: str) -> bool:
+        folded = f" {' '.join(re.findall(r'[a-z]+', _fold_place(text)))} "
+        return any(f" {t} " in folded for t in towns if len(t) > 3)
+
     words = f" {' '.join(re.findall(r'[a-z]+', _fold_place(title)))} "
-    german_town = any(f" {t} " in words for t in towns if len(t) > 3)
+    german_town = names_a_town(title) or is_german_location(str(j.get("location") or ""))
     abroad = (_RE_HAND_ABROAD.search(title)
               or any(f" {_fold_place(c)} " in words for c in tuple(FOREIGN_COUNTRIES) + tuple(FOREIGN_CITIES) if len(c) > 3))
     if abroad and not german_town and not re.search(r"german|deutschland", title, re.IGNORECASE):
         return "its title names a place outside Germany"
     host = (urllib.parse.urlsplit(str(j.get("url") or "")).hostname or "").lower()
     said = f"{title} {j.get('description') or ''}"
-    if (german_town or host.endswith(".de") or _RE_GENDER_MARKER.search(title) or _RE_HAND_GERMANY.search(said)
+    if (german_town or marked or host.endswith(".de") or _RE_HAND_GERMANY.search(said) or names_a_town(said)
             # remote work without a country may be open to Germany
             or (re.search(r"\bremote\b", said, re.IGNORECASE) and not _RE_HAND_ABROAD.search(said))):
         return ""
@@ -4671,8 +4680,8 @@ _RE_DEGREE_LIST_IN_TITLE = re.compile(
 # Studierende").
 _RE_SCHOOL_PLACEMENT_TITLE = re.compile(
     r"^\W*(?:berufs)?(?:ausbildung|auszubildende|azubi|umschulung)"
-    r"|\bsch(?:ü|ue)ler(?!\w*hilfe)|(?<!hoch)schulprakti|schnupperprakti|vorprakti"
-    r"|\bfos\b|fachoberschul",
+    r"|\bsch(?:ü|ue)ler\W{0,3}(?:innen|in)?\W?(?:betriebs)?praktik|praktik\w*\W[^|]{0,30}\bsch(?:ü|ue)ler"
+    r"|(?<!hoch)schulprakti|schnupperprakti|vorprakti|\bfos\b|fachoberschul",
     re.IGNORECASE,
 )
 _RE_STUDENTS_NAMED = re.compile(r"student|studier|werkstud|pflichtprakti", re.IGNORECASE)
@@ -6390,28 +6399,17 @@ def _emailed_texts(today=None) -> list[dict]:
     return out
 
 
-def _text_names(text: str, towns) -> bool:
-    """Does the ad name one of these towns (folded keys of _place_keys) in its text?"""
-    folded = _fold_place(text)
-    names = set(towns) | {alias for alias, town in _PLACE_ALIAS.items() if town in towns}
-    return any(re.search(rf"\b{re.escape(n)}\b", folded) for n in names)
-
-
 def _another_town(j: dict, earlier: dict) -> bool:
-    """The same ad for another town is another job (the owner's rule, _other_site_on).
-    Not when only the place above the ad differs: a board that copied it can write its
-    own town there (an internship in Düsseldorf stood on LinkedIn under a student portal
-    in Hamburg), and the text still names the town of the earlier one alone."""
+    """The same ad for another town is another job (the owner's rule, _other_site_on),
+    also when its text names the first town alone: that can be the head office."""
     if not _other_site_on():
         return False
     here, there = (_site_towns(_named_places(str(a.get("title") or ""), str(a.get("location") or ""))
                                | _near_towns(str(a.get("location") or ""))) for a in (j, earlier))
     if not here or not there or here & there:
         return False
-    if any(a.startswith(f"{b}-") or b.startswith(f"{a}-") for a in here for b in there):
-        return False                         # "Hannover-Stöcken" is in Hannover
-    text = str(j.get("description") or "")
-    return not (_text_names(text, there) and not _text_names(text, here))
+    # "Hannover-Stöcken" is in Hannover
+    return not any(a.startswith(f"{b}-") or b.startswith(f"{a}-") for a in here for b in there)
 
 
 def _copy_of(j: dict, text, ident, others: list[dict]) -> dict | None:
@@ -6797,7 +6795,11 @@ def node_filter(state: dict) -> dict:
     new_jobs = _apply_filter(new_jobs, _no_experience_overload, "ExperienceFilter (>=2 years)")
     new_jobs = _apply_filter(new_jobs, _not_fulltime_senior, "Senior-title filter")
     new_jobs = _apply_filter(new_jobs, _no_masters_required, "MastersFilter")
-    new_jobs, left_out = _text_checks(new_jobs, _apply_filter)
+    left_out: list[str] = []
+    try:
+        new_jobs, left_out = _text_checks(new_jobs, _apply_filter)
+    except Exception as e:                    # a repeated row, never a lost run
+        print(f"[Repeats] the checks of the ad texts stopped in this run ({type(e).__name__}): the jobs go on without them")
     # Web-search rows with too little text to judge are listed by hand after
     # every check, not scored (2026-12-01, _web_rows_by_hand), and since
     # 2026-12-11 every web-search or Brave row whose page is not the ad.

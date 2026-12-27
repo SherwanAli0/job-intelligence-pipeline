@@ -2239,6 +2239,7 @@ def scrape_arbeitsagentur() -> list[dict]:
                     if (label == "student" and item.get("homeofficemoeglich") is False
                             and not re.search(r"praktik|\bintern", title, re.IGNORECASE)
                             and "Nordrhein-Westfalen" not in _ba_location(item)):
+                        seen_refs.discard(ref)             # a later pass may want it
                         continue
 
                     description = ""
@@ -2294,12 +2295,12 @@ def scrape_arbeitsagentur() -> list[dict]:
         collect(query, {"wo": _BA_ANCHOR, "umkreis": _BA_RADIUS_KM}, "radius")
     for query in ARBEITSAGENTUR_REMOTE_QUERIES:
         collect(query, {"arbeitszeit": "ho"}, "homeoffice")
-    if os.environ.get("JOBHUNTER_BA_STUDENT", "on").strip().lower() != "off":
-        for query in ARBEITSAGENTUR_STUDENT_QUERIES:
-            collect(query, {"angebotsart": 34}, "student")
     for query in ARBEITSAGENTUR_PARTTIME_QUERIES:
         collect(query, {"wo": _BA_ANCHOR, "umkreis": _BA_RADIUS_KM,
                         "arbeitszeit": "tz"}, "teilzeit")
+    if os.environ.get("JOBHUNTER_BA_STUDENT", "on").strip().lower() != "off":
+        for query in ARBEITSAGENTUR_STUDENT_QUERIES:       # after the pass that marks part-time work
+            collect(query, {"angebotsart": 34}, "student")
     for query in ARBEITSAGENTUR_FULLTIME_QUERIES:
         collect(query, {"wo": "Nordrhein-Westfalen"}, "nrw-fulltime")
     for query in ARBEITSAGENTUR_FULLTIME_QUERIES:
@@ -6196,7 +6197,8 @@ _LI_LIST_GAP_MIN = 300
 # those ads with tech work in the title 6.6 in 100 fitted, of the full-time ones 1.0.
 # Of the new cards, those whose title names neither tech work nor a student form (2 of
 # 1,114 fitted) are not asked for their page here; the later text fetch does that by its
-# own rules. No request is added. JOBHUNTER_LINKEDIN_TURNS=off: as before.
+# own rules. No request is added. JOBHUNTER_LINKEDIN_TURNS=off: the order as before (the
+# depth and the gap have settings of their own).
 _LI_WORD_PAGES = 2
 _LI_STUDENT_WEIGHT = 3
 _LI_STUDENT_SEARCH = re.compile(

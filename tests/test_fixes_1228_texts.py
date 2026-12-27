@@ -1,7 +1,8 @@
 """What an ad's own text says about it, and an email also when there is nothing (28 December 2026).
 
 1. ad_texts.same_ad: two copies of one ad share its text, whatever employer the board names above it. One employer
-   uses a text for several jobs, so there the titles must say the same too, and so for 500-character previews.
+   uses a text for several jobs, so a word that only one title has must stand in the other ad's text, and for one
+   employer and for 500-character previews the titles must agree more closely.
 2. main._text_checks: a copy of an emailed ad goes, another town stays, copies in one run become one row.
 3. ad_texts.invented_series: the ads of employers that do not seem to exist share a pattern of text.
 4. A run that finds nothing sends one line. When that email fails, the run still counts as delivered.
@@ -58,6 +59,17 @@ class TestSameAd:
         assert not _same(_ad("Praktikant Risikomanagement"), _ad("Werkstudent Risikomanagement"))
         assert _same(_ad("Intern Materials Engineering New"), _ad("Intern Materials Engineering", text=_text("a")[:-60]))
 
+    @pytest.mark.parametrize("first,second", [
+        ("Software Engineer", "Software Engineer - Kafka"), ("Werkstudent (m/w/d)", "Werkstudent Data Engineering (m/w/d)"),
+        ("C++ Developer", "C# Developer"), ("Developer", "R Developer"), ("Werkstudent Cloud", "Werkstudent Cloud Sales")])
+    def test_a_word_that_only_one_ad_knows_makes_another_job(self, first, second):
+        for company in ("Beispiel Cloud GmbH", "Musterfabrik AG"):
+            assert not _same(_ad(first, "Beispiel Cloud GmbH"), _ad(second, company))
+
+    def test_a_longer_title_whose_words_the_text_knows_is_the_same_job(self):
+        text = _text("a") + " Your focus is Kafka."
+        assert _same(_ad("Software Engineer", text=text), _ad("Software Engineer - Kafka", text=text))
+
     def test_a_preview_needs_titles_that_agree(self):
         intro = _text("intro", 70)
         assert not _same(_ad("Junior Data Analyst", text=intro), _ad("Junior Data Analyst Kafka Platform", text=intro, company="X GmbH"))
@@ -70,7 +82,9 @@ class TestSameAd:
     @pytest.mark.parametrize("title,company,words", [
         ("Werkstudent (m/w/d) Data Analytics", "", {"werkstudent", "data", "analytics"}),
         ("Beispielwerk: Praktikum Data Science in Köln ab März 2027", "Beispielwerk GmbH", {"praktikum", "science", "data"}),
-        ("Junior Data Analyst (all genders) New", "", {"junior", "data", "analyst"})])
+        ("Junior Data Analyst (all genders) New", "", {"junior", "data", "analyst"}),
+        ("R Developer (f/m/x)", "", {"r", "developer"}), ("C#/.NET Entwickler:in m/w/d", "", {"csharp", "dotnet", "entwickler"}),
+        ("Studentische*r Mitarbeiter*in Datenanalyse", "", {"studentische", "mitarbeiter", "datenanalyse"})])
     def test_the_words_that_name_a_job(self, title, company, words):
         assert ad_texts.title_words(title, company, "Köln, Germany") == words
 
@@ -114,12 +128,11 @@ class TestTheChecksOfARun:
         kept, lines = self._check(_ad(place="Leipzig, Germany", n=1))
         assert len(kept) == 1 and lines == []
 
-    def test_a_board_that_writes_its_own_town_above_the_ad(self):
-        text = _text("a") + " Our office is in Düsseldorf."
-        self._emailed(_ad(place="Düsseldorf, Germany", text=text))
-        assert self._check(_ad(company="Studierendenportal", place="Hamburg, Germany", text=text, n=1))[0] == []
-        both = text + " Or in Hamburg."
-        assert len(self._check(_ad(company="Studierendenportal", place="Hamburg, Germany", text=both, n=2))[0]) == 1
+    def test_another_town_counts_though_the_text_names_the_head_office_alone(self):
+        text = _text("a") + " Our head office is in Hamburg."
+        self._emailed(_ad(place="Hamburg, Germany", text=text))
+        assert len(self._check(_ad(place="Berlin, Germany", text=text, n=1))[0]) == 1
+        assert self._check(_ad(place="Hamburg, Germany", company="Musterfabrik", text=text, n=2))[0] == []
 
     def test_a_part_of_a_town_is_in_the_town(self):
         self._emailed(_ad(place="Hannover-Stöcken, Germany"))
@@ -158,6 +171,16 @@ class TestTheChecksOfARun:
 
 
 # -- the series of invented employers ------------------------------------------------------------------------------------
+def test_checks_that_fail_never_cost_the_run(world, monkeypatch, capsys):
+    def broken(*a):
+        raise KeyError("odd record")
+    monkeypatch.setattr(main, "_text_checks", broken)
+    fine = {**_ad("Working Student Data Science", place="Bonn, Germany", n=5), "posted_at": datetime.now(timezone.utc).isoformat(),
+            "description": "You are a working student in our data team in Bonn and work with Python and SQL. " * 12}
+    assert world([fine])["jobs"] == [fine["id"]]
+    assert "the jobs go on without them" in capsys.readouterr().out
+
+
 SERIES = ("Tidewell Metrics is building its first team in Germany. The rest of us work in Denver, eight hours behind, so your "
           "day starts before ours. Full-time, remote from anywhere in Germany. What you do: write SQL and check the weekly report. "
           "What comes with it: 30 holiday days a year, a company pension (bAV) and a laptop. " + _text("s", 120))
@@ -174,7 +197,9 @@ class TestTheInventedSeries:
     @pytest.mark.parametrize("text", [
         "Remote within Germany. 30 days of vacation and a company pension. Our team sits in Berlin.",
         "You work from our Munich office with colleagues in New York, six hours behind. 30 vacation days.",
-        "Remote in Germany or on site in Köln. Flexible hours. bAV and job ticket."])
+        "Remote in Germany or on site in Köln. Flexible hours. bAV and job ticket.",
+        "You can work remotely from anywhere in Germany. We ask for some overlap with the team between 10 and 15. 30 days of vacation.",
+        "Work from anywhere in the country. 4 hours difference are fine. Company pension scheme (bAV)."])
     def test_an_ordinary_ad_has_not_all_of_them(self, text):
         assert not ad_texts.invented_series(text)
 
@@ -264,6 +289,13 @@ class TestWorthALookByHand:
     def test_a_job_in_germany_is_listed(self, title, url):
         assert main._not_worth_a_look({"title": title, "url": url, "description": ""}) == ""
 
+    @pytest.mark.parametrize("row", [
+        {"title": "Data Analyst", "location": "Bonn, Germany"}, {"title": "Data Analyst", "description": "Join our team in Köln."},
+        {"title": "Werkstudent API Entwicklung"}, {"title": "IT Praktikum (m/w/d) Why join us?"},
+        {"title": "Junior GitHub Actions / DevOps Engineer", "location": "Köln"}])
+    def test_the_place_and_the_text_count_too(self, row):
+        assert main._not_worth_a_look({"url": "https://boards.example.com/x/1", "description": "", **row}) == ""
+
     def test_a_remote_job_without_a_country_is_listed(self):
         row = {"title": "Junior Machine Learning Engineer", "url": "https://www.example.com/x", "description": "Fully remote."}
         assert main._not_worth_a_look(row) == ""
@@ -272,6 +304,7 @@ class TestWorthALookByHand:
     @pytest.mark.parametrize("title", [
         "EU trade deal: What it could mean for students who want to work in Europe after engineering",
         "'Send workers home': Why a manager is facing ire", "GitHub - someone/2027-AI-internships", "Career Site Jobs API",
+        "Career Site Jobs API \u2013 every board",
         "Remote Artificial Intelligence Jobs Worldwide ($55K to $74K)", "Informatikstudium 2026: Lohnt es sich?",
         "Germany English Jobs — Internships, Working Student & Full-Time", "Business Intelligence Analyst Job Covina, CA",
         "Data Engineer · Remote Location, United States", "Mitarbeiter Data Office at Kanton Bern in Bern",

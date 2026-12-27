@@ -161,6 +161,21 @@ class TestTheOpenIndex:
         Site(monkeypatch, lambda n, url, q: _page([_ad(1), _ad(2, closed_at=_iso(1)), _ad(3, title="")], 3))
         assert [r["title"] for r in open_index.read_index()] == ["Werkstudent Data 1 (m/w/d)"]
 
+    def test_an_odd_ad_never_costs_the_others(self, monkeypatch):
+        self._one_search(monkeypatch)
+        odd = [_ad(1, countries=5), _ad(2, description=None), _ad(3, posted_at=7), _ad(4, enrichment="x"), "text", None, _ad(5)]
+        Site(monkeypatch, lambda n, url, q: _Answer(200, {"data": odd, "meta": ["no total"]}) if n == 1 else _page([], 0))
+        assert {"Werkstudent Data 1 (m/w/d)", "Werkstudent Data 5 (m/w/d)"} <= {r["title"] for r in open_index.read_index()}
+
+    def test_an_ad_without_a_text_is_listed_by_hand_and_its_page_never_asked(self, monkeypatch):
+        row = open_index.index_row(_ad(1, description="Python."), NOW)
+        assert row["_by_hand"] and "no text" in row["_hand_note"]
+        assert "_by_hand" not in open_index.index_row(_ad(2), NOW)
+
+    def test_no_search_for_all_of_europe(self):
+        assert all(q.get("countries") == "DE" for _, q in open_index.SEARCHES)
+        assert all(str(q.get("q", "")).count(" OR ") <= 4 for _, q in open_index.SEARCHES)      # the API's limit
+
     @pytest.mark.parametrize("given,name", [
         ("Beispielwerk GmbH", "Beispielwerk GmbH"), ("karriere.beispielwerk.de", "Beispielwerk"),
         ("careers.muster-fabrik.com", "Muster Fabrik"), ("recruitingapp-5537.de.umantis.com", "Employer not named (recruitingapp-5537)"),
@@ -171,7 +186,8 @@ class TestTheOpenIndex:
     @pytest.mark.parametrize("ad,place", [
         ({"location": "Köln"}, "Köln, Germany"), ({"location": "München, Deutschland"}, "München, Deutschland"),
         ({"location": "", "cities": ["Bonn"]}, "Bonn, Germany"), ({"location": "", "work_mode": "remote"}, "Remote, Germany"),
-        ({"location": "", "countries": ["at", "de"], "cities": ["Wien"]}, "Wien")])
+        ({"location": "", "countries": ["at", "de"], "cities": ["Wien"]}, "Wien"),
+        ({"location": "Warsaw"}, "Warsaw"), ({"location": "Bregenz"}, "Bregenz")])
     def test_the_place(self, ad, place):
         assert open_index._place({"countries": ["de"], **ad}) == place
 
@@ -227,10 +243,23 @@ class TestTheStudentBoard:
         assert open_index.board_row(_student_ad(location={"city": "Wien", "country_code": "AT"}), NOW) is None
         assert open_index.board_row(_student_ad(url=""), NOW) is None
 
-    def test_a_link_to_another_address_is_not_followed(self, monkeypatch):
-        site = Site(monkeypatch, lambda n, url, q: _Answer(200, {"data": [_student_ad()],
-                                                                 "links": {"next": "https://example.org/api"}}))
-        assert len(open_index.read_student_board()) == 1 and len(site.asked) == 1
+    @pytest.mark.parametrize("link", ["https://example.org/api", open_index.BOARD_API + "?cursor=1"])
+    def test_a_link_that_leads_elsewhere_or_in_a_circle_ends_the_read_without_a_mark(self, monkeypatch, link):
+        site = Site(monkeypatch, lambda n, url, q: _Answer(200, {"data": [_student_ad()], "links": {"next": link}}))
+        assert len(open_index.read_student_board()) >= 1 and len(site.asked) <= 2
+        assert not scrapers._BOARDS_READ
+
+    def test_a_relative_link_is_followed(self, monkeypatch):
+        site = Site(monkeypatch, lambda n, url, q: _Answer(200, {
+            "data": [_student_ad()], "links": {"next": "/api/v1/jobs?cursor=2"} if n == 1 else None}))
+        open_index.read_student_board()
+        assert site.asked[1][0] == open_index.BOARD_API + "?cursor=2" and scrapers._BOARDS_READ
+
+    def test_an_odd_ad_never_costs_the_others(self, monkeypatch):
+        odd = [_student_ad(languages="de"), _student_ad(skills=3), _student_ad(details=[]), "text", _student_ad(types=None),
+               _student_ad(url="https://www.workingstudentjobs.de/jobs/fine")]
+        Site(monkeypatch, lambda n, url, q: _Answer(200, {"data": odd, "links": []}))
+        assert open_index.read_student_board()[-1]["url"].endswith("/fine")
 
     def test_a_failed_read_keeps_no_mark(self, monkeypatch):
         Site(monkeypatch, lambda n, url, q: ConnectionError("down"))
@@ -243,6 +272,7 @@ class TestTheTechCheck:
         ({"title": "Werkstudent Data Science"}, True),
         ({"title": "Praktikum Pflege", "description": "Wir suchen dich."}, False),
         ({"title": "Praktikant (m/w/d)", "_tech": True}, True),
+        ({"title": "Werkstudent Web"}, True), ({"title": "Werkstudent Digital Solutions"}, True), ({"title": "Praktikum SAP"}, True),
         ({"title": "Intern Enterprise Risk", "description": "You know Python and Power BI."}, True),
         ({"title": "Praktikum Pflege", "source": "linkedin"}, True),                  # the other sources as before
         ({"title": "Praktikum Pflege", "_seen_on": ["FreeHire", "indeed"]}, True),     # a copy of another source
@@ -260,7 +290,9 @@ class TestTheTechCheck:
         ("Schnupperpraktikum Fachinformatiker", False), ("Vorpraktikum Ingenieurwesen", False), ("Schulpraktikum (m/w/d)", False),
         ("Praktikum für Schüler und Studierende", True), ("Pflichtpraktikum Data Science", True),
         ("Hochschulpraktikum Informatik", True), ("Schülerhilfe: Werkstudent IT", True), ("Praktikum Data Science", True),
-        ("Werkstudent Ausbildungsmarketing", True)])
+        ("Werkstudent Ausbildungsmarketing", True), ("Junior Developer Schülerportal", True),
+        ("Software Engineer - Schüler-App", True), ("HiWi Schülerforschungszentrum IT", True),
+        ("Praktikum für Schülerinnen und Schüler (IT)", False), ("Schüler*innenpraktikum Informatik", False)])
     def test_school_placements_and_apprenticeships_are_no_internships(self, title, kept):
         assert main._is_eligible_form({"title": title}) is kept
 
@@ -293,6 +325,19 @@ class TestTheJobAgency:
         assert titles == ["Werkstudent (w/m/d) KI", "Praktikum Data Science", "Werkstudent Software", "Werkstudent Data"]
         assert [q["was"] for q in asked if q.get("angebotsart") == 34] == scrapers.ARBEITSAGENTUR_STUDENT_QUERIES
         assert all("wo" not in q for q in asked if q.get("angebotsart") == 34)
+
+    def test_an_ad_it_leaves_out_is_free_for_a_later_pass(self, monkeypatch):
+        monkeypatch.setattr(scrapers, "ARBEITSAGENTUR_FULLTIME_QUERIES", ["Werkstudent"])
+        monkeypatch.setattr(scrapers, "ARBEITSAGENTUR_STUDENT_QUERIES", ["Werkstudent"])
+        for name in ("NATIONWIDE", "REMOTE", "PARTTIME"):
+            monkeypatch.setattr(scrapers, f"ARBEITSAGENTUR_{name}_QUERIES", [])
+        monkeypatch.setattr(scrapers, "ARBEITSAGENTUR_QUERIES", [])
+        item = {"referenznummer": "1", "stellenangebotsTitel": "Werkstudent IT", "firma": "Beispielwerk", "homeofficemoeglich": False,
+                "stellenlokationen": [{"adresse": {"ort": "Remagen", "region": "RHEINLAND_PFALZ", "land": "DEUTSCHLAND"}}]}
+        monkeypatch.setattr(scrapers, "_guarded_get", lambda url, params=None, **k: _Answer(200, (
+            {"stellenangebotsBeschreibung": "Text"} if "jobdetails" in url else {"ergebnisliste": [item]})))
+        monkeypatch.setattr(scrapers.time, "sleep", lambda s: None)
+        assert [r["title"] for r in scrapers.scrape_arbeitsagentur()] == ["Werkstudent IT"]
 
     def test_the_switch(self, monkeypatch):
         monkeypatch.setenv("JOBHUNTER_BA_STUDENT", "off")
