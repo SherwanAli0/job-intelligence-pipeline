@@ -1960,6 +1960,16 @@ ARBEITSAGENTUR_NATIONWIDE_QUERIES = [
     "Internship Software", "Intern Machine Learning",
 ]
 
+# Germany-wide student jobs and internships (2026-12-28). The passes around Bonn are the
+# only ones with German wording, so "Werkstudent (w/m/d) KI" with home office in Hamburg
+# or a data internship in Coburg never appeared. angebotsart=34 is the agency's own class
+# for internships, trainee and student posts: in the week to 27 December it held 277 ads
+# for these words, 83 of them with a wanted title. An internship passes anywhere in
+# Germany; of the others, one that says no home office is kept in North Rhine-Westphalia.
+ARBEITSAGENTUR_STUDENT_QUERIES = [
+    "Werkstudent", "Data", "KI", "Informatik", "Software", "Python", "IT", "Digitalisierung", "Internship",
+]
+
 # Part-time pass (added 2026-09-03). arbeitszeit=tz is the API's own Teilzeit
 # filter, so this is a structured query rather than a keyword guess: every
 # hit is a part-time contract, and the tech keyword narrows it to IT work.
@@ -2226,6 +2236,10 @@ def scrape_arbeitsagentur() -> list[dict]:
                     title = (item.get("stellenangebotsTitel") or "").strip()
                     if not title or not _BA_RELEVANT_TITLE.search(title):
                         continue
+                    if (label == "student" and item.get("homeofficemoeglich") is False
+                            and not re.search(r"praktik|\bintern", title, re.IGNORECASE)
+                            and "Nordrhein-Westfalen" not in _ba_location(item)):
+                        continue
 
                     description = ""
                     apply_url = contact = salary = ""
@@ -2280,6 +2294,9 @@ def scrape_arbeitsagentur() -> list[dict]:
         collect(query, {"wo": _BA_ANCHOR, "umkreis": _BA_RADIUS_KM}, "radius")
     for query in ARBEITSAGENTUR_REMOTE_QUERIES:
         collect(query, {"arbeitszeit": "ho"}, "homeoffice")
+    if os.environ.get("JOBHUNTER_BA_STUDENT", "on").strip().lower() != "off":
+        for query in ARBEITSAGENTUR_STUDENT_QUERIES:
+            collect(query, {"angebotsart": 34}, "student")
     for query in ARBEITSAGENTUR_PARTTIME_QUERIES:
         collect(query, {"wo": _BA_ANCHOR, "umkreis": _BA_RADIUS_KM,
                         "arbeitszeit": "tz"}, "teilzeit")
