@@ -4549,7 +4549,8 @@ def _page_not_ad(j: dict) -> bool:
 # No ad text was read of these rows, and of the 34 entries listed from 18 to 27 December
 # 14 were news ("... Why Bobby Patel is Facing Ire"), lists of jobs, a program's page or
 # jobs in the United States. The title must name a job, and the title, the snippet or the
-# address must show that it is in Germany. JOBHUNTER_HAND_CHECK=off lists them all.
+# address must show that it is in Germany or remote without a country.
+# JOBHUNTER_HAND_CHECK=off lists them all.
 _RE_HAND_JOB = re.compile(
     r"werkstud|student|praktik|\bintern(?:ship)?s?\b|trainee|junior|hilfskraft|\bhiwi\b|aushilfe|mitarbeit|engineer"
     r"|analyst|scientist|developer|entwickl|programmier|informatiker|administrator|consultant|berater|manager"
@@ -4561,7 +4562,7 @@ _RE_HAND_ARTICLE = re.compile(
 _RE_HAND_GERMANY = re.compile(
     r"german|deutsch|\bgmbh\b|\bmbh\b|\be\.\s?v\.|werkstud|praktik|hilfskraft|studentische|mitarbeit|\ball genders?\b",
     re.IGNORECASE)
-_RE_HAND_ABROAD = re.compile(r"\bunited states\b|\bu\.?s\.?a\b|\bnyc\b|,\s?(?:CA|NY|TX|WA|MA|IL|FL|NJ|VA|GA|NC|CO|AZ)\b")
+_RE_HAND_ABROAD = re.compile(r"\b[Uu]nited [Ss]tates\b|\bu\.?s\.?a\b|\bnyc\b|,\s?(?:CA|NY|TX|WA|MA|IL|FL|NJ|VA|GA|NC|CO|AZ)\b")
 
 
 def _not_worth_a_look(j: dict) -> str:
@@ -4581,8 +4582,10 @@ def _not_worth_a_look(j: dict) -> str:
     if abroad and not german_town and not re.search(r"german|deutschland", title, re.IGNORECASE):
         return "its title names a place outside Germany"
     host = (urllib.parse.urlsplit(str(j.get("url") or "")).hostname or "").lower()
-    if (german_town or host.endswith(".de") or _RE_GENDER_MARKER.search(title)
-            or _RE_HAND_GERMANY.search(f"{title} {j.get('description') or ''}")):
+    said = f"{title} {j.get('description') or ''}"
+    if (german_town or host.endswith(".de") or _RE_GENDER_MARKER.search(title) or _RE_HAND_GERMANY.search(said)
+            # remote work without a country may be open to Germany
+            or (re.search(r"\bremote\b", said, re.IGNORECASE) and not _RE_HAND_ABROAD.search(said))):
         return ""
     return "nothing says that it is in Germany"
 

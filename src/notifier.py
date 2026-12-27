@@ -411,6 +411,8 @@ def _build_html(jobs: list[dict], warnings: list[str] | None = None,
         # Evidence table rides on tailor_html so the flag-off HTML is byte-identical.
         tailor_html += _evidence_html(j)
 
+        # An ad of the open index names the system it was found on as well (2026-12-28).
+        source = f"{j.get('source') or ''} ({j['_origin']})" if j.get("_origin") else j.get("source")
         url = str(j.get("url") or "")
         title_html = (
             f'<a href="{html.escape(url, quote=True)}" style="font-weight:600;color:#111827;'
@@ -430,7 +432,7 @@ def _build_html(jobs: list[dict], warnings: list[str] | None = None,
             <span style="background:{color};color:#fff;padding:3px 10px;border-radius:12px;font-size:13px;font-weight:600;">
               {j['score']} \u2014 {label}
             </span><br>
-            <span style="color:#9ca3af;font-size:11px;">{esc(j.get('source'))}</span>
+            <span style="color:#9ca3af;font-size:11px;">{esc(source)}</span>
           </td>
         </tr>"""
         if j.get("near_miss"):

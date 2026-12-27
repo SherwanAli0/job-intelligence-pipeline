@@ -248,6 +248,12 @@ def test_the_short_email_itself(monkeypatch):
     assert subject == f"No new job matches \u2014 {date.today().strftime('%d %b %Y')}"
 
 
+def test_an_ad_of_the_open_index_names_where_it_was_found():
+    row = {**_ad(), "score": 70, "source": "FreeHire", "_origin": "softgarden"}
+    assert ">FreeHire (softgarden)<" in notifier._build_html([row])
+    assert ">linkedin<" in notifier._build_html([{**_ad(), "score": 70}])
+
+
 # -- the list to check by hand ----------------------------------------------------------------------------------------------
 class TestWorthALookByHand:
     @pytest.mark.parametrize("title,url", [
@@ -257,6 +263,11 @@ class TestWorthALookByHand:
         ("Data Analyst Köln", "https://example.com/4"), ("Junior Data Analyst", "https://www.example.de/5")])
     def test_a_job_in_germany_is_listed(self, title, url):
         assert main._not_worth_a_look({"title": title, "url": url, "description": ""}) == ""
+
+    def test_a_remote_job_without_a_country_is_listed(self):
+        row = {"title": "Junior Machine Learning Engineer", "url": "https://www.example.com/x", "description": "Fully remote."}
+        assert main._not_worth_a_look(row) == ""
+        assert main._not_worth_a_look(dict(row, description="Remote, United States only."))
 
     @pytest.mark.parametrize("title", [
         "EU trade deal: What it could mean for students who want to work in Europe after engineering",

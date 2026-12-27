@@ -281,7 +281,9 @@ class TestWebRowsThroughTheFilterStep:
         out, audit = _run_filter(monkeypatch, SHORT_ROWS + GOOD_ROWS)
         assert _ids(out["new_jobs"]) == {"ba-detail", "career-page", "aggregator-ad"}
         listed = {j["id"]: j for j in out["by_hand"]}
-        assert set(listed) == {"jobleads-stuttgart", "jobleads-dus", "ejobs", "remote-gig"}
+        # since 28 December 2026 not the one on a Romanian job board, which names no place
+        assert set(listed) == {"jobleads-stuttgart", "jobleads-dus", "remote-gig"}
+        assert audit["ejobs"]["filter"] == "By-hand check"
         assert listed["jobleads-stuttgart"]["location"] == "Stuttgart"
         assert listed["jobleads-dus"]["location"] == "Düsseldorf"
         # The job in Switzerland stops at the place rules, with its reason.
