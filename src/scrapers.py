@@ -4196,7 +4196,13 @@ def scrape_workday_cxs() -> list[dict]:
         _WD_STATS.update(searches_skipped=0, details_skipped=0, details_refused=0)
         _WD_FACET_IGNORED.clear()
     _wd_answers_reset()
+    # What the reader of the nearby employers noted a moment ago stays (2026-12-28: it runs
+    # first now): the later text fetch asks none of the pages of one that refused it.
+    with _WD_STATS_LOCK:
+        nearby = {h for h in _WD_REFUSED_RUN if h.split(".")[0] in {t for t, *_ in WORKDAY_TENANTS}}
     _wd_run_reset()
+    with _WD_STATS_LOCK:
+        _WD_REFUSED_RUN.update(nearby)
     _WD_WARNINGS.clear()
     results = _parallel_collect(_wd_tenants_quick_first(),
                                 lambda e: _workday_cxs_tenant(e, plan["base"], "base"), "WD-CXS")
@@ -8815,10 +8821,13 @@ def scrape_all() -> list[dict]:
         scrape_amazon,             # Amazon Jobs API (Germany filter at API level)
         scrape_personio,           # German Mittelstand + AI startups (20 companies)
         scrape_smartrecruiters,    # Bosch, Continental, Visa, Roland Berger
+        # Before the reader below since 2026-12-28: after its 43 employers Workday refused
+        # these three at the first request on the mornings of 22, 23, 25, 26 and 27 December,
+        # and they are the nearest to Bonn.
+        scrape_workday,            # Debeka, CompuGroup Medical, Covestro
         scrape_workday_cxs,        # NVIDIA, Adobe, Salesforce, AstraZeneca, Pfizer, Sanofi, Intel, Philips, etc. (15 tenants)
         scrape_workday_cxs_fulltime,  # the same tenants, entry-level full-time searches (own time budget)
         scrape_adzuna,             # Aggregator - Mercedes, BMW, Allianz, DB, P&G, Unilever, etc. (needs ADZUNA_APP_ID/KEY)
-        scrape_workday,            # Legacy HTML scraper - kept for any URL it still works on
         # scrape_successfactors DISABLED 2026-08-16 - silent zero.
         # career4.successfactors.com/career?company=X&resultType=XML now returns
         # a ~3.5KB HTML error page with HTTP 200 for ALL SEVEN configured

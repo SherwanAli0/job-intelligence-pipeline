@@ -4545,6 +4545,48 @@ def _page_not_ad(j: dict) -> bool:
     return bool(j.get("_page_not_ad")) and _page_check_on()
 
 
+# What the web search must have said for a row to be worth a look by hand (2026-12-28).
+# No ad text was read of these rows, and of the 34 entries listed from 18 to 27 December
+# 14 were news ("... Why Bobby Patel is Facing Ire"), lists of jobs, a program's page or
+# jobs in the United States. The title must name a job, and the title, the snippet or the
+# address must show that it is in Germany. JOBHUNTER_HAND_CHECK=off lists them all.
+_RE_HAND_JOB = re.compile(
+    r"werkstud|student|praktik|\bintern(?:ship)?s?\b|trainee|junior|hilfskraft|\bhiwi\b|aushilfe|mitarbeit|engineer"
+    r"|analyst|scientist|developer|entwickl|programmier|informatiker|administrator|consultant|berater|manager"
+    r"|spe[cz]ialist|researcher|referent|controller|architect|architekt|koordinator|coordinator|support",
+    re.IGNORECASE)
+_RE_HAND_ARTICLE = re.compile(
+    r"\bgithub\b|\bapi\b|\?|\b(?:what|why|how|warum|wieso|lohnt)\b|(?<![.\w])jobs\s+(?:worldwide|weltweit|[—–]\s)",
+    re.IGNORECASE)
+_RE_HAND_GERMANY = re.compile(
+    r"german|deutsch|\bgmbh\b|\bmbh\b|\be\.\s?v\.|werkstud|praktik|hilfskraft|studentische|mitarbeit|\ball genders?\b",
+    re.IGNORECASE)
+_RE_HAND_ABROAD = re.compile(r"\bunited states\b|\bu\.?s\.?a\b|\bnyc\b|,\s?(?:CA|NY|TX|WA|MA|IL|FL|NJ|VA|GA|NC|CO|AZ)\b")
+
+
+def _not_worth_a_look(j: dict) -> str:
+    """Why a web-search row without its ad text is not listed by hand; "" when it is."""
+    if os.environ.get("JOBHUNTER_HAND_CHECK", "on").strip().lower() == "off":
+        return ""
+    import urllib.parse
+    from filters import FOREIGN_CITIES, FOREIGN_COUNTRIES
+    title = str(j.get("title") or "")
+    if _RE_HAND_ARTICLE.search(title) or not _RE_HAND_JOB.search(title):
+        return "its title names no job"
+    _, towns = _place_lists()
+    words = f" {' '.join(re.findall(r'[a-z]+', _fold_place(title)))} "
+    german_town = any(f" {t} " in words for t in towns if len(t) > 3)
+    abroad = (_RE_HAND_ABROAD.search(title)
+              or any(f" {_fold_place(c)} " in words for c in tuple(FOREIGN_COUNTRIES) + tuple(FOREIGN_CITIES) if len(c) > 3))
+    if abroad and not german_town and not re.search(r"german|deutschland", title, re.IGNORECASE):
+        return "its title names a place outside Germany"
+    host = (urllib.parse.urlsplit(str(j.get("url") or "")).hostname or "").lower()
+    if (german_town or host.endswith(".de") or _RE_GENDER_MARKER.search(title)
+            or _RE_HAND_GERMANY.search(f"{title} {j.get('description') or ''}")):
+        return ""
+    return "nothing says that it is in Germany"
+
+
 def _web_rows_by_hand(jobs: list[dict], by_hand: list[dict]) -> tuple[list[dict], list[dict]]:
     """Move the web-search rows with too little text to judge from `jobs` to
     the end of `by_hand`, and since 2026-12-11 every web-search or Brave row
@@ -4568,7 +4610,16 @@ def _web_rows_by_hand(jobs: list[dict], by_hand: list[dict]) -> tuple[list[dict]
         for j in short[:5]:
             print(f"  - {j.get('title', '')[:90]} ({len((j.get('description') or '').strip())} characters)")
     moved = {id(j) for j in not_ad + short}
-    return [j for j in jobs if id(j) not in moved], list(by_hand) + [j for j in jobs if id(j) in moved]
+    listed = []
+    for j in not_ad + short:
+        why = _not_worth_a_look(j)
+        if why:
+            print(f"  - not listed, {why}: {j.get('title', '')[:90]}")
+            _RUN_AUDIT.append(_audit_row(j, "filter", filter="By-hand check", why=why))
+        else:
+            listed.append(id(j))
+    return ([j for j in jobs if id(j) not in moved],
+            list(by_hand) + [j for j in jobs if id(j) in listed])
 
 
 def _job_form(j: dict) -> str:
