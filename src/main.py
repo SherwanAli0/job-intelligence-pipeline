@@ -138,6 +138,7 @@ _SOURCE_PRIORITY: dict[str, int] = {
     # Tier 3 - HN, search
     "HN-Hiring":        40,
     "WorkingStudentJobs": 30,
+    "EntryJobsDACH":    29,             # a link to the employer's page, no text (2026-12-28)
     "Adzuna":           38,
     "BraveSearch":      20,
     "DuckDuckGoSearch": 18,
@@ -2375,6 +2376,18 @@ def _fill_missing_bodies(jobs: list[dict]) -> list[str]:
     return _fill_missing_bodies_inner(jobs)
 
 
+def _texts_elsewhere(rows: list[dict]) -> None:
+    """The texts of other copies of these ads (2026-12-28, text_lookup.py): what it finds
+    needs no page, and LinkedIn answers few."""
+    try:
+        import text_lookup
+        found = sum(1 for j in rows if _without_ad_text(j) and text_lookup.fill(j))
+        if found:
+            print(f"[Body fetch] {found} texts from another copy of the ad")
+    except Exception as e:
+        print(f"[Body fetch] other copies could not be looked for ({type(e).__name__})")
+
+
 def _fill_missing_bodies_inner(jobs: list[dict]) -> list[str]:
     """Fetch the full ad for candidates whose body is too short for the
     language test to judge. Under the English-only rule a stub body is a
@@ -2424,6 +2437,7 @@ def _fill_missing_bodies_inner(jobs: list[dict]) -> list[str]:
         print("[Body fetch] nothing to fetch \u2014 every candidate already has a body")
         return []
     before = {id(j): (j.get("description") or "") for j in need + form}
+    _texts_elsewhere([j for j in need + form if "linkedin.com" in (j.get("url") or "")])
 
     def without_text(rows):
         """The rows no text has come for; the others are marked as having theirs."""
@@ -2445,6 +2459,10 @@ def _fill_missing_bodies_inner(jobs: list[dict]) -> list[str]:
     if form:
         _ask_form_pages(form, min(_FORM_PAGES_MAX, cap - len(need)), need, unresolved)
         unresolved += without_text(form)
+    if unresolved:
+        # What no page gave: another copy of the ad (2026-12-28, text_lookup.py).
+        _texts_elsewhere(unresolved)
+        unresolved = without_text(unresolved)
     got = len(need) + len(form) - len(unresolved)
     unresolved += over
     for j in unresolved:
@@ -4087,7 +4105,7 @@ _TECH_TERMS_LOWER = re.compile(
     # data platform / BI
     r"|pipeline|airflow|dbt\b|spark|databricks|snowflake|tableau|power ?bi|looker"
     r"|dashboard|business intelligence|reporting|datenbank|database|data ?warehouse"
-    r"|power platform|microsoft 365|sharepoint|salesforce|erp\b|platform|plattform|\bsystem"
+    r"|power platform|microsoft 365|sharepoint|salesforce|erp\b|platform|plattform|\bsystem(?!gastro)"
     # LLM / GenAI
     r"|llm|large language|genai|generative|prompt|rag\b|chatbot|conversational"
     r"|hugging ?face|pytorch|tensorflow|scikit|xgboost|pandas|numpy|jupyter",
@@ -4111,7 +4129,23 @@ def _is_tech_relevant(j: dict) -> bool:
 # 506 of the 896 ads of its week to 27 December that passed every filter. So a row that
 # only it or the student board holds must name tech work in its title, be marked as a
 # tech job there, or name one of these tools or methods in its text.
-_OPEN_INDEX_SOURCES = frozenset({"FreeHire", "WorkingStudentJobs"})
+_OPEN_INDEX_SOURCES = frozenset({"FreeHire", "WorkingStudentJobs", "EntryJobsDACH"})
+
+
+def _whole_lists() -> frozenset:
+    """The sources that hand over whole lists of student and beginner ads, whatever the
+    work: the ones above, and since they are read that way Indeed, the Bundesagentur and Adzuna."""
+    try:
+        import ba_lists
+        import indeed_lists
+        import scrapers as _scrapers
+        return (_OPEN_INDEX_SOURCES | ({"indeed"} if indeed_lists.switched_on() else set())
+                | ({"Arbeitsagentur"} if ba_lists.switched_on() else set())
+                | ({"Adzuna"} if _scrapers.adzuna_lists_on() else set()))
+    except Exception:
+        return _OPEN_INDEX_SOURCES
+
+
 _RE_DATA_TOOLS = re.compile(
     r"\bpython\b|\bsql\b|machine[\s-]+learning|maschinelle\w*\s+lernen|data\s+science|power\s?bi\b|\btableau\b",
     re.IGNORECASE,
@@ -4121,7 +4155,7 @@ _RE_INDEX_TITLE = re.compile(r"\bweb\w*|digital|\bsap\b|\bcrm\b|\berp\b|robot|cy
 
 
 def _index_row_is_tech(j: dict) -> bool:
-    if not set(j.get("_seen_on") or [j.get("source")]) <= _OPEN_INDEX_SOURCES:
+    if not set(j.get("_seen_on") or [j.get("source")]) <= _whole_lists():
         return True
     return bool(j.get("_tech") or _title_names_tech(j) or _RE_INDEX_TITLE.search(j.get("title") or "")
                 or _RE_DATA_TOOLS.search(j.get("description") or ""))
@@ -5324,6 +5358,14 @@ def _fresh_by_date(j: dict) -> bool:
 # which tells new postings by their id: neither has such a backlog.
 _NEW_ON_BOARD_CAP = 60
 _NEW_ON_BOARD_WAIT = 600        # ten runs' worth; the three feeds of 14 November held 642 ads
+# The lists of Indeed and the Bundesagentur (2026-12-28, indeed_lists.py, ba_lists.py) are
+# asked for a stretch of time: a week the first time, after that only the newer hours. So the
+# backlog of their first reading cannot
+# wait for a later run, and it has a limit of its own. Measured on that day: 983 ads of the
+# week with tech work were past the age rule, and of the first 200 in the order below 16
+# reached the model, of all 983 25.
+_TIMED_LISTS = ("board|indeed|", "board|arbeitsagentur|")
+_TIMED_FIRST_CAP = 400
 
 
 def _board_standing(j: dict) -> str:
@@ -5395,6 +5437,19 @@ def _mark_new_on_read_boards(jobs: list[dict], skip_ids=()) -> tuple[int, int]:
             new.append(j)
         elif standing == "first":
             first.append(j)
+    def timed(j: dict) -> bool:
+        return str(j.get("_board") or "").startswith(_TIMED_LISTS)
+
+    once = sorted((j for j in first if timed(j)), key=lambda j: _board_queue(j, True))
+    for n, j in enumerate(once):
+        if n < _TIMED_FIRST_CAP:
+            j["_new_on_board"] = j["_first_read"] = True
+        else:
+            j["_new_on_board_past"] = True          # the printed date decides
+    if once:
+        first = [j for j in first if not timed(j)]
+        print(f"[Freshness] {min(len(once), _TIMED_FIRST_CAP)} ads of the past week kept from the complete lists of "
+              f"Indeed and the Bundesagentur, read for the first time ({len(once)} were older than the rule allows)")
     # Who gets the run's limit first: the ads most likely to be wanted
     # (_board_queue), so a large backlog does not use it up on ads the later
     # checks drop anyway (a new board of 600 ads would otherwise take five days
@@ -5582,6 +5637,16 @@ def _linkedin_lane_stats() -> dict:
     try:
         import scrapers as _scrapers
         return dict(_scrapers.LINKEDIN_REPORT)
+    except Exception:
+        return {}
+
+
+def _lists_stats(module: str) -> dict:
+    """What the complete lists read by indeed_lists or ba_lists gave in this run (run stats);
+    empty when they did not run."""
+    try:
+        import importlib
+        return dict(importlib.import_module(module).REPORT)
     except Exception:
         return {}
 
@@ -6117,7 +6182,10 @@ def node_scrape(state: dict) -> dict:
     _note_lane_misses(bool(state.get("dry_run")))
 
     from collections import Counter as _Counter
-    src_counts = dict(_Counter(j.get("source", "?") for j in all_jobs))
+    src_counts = _Counter(j.get("source", "?") for j in all_jobs)
+    # The ads a board still lists whose pages an earlier run has read (2026-12-28).
+    src_counts.update({source: len(pages) for source, pages in _scrapers.PAGES_BEFORE.items()})
+    src_counts = dict(src_counts)
     global _SKIPPED_SOURCES
     skipped = dict(_cadence.SKIPPED)
     _SKIPPED_SOURCES = frozenset(skipped)       # the checks below leave these out
@@ -6135,6 +6203,9 @@ def node_scrape(state: dict) -> dict:
     # python-jobspy >= 1.2.0 reports a blocked board instead of raising.
     try:
         health_warnings.extend(_scrapers.jobspy_lane_warnings())
+        import ba_lists as _ba
+        import indeed_lists as _indeed
+        health_warnings.extend(_indeed.warnings() + _ba.warnings())
     except Exception:
         pass
     # A LinkedIn search that has gone unread for longer than the freshness
@@ -6174,11 +6245,22 @@ def node_scrape(state: dict) -> dict:
         run_notes.append("Second run of the day: the job boards were asked only for postings "
                          f"of the last {_cfg.max_posting_age_hours()} hours.")
     try:
-        lane_note = _scrapers.linkedin_lane_note()
-        if lane_note:
-            run_notes.append(lane_note)
+        import ba_lists as _ba
+        import indeed_lists as _indeed
+        run_notes.extend(n for n in (_scrapers.linkedin_lane_note(), _indeed.note(), _ba.note()) if n)
     except Exception:
         pass
+    try:
+        # Once a week the pipeline is held against a list made by others (2026-12-28).
+        import coverage_check as _coverage
+        _coverage.REPORT.clear()
+        if _coverage.due(not _cfg.source_window_narrowed()):
+            _coverage.check(all_jobs, lambda title: _text_rank(title) <= 1 and not _senior_by_title({"title": title})
+                            and _is_eligible_form({"title": title, "source": ""}))
+            if _coverage.note():
+                run_notes.append(_coverage.note())
+    except Exception as e:
+        print(f"[Coverage] the weekly check could not be made ({type(e).__name__})")
     for n in run_notes:
         print(f"NOTE: {n}")
     for w in health_warnings:
@@ -6700,7 +6782,7 @@ def node_filter(state: dict) -> dict:
     # by hand, which has no count left (2026-12-09, follow-up).
     retrying |= {j["id"] for j in new_jobs if j.get("_body_kept")}
     new_jobs = _apply_filter(new_jobs, _index_row_is_tech,
-                             "Open-index filter (tech work in the title, the index's mark or the text)")
+                             "Whole-list filter (tech work in the title, the index's mark or the text)")
     # An ad that is new on a board read before is new, whatever date it prints.
     _, over_the_limit = _mark_new_on_read_boards(new_jobs, retrying)
     new_jobs = _apply_filter(new_jobs, lambda j: j["id"] in retrying or _fresh_or_noted(j),
@@ -7191,6 +7273,13 @@ def node_persist(state: dict) -> dict:
         # one (_dedup_cross_source): read is read, under whichever link.
         seen.update({i: today for j in all_jobs if j["id"] not in retry
                      for i in (j.get("_merged_ids") or [])})
+        # ...and the pages these ads were read from, with those an earlier run had read and
+        # the boards still list (2026-12-28, scrapers.PAGES_BEFORE).
+        import scrapers as _pages
+        read_now = {i for j in all_jobs if j["id"] not in retry for i in [j["id"], *(j.get("_merged_ids") or [])]}
+        seen.update({page: today for i, page in _pages.PAGE_OF_ROW.items() if i in read_now})
+        for pages in (*_pages.PAGES_BEFORE.values(), *_pages.PAGES_EMPTY.values()):
+            seen.update(dict.fromkeys(pages, today))
         save_seen(seen)
         # Remember what was actually EMAILED by company+title, so the same
         # posting can never return under a fresh tracking URL or via another
@@ -7260,6 +7349,9 @@ def node_persist(state: dict) -> dict:
             # What the LinkedIn lane read: searches done and cut short,
             # requests, refusals, and the size of every full list.
             "linkedin_lane": _linkedin_lane_stats(),
+            # The complete lists of Indeed and the Bundesagentur (2026-12-28).
+            "indeed_lists": _lists_stats("indeed_lists"), "ba_lists": _lists_stats("ba_lists"),
+            "coverage": _lists_stats("coverage_check"),           # the weekly check from outside
             # Web search through the Claude API, and the sources this run left
             # out on purpose: skipped, not zero (2026-12-04).
             "web_search": web,
@@ -7347,7 +7439,7 @@ def read_linkedin_only(dry_run: bool = False) -> dict:
     _scrapers.LINKEDIN_REPORT.clear()
     # The keyword searches ask for the time since LinkedIn was last read, like
     # the second email run of the day, not for a whole day or an internship week.
-    since = _sweep.hours_unread("linkedin|nrw|werkstudent")
+    since = _sweep.hours_unread(_scrapers.linkedin_first_list())
     _cfg.set_source_window_hours(math.ceil(since) + _sweep.SLACK_HOURS if since else None)
     _offer_waiting_texts(seen, waiting)
     found = _scrapers.scrape_linkedin(with_inbox=False)

@@ -1,6 +1,6 @@
 """
 open_index.py - two open job APIs that cover what no list of employers can
-(27 December 2026).
+(27 December 2026), and an open list of entry jobs (28 December).
 
 freehire.me (source "FreeHire") collects the job pages of employers on 187
 recruiting systems (softgarden, Personio, SuccessFactors, rexx, Workday,
@@ -26,7 +26,15 @@ about ten requests. Both sites ask programs to name themselves: these requests
 do, with a name that says nothing about the owner. A refusal (403, 429 or 451)
 ends the source for the run after one wait.
 
-JOBHUNTER_OPEN_INDEX=off and JOBHUNTER_STUDENT_BOARD=off switch them off.
+github.com/heynish/werkstudent-praktikum-jobs (source "EntryJobsDACH") is a file of the
+student, internship, graduate and junior jobs that 240 employers in Germany, Austria and
+Switzerland list on their own recruiting systems, renewed every morning and free to use
+("Frei nutzbar"). One request reads it. Most of it comes through other sources already: of
+66 fitting ads of two weeks 61 did. So it closes gaps, and coverage.py measures once a week
+with it how much of it the pipeline had found by itself.
+
+JOBHUNTER_OPEN_INDEX=off, JOBHUNTER_STUDENT_BOARD=off and JOBHUNTER_ENTRY_LIST=off switch
+them off.
 """
 from __future__ import annotations
 
@@ -41,10 +49,11 @@ import filters
 import scrapers
 import sweep
 
-INDEX, BOARD = "FreeHire", "WorkingStudentJobs"
+INDEX, BOARD, ENTRY = "FreeHire", "WorkingStudentJobs", "EntryJobsDACH"
 INDEX_API = "https://freehire.me/api/v1/agent/jobs/search"
 INDEX_PAGE = "https://freehire.me/jobs/"
 BOARD_API = "https://www.workingstudentjobs.de/api/v1/jobs"
+ENTRY_FILE = "https://raw.githubusercontent.com/heynish/werkstudent-praktikum-jobs/main/jobs.json"
 CLIENT = "personal-job-digest"
 HEADERS = {"User-Agent": f"{CLIENT}/1.0", "Accept": "application/json"}
 
@@ -396,4 +405,44 @@ def read_student_board() -> list[dict]:
     REPORT[BOARD] = {"rows": len(rows), "requests": requests, "read_to_the_end": done}
     print(f"  [{BOARD}] {len(rows)} student jobs and internships for which English is enough, in {requests} requests"
           + ("" if done else f" (cut short: {status})"))
+    return rows
+
+
+# -- The open list of entry jobs ------------------------------------------------------------
+_ENTRY_DAYS = 21             # older ones have been in the file for weeks
+
+
+def entry_row(x: dict, now: datetime) -> dict | None:
+    """A job row from one role of the list; None outside Germany, for an old one, and for
+    the ones it has from Adzuna, which the pipeline reads itself."""
+    title, link = " ".join(str(x.get("title") or "").split()), str(x.get("raw_url") or "")
+    place = " ".join(str(x.get("location") or "").split())
+    posted = _when(x.get("posted"))
+    if (not title or not link.startswith("http") or x.get("source") == "adzuna"
+            or not re.search(r"germany|deutschland", place, re.IGNORECASE)
+            or (posted is not None and now - posted > timedelta(days=_ENTRY_DAYS))):
+        return None
+    row = scrapers.job(title=title, company=str(x.get("company") or ""), location=place, url=link, source=ENTRY,
+                       posted_at=str(x.get("posted") or ""))
+    row["_stub"] = True                              # its text stands on the employer's page
+    return row
+
+
+def read_entry_list() -> list[dict]:
+    """The roles in Germany that the list holds."""
+    REPORT.pop(ENTRY, None)
+    if _switched_off("JOBHUNTER_ENTRY_LIST"):
+        print(f"  [{ENTRY}] switched off (JOBHUNTER_ENTRY_LIST)")
+        return []
+    now = sweep.run_start()
+    data, status = _ask(ENTRY_FILE, None, time.monotonic() + 90)
+    roles = data.get("roles") if data else None
+    if not isinstance(roles, list):
+        print(f"  [{ENTRY}] could not be read ({status})")
+        return []
+    rows, readable = _rows([r for r in roles if isinstance(r, dict)], lambda x: entry_row(x, now), ENTRY)
+    if rows and readable:
+        scrapers._board_read("scrape_entry_list", ENTRY, "all", rows)
+    REPORT[ENTRY] = {"rows": len(rows), "roles": len(roles)}
+    print(f"  [{ENTRY}] {len(rows)} jobs in Germany of the last {_ENTRY_DAYS} days among {len(roles)} in the list")
     return rows

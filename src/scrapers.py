@@ -563,6 +563,93 @@ def _boards_done(scraper: str) -> None:
         sweep.record(key, True, 24, "read", **numbers)
 
 
+# -- Ad pages an earlier run has read (2026-12-28) --------------------------------
+# Some boards give a list of links, and each ad is a page of its own. Their readers opened
+# the first 60 to 150 links of the list in every run, the same ones again and again. In 28 to
+# 30 of 30 runs Fraunhofer stood at its 120 and EY, Vodafone and Lufthansa at their 60, while
+# they listed 235, 126, 169 and 71. Some lists move, so that each ad comes by once
+# (Fraunhofer's others had all been seen on earlier days). Others do not: of the next 300 ads
+# of EY, Vodafone, Deloitte and Zurich 154 had never been seen, and nothing said so.
+# Now a page that a delivered run has read is not opened again as long as it is listed, and
+# the limit is for new pages. What does not fit follows in the next run.
+#
+# A page counts as read once its ad is marked as seen: main.node_persist writes it to
+# seen_jobs beside the ad's id, so an ad that waits for its text or a score is opened again.
+# A page that holds no ad (an expired one: 71 of the first 150 at Absolventa) is asked once
+# more, behind the new ones, and then left alone. A site none of whose new pages gives an ad
+# has changed or refuses: nothing is noted, and it counts as silent for the dead-source alarm.
+# JOBHUNTER_PAGE_MEMORY=off opens the first ones of the list in every run, as before.
+PAGES_BEFORE: dict[str, set] = {}      # source -> pages listed now that an earlier run read
+PAGES_EMPTY: dict[str, set] = {}       # source -> marks of the pages that held no ad in this run
+PAGE_OF_ROW: dict[str, str] = {}       # id of a row made in this run -> its page
+_PAGES_BROKEN = 5                      # so many new pages without one ad: the site has changed
+
+
+def _page_id(url: str, kind: str = "page") -> str:
+    return f"{kind}-" + hashlib.md5((url or "").encode()).hexdigest()
+
+
+def _page_memory_on() -> bool:
+    return os.environ.get("JOBHUNTER_PAGE_MEMORY", "on").strip().lower() != "off"
+
+
+def _pages_to_read(source: str, urls: list[str], cap: int) -> list[str]:
+    """The pages of `urls` to open in this run, in their order: those no earlier run has
+    read, at most `cap`. One that held no ad last time comes after the others."""
+    if not _page_memory_on():
+        return urls[:cap]
+    before = {_page_id(u) for u in urls} & set(KNOWN_JOB_IDS)
+    if before:
+        PAGES_BEFORE.setdefault(source, set()).update(before)
+    new = sorted((u for u in urls if _page_id(u) not in before), key=lambda u: _page_id(u, "void") in KNOWN_JOB_IDS)
+    if len(new) > cap:
+        print(f"  [{source}] {len(new)} pages not read before: {cap} now, the others in the next runs")
+    return new[:cap]
+
+
+def _read_pages(source: str, urls: list[str], fetch_one, workers: int | None = None) -> list[dict]:
+    """The rows of these pages, each remembered with its page, and the pages without one."""
+    empty: list[str] = []
+
+    def one(url: str) -> list[dict]:
+        rows = fetch_one(url)
+        for row in rows:
+            PAGE_OF_ROW[row["id"]] = _page_id(url)
+        if not rows:
+            empty.append(url)
+        return rows
+
+    out = _parallel_collect(urls, one, source, **({"workers": workers} if workers else {}))
+    if not _page_memory_on():
+        return out
+    again = {u for u in empty if _page_id(u, "void") in KNOWN_JOB_IDS}      # empty for the second time
+    if out:
+        PAGES_EMPTY.setdefault(source, set()).update(
+            _page_id(u) if u in again else _page_id(u, "void") for u in empty)
+    elif len(empty) - len(again) >= _PAGES_BROKEN:
+        PAGES_BEFORE.pop(source, None)
+    return out
+
+
+# -- One test of titles for every reader (2026-12-28) -------------------------------
+# Several readers decided by short word lists of their own which ads are worth a look. Those
+# lists knew "data" and "software" but not "IT", "Digitalisierung", "SAP", "Cyber" or
+# "Engineer": Arbeitnow's dropped 35 of 46 student, internship and beginner titles that name
+# tech work, XING's 144 of 393 in two days, Stellenwerk's 15 of 73. Now a title that main's
+# own test ranks as one of those (main._text_rank 0 or 1) is taken too; the words of each
+# reader still count. JOBHUNTER_TITLE_TEST=off: those words alone.
+def _wanted_title(title: str) -> bool:
+    if TEXT_RANK is None or os.environ.get("JOBHUNTER_TITLE_TEST", "on").strip().lower() == "off":
+        return False
+    return _li_rank(title) <= 1
+
+
+def _slug_words(url: str) -> str:
+    """The last part of an address as words: '.../werkstudent-it-support-123.html'."""
+    last = urllib.parse.unquote((url or "").rstrip("/").rsplit("/", 1)[-1])
+    return " ".join(re.sub(r"\.html?$", "", last).replace("-", " ").replace("_", " ").split())
+
+
 # -- helpers --------------------------------------------------------------------
 
 def make_id(url: str, title: str, company: str) -> str:
@@ -1449,7 +1536,14 @@ def _jobspy_lane(site: str, queries: list[str], results: list[dict],
 
 
 def scrape_indeed() -> list[dict]:
-    """python-jobspy for Indeed alone. LinkedIn is read by scrape_linkedin."""
+    """Indeed, read as complete lists since 2026-12-28 (indeed_lists.py), or with
+    JOBHUNTER_INDEED_LISTS=off by the 84 keyword searches. LinkedIn is read by
+    scrape_linkedin."""
+    import indeed_lists
+    if indeed_lists.switched_on():
+        _JOBSPY_LANE_REPORT.clear()
+        return indeed_lists.read()
+    indeed_lists.REPORT.clear()
     return scrape_jobspy(sites=("indeed",))
 
 
@@ -1543,7 +1637,8 @@ def scrape_arbeitnow() -> list[dict]:
 
                 title_lower = title.lower()
                 tags_str = " ".join(item.get("tags", [])).lower()
-                if not any(kw in title_lower or kw in tags_str for kw in _ARBEITNOW_KEYWORDS):
+                if (not any(kw in title_lower or kw in tags_str for kw in _ARBEITNOW_KEYWORDS)
+                        and not _wanted_title(title)):
                     continue
 
                 seen_slugs.add(slug)
@@ -2199,6 +2294,7 @@ def scrape_arbeitsagentur() -> list[dict]:
     """
     results: list[dict] = []
     seen_refs: set[str] = set()
+    listed: dict[str, dict] = {}                    # reference -> its row from the complete lists
     enriched = 0
 
     def collect(query: str, params: dict, label: str) -> None:
@@ -2222,6 +2318,8 @@ def scrape_arbeitsagentur() -> list[dict]:
                     return
                 for item in items:
                     ref = str(item.get("referenznummer") or "")
+                    if label == "teilzeit" and ref in listed:
+                        listed[ref]["_part_time"] = True
                     if not ref or ref in seen_refs:
                         continue
                     seen_refs.add(ref)
@@ -2289,16 +2387,25 @@ def scrape_arbeitsagentur() -> list[dict]:
                 print(f"  [Arbeitsagentur] '{query}' ({label}) page {page} failed: {e}")
                 return
 
-    for query in ARBEITSAGENTUR_NATIONWIDE_QUERIES:
+    import ba_lists
+    whole = ba_lists.switched_on()
+    ba_lists.REPORT.clear()
+    if whole:
+        # Every student, internship and beginner ad, as complete lists (2026-12-28): the
+        # searches for them below are parts of these.
+        results += ba_lists.read()
+        listed.update((r["url"].rsplit("/", 1)[-1], r) for r in results)
+        seen_refs.update(listed)
+    for query in () if whole else ARBEITSAGENTUR_NATIONWIDE_QUERIES:
         collect(query, {}, "nationwide")            # Germany-wide, English phrasing
-    for query in ARBEITSAGENTUR_QUERIES:
+    for query in () if whole else ARBEITSAGENTUR_QUERIES:
         collect(query, {"wo": _BA_ANCHOR, "umkreis": _BA_RADIUS_KM}, "radius")
-    for query in ARBEITSAGENTUR_REMOTE_QUERIES:
+    for query in () if whole else ARBEITSAGENTUR_REMOTE_QUERIES:
         collect(query, {"arbeitszeit": "ho"}, "homeoffice")
     for query in ARBEITSAGENTUR_PARTTIME_QUERIES:
         collect(query, {"wo": _BA_ANCHOR, "umkreis": _BA_RADIUS_KM,
                         "arbeitszeit": "tz"}, "teilzeit")
-    if os.environ.get("JOBHUNTER_BA_STUDENT", "on").strip().lower() != "off":
+    if not whole and os.environ.get("JOBHUNTER_BA_STUDENT", "on").strip().lower() != "off":
         for query in ARBEITSAGENTUR_STUDENT_QUERIES:       # after the pass that marks part-time work
             collect(query, {"angebotsart": 34}, "student")
     for query in ARBEITSAGENTUR_FULLTIME_QUERIES:
@@ -2828,6 +2935,12 @@ def scrape_student_board() -> list[dict]:
     """Student jobs and internships for which English is enough (workingstudentjobs.de)."""
     import open_index
     return open_index.read_student_board()
+
+
+def scrape_entry_list() -> list[dict]:
+    """The open list of student, internship and junior jobs of 240 employers (2026-12-28)."""
+    import open_index
+    return open_index.read_entry_list()
 
 
 # -- 11. Web search (DuckDuckGo - finds jobs on ANY company website) -----------
@@ -4428,6 +4541,28 @@ _ADZUNA_QUERIES = (
 )
 
 
+# Lists instead of the 20 searches above (2026-12-28). A search gave its newest 50 ads and
+# no more, and an ad that matched none of the word pairs was never seen: of the 197 student,
+# internship and beginner ads in tech that Adzuna held for some days, 76 had been met before
+# and 37 came through no other source either. Now it is asked for every ad with the form in
+# its title and a word of tech work in its text, newest first, back to the last read. The
+# lists take turns page by page, and a run sends at most _ADZUNA_CALLS requests: the free
+# plan's month holds 1,000. JOBHUNTER_ADZUNA_LISTS=off: the searches above.
+_ADZUNA_TECH = ("data daten python sql ki ai software it informatik digital digitalisierung analytics "
+                "automatisierung cloud")
+_ADZUNA_LISTS = {
+    **{word: {"title_only": word, "what_or": _ADZUNA_TECH}
+       for word in ("werkstudent", "praktikum", "praktikant", "junior", "trainee", "internship")},
+    "working student": {"what_phrase": "working student"},
+    "hilfskraft": {"title_only": "hilfskraft", "what_or": "studentische wissenschaftliche"},
+}
+_ADZUNA_CALLS = 30
+
+
+def adzuna_lists_on() -> bool:
+    return os.environ.get("JOBHUNTER_ADZUNA_LISTS", "on").strip().lower() != "off"
+
+
 def scrape_adzuna() -> list[dict]:
     """
     Pull aggregated job listings from Adzuna for Germany. Adzuna indexes
@@ -4445,23 +4580,25 @@ def scrape_adzuna() -> list[dict]:
 
     results: list[dict] = []
     seen_urls: set[str] = set()
+    stopped = [""]                                  # why nothing more is asked in this run
 
-    for query in _ADZUNA_QUERIES:
+    def ask(name: str, query: dict, days: int, page: int = 1) -> list | None:
+        """The postings of one page, newest first; None when it could not be read."""
         try:
             r = _guarded_get(
-                _ADZUNA_BASE.format(page=1),
+                _ADZUNA_BASE.format(page=page),
                 params={
                     "app_id":           app_id,
                     "app_key":          app_key,
                     "results_per_page": 50,
-                    "what":             query,
+                    **query,
                     "where":            "Deutschland",  # Germany
                     # Newest first with a short window (2026-10-04). The page
                     # used to be relevance-sorted over 14 days: nearly every
                     # query filled its 50 slots with ads the freshness filter
                     # then discarded, while fresh ads sat on page 2, unread.
                     "sort_by":          "date",
-                    "max_days_old":     max(3, _max_age_hours() // 24),
+                    "max_days_old":     days,
                     "content-type":     "application/json",
                 },
                 headers=HEADERS,
@@ -4470,46 +4607,82 @@ def scrape_adzuna() -> list[dict]:
             if r.status_code != 200:
                 # Free tier rate limit hit, or auth error
                 if r.status_code == 401:
-                    print(f"  [Adzuna] 401 unauthorized \u2014 check APP_ID/APP_KEY")
-                    return []
+                    print("  [Adzuna] 401 unauthorized \u2014 check APP_ID/APP_KEY")
+                    stopped[0] = "unauthorized"
                 if r.status_code == 429:
-                    print(f"  [Adzuna] 429 rate limit hit on '{query}', stopping early")
-                    break
-                continue
-
-            data = r.json()
-            for posting in data.get("results", []) or []:
-                url = posting.get("redirect_url", "") or posting.get("__CLASS__", "")
-                if not url or url in seen_urls:
-                    continue
-                seen_urls.add(url)
-
-                title = posting.get("title", "") or ""
-                # Adzuna strips HTML from descriptions for us
-                description = posting.get("description", "") or ""
-                company_obj = posting.get("company", {}) or {}
-                company = company_obj.get("display_name", "") or "Unknown"
-                location_obj = posting.get("location", {}) or {}
-                # Use the most specific location available
-                area = location_obj.get("area", []) or []
-                location = ", ".join(area[1:]) if len(area) > 1 else location_obj.get("display_name", "Germany")
-                posted = posting.get("created", "") or ""
-
-                results.append(job(
-                    title=title,
-                    company=company,
-                    location=location,
-                    url=url,
-                    source="Adzuna",
-                    description=description,
-                    posted_at=posted,
-                ))
-            time.sleep(0.5)  # be polite - free tier
+                    print(f"  [Adzuna] 429 rate limit hit on '{name}', stopping early")
+                    stopped[0] = "rate limit"
+                return None
+            return r.json().get("results") or []
         except Exception as e:
-            print(f"  [Adzuna] query '{query}' failed: {e}")
-            continue
+            print(f"  [Adzuna] query '{name}' failed: {e}")
+            return None
 
-    print(f"  [Adzuna] {len(results)} jobs across {len(_ADZUNA_QUERIES)} queries")
+    def take(postings: list) -> None:
+        for posting in postings:
+            url = posting.get("redirect_url", "") or posting.get("__CLASS__", "")
+            if not url or url in seen_urls:
+                continue
+            seen_urls.add(url)
+
+            title = posting.get("title", "") or ""
+            # Adzuna strips HTML from descriptions for us
+            description = posting.get("description", "") or ""
+            company_obj = posting.get("company", {}) or {}
+            company = company_obj.get("display_name", "") or "Unknown"
+            location_obj = posting.get("location", {}) or {}
+            # Use the most specific location available
+            area = location_obj.get("area", []) or []
+            location = ", ".join(area[1:]) if len(area) > 1 else location_obj.get("display_name", "Germany")
+            posted = posting.get("created", "") or ""
+
+            results.append(job(
+                title=title,
+                company=company,
+                location=location,
+                url=url,
+                source="Adzuna",
+                description=description,
+                posted_at=posted,
+            ))
+
+    if not adzuna_lists_on():
+        for query in _ADZUNA_QUERIES:
+            take(ask(query, {"what": query}, max(3, _max_age_hours() // 24)) or [])
+            if stopped[0] == "unauthorized":
+                return []
+            if stopped[0]:
+                break
+            time.sleep(0.5)  # be polite - free tier
+        print(f"  [Adzuna] {len(results)} jobs across {len(_ADZUNA_QUERIES)} queries")
+        return results
+
+    import sweep
+    calls, page, unread = 0, 0, dict(_ADZUNA_LISTS)
+    while unread and calls < _ADZUNA_CALLS and not stopped[0]:
+        page += 1
+        for name, query in list(unread.items()):
+            if calls >= _ADZUNA_CALLS or stopped[0]:
+                break
+            key = f"board|adzuna|{name}"
+            hours = sweep.window_hours(key, 72)     # since its last complete read, with slack
+            postings = ask(name, query, max(1, -(-hours // 24)), page)
+            calls += 1
+            time.sleep(2.5)                         # 25 requests a minute are allowed
+            if postings is None:
+                unread.pop(name)
+                sweep.record(key, False, hours, stopped[0] or "error")
+                continue
+            take(postings)
+            oldest = _li_time(postings[-1].get("created")) if postings else None
+            if len(postings) < 50 or (
+                    oldest is not None and (sweep.run_start() - oldest).total_seconds() > hours * 3600):
+                unread.pop(name)
+                sweep.record(key, True, hours, "end")
+    for name in unread:
+        sweep.record(f"board|adzuna|{name}", False, 72, stopped[0] or "calls")
+    print(f"  [Adzuna] {len(results)} jobs from {len(_ADZUNA_LISTS)} lists in {calls} requests"
+          + (f"; not read to the end: {', '.join(unread)}" if unread else ""))
     return results
 
 
@@ -4692,9 +4865,15 @@ def scrape_recruitee() -> list[dict]:
 # Public, no auth: https://www.germantechjobs.de/rss
 # Big German tech-jobs aggregator. Each <item> title is formatted as
 # "{role} @ {company} [{salary range}]". We split on " @ " to lift the
-# company out of the title. Feed is ~8 MB; we cap items processed.
+# company out of the title. Feed is ~14 MB.
+#
+# Until 28 December 2026 the first 300 items were read. The feed held 1,983 then, 387 of
+# them of one day, and behind the 300 stood 21 student and beginner ads of the last two
+# weeks that no run had seen. Now every item of the last _GTJ_DAYS is read. The text of an
+# ad seen before is not worked out again.
 
 _GERMANTECHJOBS_RSS = "https://www.germantechjobs.de/rss"
+_GTJ_DAYS = 14
 
 
 def _parse_gtj_title(raw: str) -> tuple[str, str]:
@@ -4727,22 +4906,31 @@ def scrape_germantechjobs() -> list[dict]:
         if r.status_code != 200:
             print(f"  [GermanTechJobs] HTTP {r.status_code}, skipping")
             return results
-        soup = BeautifulSoup(r.text, "xml")
-        items = soup.find_all("item")
-        # Cap at 300 items (most recent first) - keeps scrape time reasonable
-        for item in items[:300]:
-            raw_title = (item.find("title").text if item.find("title") else "").strip()
+        from datetime import datetime, timedelta, timezone
+        from email.utils import parsedate_to_datetime
+        from lxml import etree
+        since = datetime.now(timezone.utc) - timedelta(days=_GTJ_DAYS)
+        feed = etree.fromstring(r.content, etree.XMLParser(recover=True, huge_tree=True))
+        for item in feed.iter("item") if feed is not None else ():
+            raw_title = (item.findtext("title") or "").strip()
             title, company = _parse_gtj_title(raw_title)
             if not title:
                 continue
-            url = (item.find("link").text if item.find("link") else "").strip()
-            posted = (item.find("pubDate").text if item.find("pubDate") else "").strip()
-            desc_html = (item.find("description").text if item.find("description") else "")
+            url = (item.findtext("link") or "").strip()
+            posted = (item.findtext("pubDate") or "").strip()
+            try:
+                if parsedate_to_datetime(posted) < since:
+                    continue
+            except (TypeError, ValueError):
+                pass                                # no date: read it, as before
+            desc_html = item.findtext("description") or ""
             # Fall back to <content:encoded> for richer body if present
-            encoded = item.find("encoded")
-            if encoded and len(encoded.text) > len(desc_html):
-                desc_html = encoded.text
-            desc = BeautifulSoup(desc_html or "", "html.parser").get_text(separator="\n").strip()
+            encoded = item.findtext("{http://purl.org/rss/1.0/modules/content/}encoded") or ""
+            if len(encoded) > len(desc_html):
+                desc_html = encoded
+            if make_id(url, title, company or "GermanTechJobs") in KNOWN_JOB_IDS:
+                desc_html = ""
+            desc = BeautifulSoup(desc_html, "html.parser").get_text(separator="\n").strip()
             results.append(job(
                 title=title,
                 company=company or "GermanTechJobs",
@@ -4755,6 +4943,8 @@ def scrape_germantechjobs() -> list[dict]:
     except Exception as e:
         print(f"  [GermanTechJobs] failed: {e}")
         return results
+    if results:
+        _board_read("scrape_germantechjobs", "GermanTechJobs", "all", results)
     print(f"  [GermanTechJobs] {len(results)} jobs from RSS")
     return results
 
@@ -5276,7 +5466,7 @@ def _xing_fetch_description(url: str) -> str:
 
 def _xing_slug_wanted(url: str) -> bool:
     slug = url.rsplit("/", 1)[-1]
-    return bool(_XING_FORM_SLUG.search(slug) and _XING_TECH_SLUG.search(slug))
+    return bool(_XING_FORM_SLUG.search(slug) and _XING_TECH_SLUG.search(slug)) or _wanted_title(_slug_words(url))
 
 
 def _gunzip_text(content: bytes) -> str:
@@ -5524,8 +5714,8 @@ def scrape_eon() -> list[dict]:
         urls = [_html.unescape(u.strip()) for u in re.findall(r"<loc>([^<]+)</loc>", _utf8_text(r))]
         urls = [u for u in urls if "/job/" in u
                 and _EON_SLUG.search(urllib.parse.unquote(u).replace("-", " "))]
-        picked = urls[:_EON_CAP]
-        rows = _parallel_collect(picked, _eon_page, "E.ON", workers=4)
+        picked = _pages_to_read("E.ON", urls, _EON_CAP)
+        rows = _read_pages("E.ON", picked, _eon_page, workers=4)
         print(f"  [E.ON] {len(rows)} student/trainee roles from {len(picked)} of {len(urls)} in the sitemap")
         return rows
     except Exception as e:
@@ -5579,14 +5769,14 @@ def _absolventa_page(url: str) -> list[dict]:
         d = _parse_jsonld_jobposting(r.text)
         if not d:
             return []
-        title = (d.get("title") or "").strip()
+        title = _html.unescape(d.get("title") or "").strip()      # "Engineering &amp; Technology"
         if not title:
             return []
         desc = BeautifulSoup(d.get("description") or "", "html.parser").get_text(separator="\n")
         org = d.get("hiringOrganization") or {}
         return [job(
             title=title,
-            company=(org.get("name") or "Absolventa").strip(),
+            company=_html.unescape(org.get("name") or "Absolventa").strip(),
             location=_jsonld_location(d),
             url=url,
             source="Absolventa",
@@ -5607,15 +5797,14 @@ def scrape_absolventa() -> list[dict]:
         candidates = []
         for u in urls:
             slug = u.rsplit("/", 1)[-1]
-            if (_ABSOLVENTA_VOCAB.search(slug)
-                    and _ABSOLVENTA_STUDENT.search(slug)
+            if (((_ABSOLVENTA_VOCAB.search(slug) and _ABSOLVENTA_STUDENT.search(slug)) or _wanted_title(_slug_words(u)))
                     and not _ABSOLVENTA_EXCLUDE.search(slug)):
                 candidates.append(u)
         # NEWEST first: the sitemap lists old ids first, so a plain slice kept the
         # stale postings and the freshness filter then dropped every one of them.
         candidates.sort(key=_absolventa_id, reverse=True)
-        picked = candidates[:_ABSOLVENTA_CAP]
-        results = _parallel_collect(picked, _absolventa_page, "Absolventa")
+        picked = _pages_to_read("Absolventa", candidates, _ABSOLVENTA_CAP)
+        results = _read_pages("Absolventa", picked, _absolventa_page)
         print(f"  [Absolventa] {len(results)} jobs from {len(picked)} slug-matched pages "
               f"({len(candidates)} matched of {len(urls)} in sitemap)")
         return results
@@ -5678,13 +5867,11 @@ def scrape_getinit() -> list[dict]:
             return []
         # Pair each job loc with its lastmod so fresh postings are fetched first.
         entries = re.findall(r"<loc>(.*?)</loc>\s*(?:<lastmod>(.*?)</lastmod>)?", r.text)
-        jobs_urls = sorted(
-            (u for u, _lm in entries if "/jobsuche/p" in u),
-            key=lambda u: dict(entries).get(u) or "",
-            reverse=True,
-        )
-        picked = jobs_urls[:_GETINIT_CAP]
-        results = _parallel_collect(picked, _getinit_page, "GetInIT")
+        changed = dict(entries)
+        jobs_urls = sorted((u for u, _lm in entries if "/jobsuche/p" in u), key=lambda u: changed.get(u) or "",
+                           reverse=True)
+        picked = _pages_to_read("GetInIT", jobs_urls, _GETINIT_CAP)
+        results = _read_pages("GetInIT", picked, _getinit_page)
         print(f"  [GetInIT] {len(results)} jobs from {len(picked)} pages "
               f"({len(jobs_urls)} in sitemap)")
         return results
@@ -6143,7 +6330,7 @@ _LI_LIST_RESTART_CARDS = 50
 # Turns of a keyword search kept with its mark: what it found that no other
 # search or list found, for the run statistics (2026-12-04).
 _LI_TURNS_KEPT = 10
-_LI_DONE = ("end", "depth", "limit")
+_LI_DONE = ("end", "depth", "limit", "dry")
 _LI_REFUSED = (429, 403, 999)
 # Why a search was cut short, in words (run log and digest note).
 _LI_WHY = {"time": "the time for LinkedIn was up", "refused": "LinkedIn refused further requests",
@@ -6151,6 +6338,84 @@ _LI_WHY = {"time": "the time for LinkedIn was up", "refused": "LinkedIn refused 
            "not reached": "not reached",
            "newest": "only the newest results of a search could be read"}
 _li_clock = time.monotonic
+
+
+# -- Sixty ads an answer, and lists that hold them all (2026-12-28) ----------------------
+# The lane asked the address with which LinkedIn's result page loads more ads: 10 an
+# answer. The result page itself gives the first 60 in one answer, with LinkedIn's own
+# count of all results, and the address above goes on from there: the first 60 and three
+# pages of 10 were 90 different ads. So every search begins with that page, and a keyword
+# search of 60 results takes one request instead of six.
+#
+# LinkedIn searches by meaning. "Werkstudent" and "Working Student" bring the same number
+# of results and mostly the same ads, and so do "Praktikum" and "Internship". Joined by AND
+# with words of tech work, "Werkstudent" and "Praktikum" for all of Germany held in their
+# first 60 results 29 of the 32 student and internship ads with a tech title that eleven
+# searches of the same 24 hours found together; the three others were an engineer's
+# internship, an HR job and a thesis in optics. "Trainee" and "Entry Level" held all 18
+# beginner ads that six searches found. Before, only NRW was read as a list. The rest of
+# Germany came from 84 keyword searches, of which a read reached a few, and of the
+# student, internship and junior ads of one day 4 in 10 had never been seen.
+#
+# So a read begins with the first page of each list in _LI_WIDE, the most likely ads.
+# Then it goes deeper into them by turns, into each until two pages in a row bring no new
+# ad of the kind the list is for ("dry"; the results come in the order of relevance), for
+# half of the read at most (_LI_WIDE_SECONDS). Then come the texts of
+# the new ads (text_lookup.py first, so that fewer pages are asked), and with the time left
+# the keyword searches that are no part of a list. The lists for NRW and the keyword
+# searches for student, internship and beginner jobs are parts of the new lists and are not
+# asked. The pace, the waits and the time of a read are unchanged, so no request is added.
+# JOBHUNTER_LINKEDIN_WIDE=off: ten ads an answer, the NRW lists, every keyword search.
+_LI_PAGE_URL = "https://www.linkedin.com/jobs/search"
+_LI_FIRST_PAGE = 60
+_LI_WIDE_DRY = 2
+# The lists get at most this much of a read, so that the texts of what they found and the
+# other searches get the rest; what a list did not reach is read again (_li_again_plan). In
+# a usual read they end long before; the first one asks for a week of internships.
+_LI_WIDE_SECONDS = 1200
+_LI_TECH_WORDS = ('(Python OR SQL OR Informatik OR Software OR Softwareentwicklung OR "Data Science" OR "Machine Learning"'
+                  ' OR "Künstliche Intelligenz" OR KI OR AI OR "Power BI" OR Automatisierung OR Datenanalyse)')
+_LI_DATA_WORDS = ('("Data Science" OR "Machine Learning" OR "Data Analyst" OR "Data Engineer" OR Python OR SQL OR KI OR AI'
+                  ' OR "Business Intelligence")')
+# (name, words, place, the hours its first read asks for, the last _text_rank that counts as
+# its kind: 0 student and internship titles with tech work, 1 beginner ones, 2 other tech work).
+# NRW has a list of its own for student jobs, short enough to be read whole at busy hours.
+_LI_WIDE = (
+    ("werkstudent nrw", f"Werkstudent AND {_LI_TECH_WORDS}", _LI_NRW, 48, 1),
+    ("werkstudent", f"Werkstudent AND {_LI_TECH_WORDS}", LOCATION, 48, 1),
+    ("praktikum", f"Praktikum AND {_LI_TECH_WORDS}", LOCATION, 168, 1),
+    ("trainee", f"Trainee AND {_LI_DATA_WORDS}", LOCATION, 48, 1),
+    ("entry level", f'"Entry Level" AND {_LI_DATA_WORDS}', LOCATION, 48, 1),
+    ("junior", f"Junior AND {_LI_DATA_WORDS}", LOCATION, 48, 1),
+    ("data and ai titles", '"Data Scientist" OR "Data Analyst" OR "Data Engineer" OR "Machine Learning Engineer"'
+                           ' OR "AI Engineer" OR "KI Entwickler"', LOCATION, 48, 2),
+)
+# A keyword search with one of these words is a part of a list above.
+_LI_IN_A_LIST = re.compile(
+    r"werkstud|student|praktik|praxissemester|\bintern(?:ship)?\b|hilfskraft|\bhiwi\b|trainee|junior|absolvent"
+    r"|graduate|entry level|berufseinst", re.IGNORECASE)
+_LI_LIST_KEYS = ("linkedin|nrw|", "linkedin|de|", "linkedin|all|")
+# Wanted ads of earlier runs looked up in the open index before a read asks pages for them.
+_LI_WAITING_LOOKUPS = 25
+
+
+def linkedin_wide_on() -> bool:
+    return linkedin_share_on() and os.environ.get("JOBHUNTER_LINKEDIN_WIDE", "on").strip().lower() != "off"
+
+
+def linkedin_first_list() -> str:
+    """The mark of the list every read begins with: how long ago LinkedIn was read."""
+    return f"linkedin|all|{_LI_WIDE[0][0]}" if linkedin_wide_on() else "linkedin|nrw|werkstudent"
+
+
+def _li_rank(title: str) -> int:
+    """main's rank of a title (TEXT_RANK, main._text_rank). Without it every title counts, and
+    a list is read to its end."""
+    try:
+        return int(TEXT_RANK(title)) if TEXT_RANK is not None else 0
+    except Exception:
+        return 0
+
 
 # Set by main.node_scrape: title -> does it name tech work? None keeps every pool card.
 TITLE_IS_TECH = None
@@ -6360,7 +6625,26 @@ def linkedin_share_on() -> bool:
 
 def _li_cards(html: str) -> tuple[int, list[dict]]:
     """(cards on the page, the cards that carry a link and a title)."""
-    cards = BeautifulSoup(html or "", "html.parser").select("li")
+    return _li_read_cards(BeautifulSoup(html or "", "html.parser").select("li"))
+
+
+def _li_first_page(html: str) -> tuple[int | None, int, list[dict]]:
+    """(LinkedIn's count of all results, cards on the page, the cards that carry a link and
+    a title) of the result page. No count: the page says that it found nothing, or it is no
+    result page (_li_found_nothing)."""
+    soup = BeautifulSoup(html or "", "html.parser")
+    count = soup.select_one(".results-context-header__job-count")
+    digits = re.sub(r"\D", "", count.get_text()) if count else ""
+    n_cards, cards = _li_read_cards(soup.select("ul.jobs-search__results-list > li"))
+    return (int(digits) if digits else None), n_cards, cards
+
+
+def _li_found_nothing(html: str) -> bool:
+    """LinkedIn's result page for a search without results (and not a wall)."""
+    return "no-results" in html and "jobs_guest_search" in html
+
+
+def _li_read_cards(cards) -> tuple[int, list[dict]]:
     out = []
     for c in cards:
         a = c.select_one("a.base-card__full-link") or c.select_one("a")
@@ -6384,14 +6668,19 @@ def _linkedin_plan() -> list[dict]:
         return {"key": f"linkedin|{key}", "words": words, "stage": stage,
                 "location": location, "pool": pool, "depth": depth}
 
-    plan = [search(f"nrw|{w.lower()}", w, 1, _LI_NRW, True, 0) for w in _LI_POOLS_NRW]
+    wide = linkedin_wide_on()
+    if wide:                                      # the lists of 28 December 2026
+        plan = [{**search(f"all|{name}", words, 0, place, True, 0), "wide": True, "first_hours": hours, "kind": kind}
+                for name, words, place, hours, kind in _LI_WIDE]
+    else:
+        plan = [search(f"nrw|{w.lower()}", w, 1, _LI_NRW, True, 0) for w in _LI_POOLS_NRW]
     pool_words = tuple(w.lower() for w in _LI_POOLS_GERMANY)
     pool_words += tuple(a for w in pool_words for a in _LI_POOL_ALSO.get(w, ()))
     taken: set[str] = set()
     for query in (list(_queries_by_form()) + list(_LI_GUEST_QUERIES) + list(_LI_PART_TIME_QUERIES)
                   + list(_LI_REMOTE_QUERIES)):
         name = " ".join(query.lower().split())
-        if name in taken:
+        if name in taken or (wide and _LI_IN_A_LIST.search(name)):
             continue
         taken.add(name)
         covered = any(w in name for w in pool_words)
@@ -6403,7 +6692,7 @@ def _linkedin_plan() -> list[dict]:
     return plan
 
 
-def _li_order(plan: list[dict], on: bool = False, again: list | tuple = ()):
+def _li_order(plan: list[dict], on: bool = False, again: list | tuple = (), room=lambda: True):
     """The searches in the order they are asked, one page per turn: the lists
     page by page across each other, then the keyword searches one at a time,
     each until it is done (see above). With the lane of 4 December (`on`) the
@@ -6425,6 +6714,16 @@ def _li_order(plan: list[dict], on: bool = False, again: list | tuple = ()):
         for s in still_open((2, 4)):
             while not s["status"]:
                 yield s
+
+    wide = [s for s in plan if s.get("wide")]
+    for s in wide:                                # the first page of every list (2026-12-28)
+        while not s["status"] and not s.get("pages"):
+            yield s
+    while room():                                 # then the rest of them, page by page in turn
+        group = [s for s in wide if not s["status"]]
+        if not group:
+            break
+        yield min(group, key=lambda s: s.get("pages", 0))
 
     if not on:
         while still_open((1,)):
@@ -6623,7 +6922,7 @@ def _li_again_plan(s: dict, entries: list[dict], now, cap: int) -> dict | None:
         if isinstance(read, int) and not isinstance(read, bool) and read > point:
             point = read
     hours = min(cap, max(1, math.ceil((now - since).total_seconds() / 3600)) + sweep.SLACK_HOURS)
-    return {"key": s["key"], "words": s["words"], "stage": s["stage"], "location": s["location"],
+    return {"key": s["key"], "words": s["words"], "stage": s["stage"], "location": s["location"], "kind": s.get("kind"),
             "pool": True, "depth": 0, "again": True, "list": s, "since": since, "hours": hours,
             "offset": max(0, point - _LI_RESUME_OVERLAP), "unread": 0.0, "ids": set(), "errors": 0,
             "status": "", "continued": False}
@@ -6642,11 +6941,13 @@ def _li_tech_title(title: str) -> bool:
 
 def _li_ask(s: dict) -> tuple[str, str]:
     """('ok' | 'refused' | 'error', body) for the next page of one search."""
+    params = {"keywords": s["words"], "location": s["location"], "f_TPR": f"r{s['hours'] * 3600}"}
+    first = not s["offset"] and linkedin_wide_on()       # the result page itself: 60 ads
+    if not first:
+        params["start"] = s["offset"]
     try:
-        r = _guarded_get(_LI_GUEST_URL,
-                         params={"keywords": s["words"], "location": s["location"],
-                                 "f_TPR": f"r{s['hours'] * 3600}", "start": s["offset"]},
-                         headers=HEADERS, timeout=15)
+        r = _guarded_get(_LI_PAGE_URL if first else _LI_GUEST_URL, params=params, headers=HEADERS,
+                         timeout=25 if first else 15)
     except Exception:
         return "error", ""
     if r.status_code in _LI_REFUSED:
@@ -6700,6 +7001,8 @@ def scrape_linkedin(with_inbox: bool = True) -> list[dict]:
     results: list[dict] = _LI_SWEEP_PARTIAL
     results.clear()
     LINKEDIN_REPORT.clear()
+    import text_lookup
+    text_lookup.begin()
     waiting: list[dict] = []
     inbox_unreadable = False
     if with_inbox:
@@ -6726,13 +7029,13 @@ def scrape_linkedin(with_inbox: bool = True) -> list[dict]:
         elif s["pool"] and s["stage"] == 3 and sweep.covered_until(s["key"]) is None:
             hours = min(base, _LI_POOL_FIRST_HOURS)        # first read of a list for all of Germany
         elif s["pool"]:
-            cap = max(base, _LI_POOL_HOURS)
+            cap = s["cap"] = max(base, _LI_POOL_HOURS, s.get("first_hours", 0))
             if keep:
-                hours = _li_list_window(s, base, cap, now, owed, given_up)
+                hours = _li_list_window(s, s.get("first_hours", base), cap, now, owed, given_up)
                 # Not due (2026-12-11): read less than `gap` minutes ago, and
                 # nothing owed or given up, now or before.
                 last = (sweep.resume_from(s["key"])
-                        if gap and not owed.get(s["key"]) and s["key"].split("|", 1)[1] not in given_up else None)
+                        if gap and not s.get("wide") and not owed.get(s["key"]) and s["key"].split("|", 1)[1] not in given_up else None)
                 if last is not None and 0 <= (now - last).total_seconds() < gap * 60:
                     not_due[s["key"]] = int((now - last).total_seconds() // 60)    # whole minutes
             else:
@@ -6771,7 +7074,7 @@ def scrape_linkedin(with_inbox: bool = True) -> list[dict]:
         print("  [LinkedIn] lists not due: " + ", ".join(
             f"{key.split('|', 1)[1]} last read {minutes} min ago" for key, minutes in not_due.items())
             + f" (a list is asked again {gap:g} min after its last read)")
-    again = [a for a in (_li_again_plan(s, owed.get(s["key"]) or [], now, max(base, _LI_POOL_HOURS))
+    again = [a for a in (_li_again_plan(s, owed.get(s["key"]) or [], now, s.get("cap") or max(base, _LI_POOL_HOURS))
                          for s in plan if keep and s["pool"]) if a]
 
     started = _li_clock()
@@ -6786,6 +7089,7 @@ def scrape_linkedin(with_inbox: bool = True) -> list[dict]:
     texts: Counter = Counter()           # job pages asked like search pages (2026-12-04)
     tally = [0, 0, 0]                    # descriptions fetched, needed, skipped on title
     batch: list[dict] = []
+    wide = linkedin_wide_on()            # the lists and first pages of 28 December 2026
     pace, refusals, streak, halt, clean, top = _LI_PACE, 0, 0, "", 0, _LI_PACE
     # What the search requests of this read cost (the pause after each, the
     # waits after refusals; the waits alone), what the job pages cost (their
@@ -6907,6 +7211,8 @@ def scrape_linkedin(with_inbox: bool = True) -> list[dict]:
         owing = handover and halt == "refused"
         going = not owing
         for j in _by_text_rank(unseen):              # the wanted titles first (2026-12-25)
+            if wide and elsewhere(j):
+                continue
             if on:
                 if going and turns and _li_no_page_here(j):
                     counts["texts_left"] += 1        # neither tech work nor a student form (2026-12-28)
@@ -6923,9 +7229,22 @@ def scrape_linkedin(with_inbox: bool = True) -> list[dict]:
                 continue
             _enrich_jobspy_descriptions([j], quiet=True, stats=tally,
                                         linkedin_workers=1, linkedin_pause=pace)
-        results.extend(batch)
+        if not wide:
+            results.extend(batch)
         batch.clear()
         return going
+
+    def elsewhere(j: dict) -> bool:
+        """The text of another copy of this ad (2026-12-28, text_lookup.py): no request to
+        LinkedIn. Not for a title that gets no text here at all."""
+        import text_lookup
+        from filters import title_is_worth_fetching
+        title = j.get("title") or ""
+        if (_li_clock() - started > _LI_SECONDS or _li_no_page_here(j) or _li_title_skips(title)
+                or not title_is_worth_fetching(title) or not text_lookup.fill(j)):
+            return False
+        counts["texts_elsewhere"] += 1
+        return True
 
     def waiting_texts() -> bool:
         """The pages of wanted ads that wait for their text, before the first search
@@ -6934,7 +7253,8 @@ def scrape_linkedin(with_inbox: bool = True) -> list[dict]:
         A page asked here is not asked again in this read when a search lists its ad.
         False: the lane must stop."""
         most = _li_waiting_texts_max() if on else 0
-        offered = [r for r in WAITING_TEXTS if r.get("id") not in KNOWN_JOB_IDS and r.get("url")]
+        offered = [r for r in WAITING_TEXTS if r.get("id") not in KNOWN_JOB_IDS and r.get("url")
+                   and r["url"] not in made_by]              # not one this read has just found
         if not most or not offered:
             return True
         # A posting of the reads in between is in this run's rows already: its row gets the text.
@@ -6942,6 +7262,21 @@ def scrape_linkedin(with_inbox: bool = True) -> list[dict]:
         report = {"offered": len(offered), "asked": 0, "got": 0, "failed": []}
         LINKEDIN_REPORT["waiting_texts"] = report
         going = True
+        if wide:
+            # A copy elsewhere first: it costs LinkedIn nothing.
+            found = set()
+            for r in offered[:_LI_WAITING_LOOKUPS]:
+                held = here.get(r["id"])
+                j = held if held is not None else dict(r)
+                if len(j.get("description") or "") < 400 and elsewhere(j):
+                    found.add(r["id"])
+                    seen_urls.add(j["url"])
+                    if held is None:
+                        results.append(j)
+            report["elsewhere"] = len(found)
+            offered = [r for r in offered if r["id"] not in found]
+        if halt:                             # LinkedIn has ended this read: no page is asked
+            return False
         for r in offered[:most]:
             held = here.get(r["id"])
             if held is not None and len(held.get("description") or "") >= 400:
@@ -6967,19 +7302,39 @@ def scrape_linkedin(with_inbox: bool = True) -> list[dict]:
             time.sleep(pace)                         # before the first search, as between two pages
             slept[0] += pace
         print(f"  [LinkedIn] {report['offered']} wanted ads of earlier runs wait for their text: "
-              f"{report['asked']} pages asked first, {report['got']} texts")
+              f"{report['asked']} pages asked first, {report['got']} texts"
+              + (f"; {report['elsewhere']} more from another copy" if report.get("elsewhere") else ""))
         return going
 
-    for s in _li_order(plan, on, again) if waiting_texts() else ():
+    # With the lists of 28 December the texts come after them: first the new ads', then
+    # those of the wanted ads that wait. Before, the waiting ones came first of all.
+    lists_first = wide
+
+    def room() -> bool:
+        return _li_clock() - started <= min(_LI_WIDE_SECONDS, _LI_SECONDS / 2)
+    for s in _li_order(plan, on, again, room) if wide or waiting_texts() else ():
         if _li_clock() - started > _LI_SECONDS:
             halt = "time"
             break
+        if lists_first and not s.get("wide"):
+            lists_first = False
+            if not publish() or not waiting_texts():
+                break
+            if _li_clock() - started > _LI_SECONDS:
+                halt = "time"
+                break
+        first = wide and not s["offset"]
         outcome, body = _li_ask(s)
         counts["requests"] += 1
         part = parts["again" if s.get("again") else "lists" if s["pool"] else "keyword"]
         part["requests"] += 1
-        n_cards, cards = _li_cards(body) if outcome == "ok" else (0, [])
-        if outcome == "ok" and not n_cards and len(body.strip()) > _LI_EMPTY_PAGE_CHARS:
+        n_cards, cards = 0, []
+        if outcome == "ok" and first:
+            total, n_cards, cards = _li_first_page(body)
+        elif outcome == "ok":
+            n_cards, cards = _li_cards(body)
+        if (outcome == "ok" and not n_cards and len(body.strip()) > _LI_EMPTY_PAGE_CHARS
+                and not (first and _li_found_nothing(body))):
             outcome = "refused"          # a page of something else: a wall, not an empty result
         elif outcome == "ok" and n_cards and not cards:
             # Cards, and not one of them readable: LinkedIn's page has changed.
@@ -7032,6 +7387,9 @@ def scrape_linkedin(with_inbox: bool = True) -> list[dict]:
         part["cards"] += n_cards
         counts["cards_unread"] += n_cards - len(cards)
         s["pages"] = s.get("pages", 0) + 1
+        if first:
+            s["total"] = total           # LinkedIn's own count; None when the page has none
+        fresh = 0                        # new ads of the kind this list is for
         for c in cards:
             found_by.setdefault(c["url"], set()).add(s["key"])
         new = [c for c in cards if c["url"] not in s["ids"]]
@@ -7059,8 +7417,21 @@ def scrape_linkedin(with_inbox: bool = True) -> list[dict]:
             row_known[c["url"]] = row["id"] in KNOWN_JOB_IDS
             made_by[c["url"]] = s
             batch.append(row)
-        if not new or n_cards < _LI_PAGE_SIZE:
+            if wide:
+                results.append(row)      # handed over at once; its text follows in place
+            if s.get("kind") is not None and not row_known[c["url"]] and _li_rank(c["title"]) <= s["kind"]:
+                fresh += 1
+        if s.get("kind") is not None and not first and not (s.get("again") and s["pages"] == 1):
+            # Not the first page of hours read again: it repeats the last page read of them.
+            s["dry"] = 0 if fresh else s.get("dry", 0) + 1
+        if s.get("total") is not None:
+            at_end = s["offset"] >= s["total"]
+        else:
+            at_end = n_cards < (_LI_FIRST_PAGE if first else _LI_PAGE_SIZE)
+        if not new or at_end or (not first and n_cards < _LI_PAGE_SIZE):
             s["status"] = "end"
+        elif s.get("kind") is not None and s.get("dry", 0) >= _LI_WIDE_DRY:
+            s["status"] = "dry"          # the rest ranks below: nothing new of its kind in two pages
         elif s["depth"] and s["offset"] >= s["depth"]:
             s["status"] = "depth"
         elif s["pool"] and s["stage"] == 1 and s["offset"] >= _LI_LIST_LIMIT and not s.get("again"):
@@ -7075,12 +7446,14 @@ def scrape_linkedin(with_inbox: bool = True) -> list[dict]:
             s.update(part="old", newest=s["offset"], offset=start, hours=old_hours, ids=set(), status="",
                      depth=(s["depth"] or _LI_RESULT_LIMIT) + s["offset"])
         pending[0] = pace
-        if len(batch) >= _LI_PUBLISH_EVERY and not publish():
+        if len(batch) >= _LI_PUBLISH_EVERY and not lists_first and not publish():
             break
         pending[0] = 0.0
         time.sleep(pace)
         slept[0] += pace
     publish()
+    if lists_first:                      # the read ended with its lists, or in them
+        waiting_texts()
 
     for s in plan:
         if s.get("part") == "newest" and s["status"] in _LI_DONE:
@@ -7118,7 +7491,7 @@ def scrape_linkedin(with_inbox: bool = True) -> list[dict]:
             progress = sweep.mark_value(s["key"], "again")
             if recorded:
                 a = next((x for x in again if x["list"] is s), None)
-                if a is not None and a["status"] in ("end", "limit"):
+                if a is not None and a["status"] in ("end", "limit", "dry"):
                     for e in entries:
                         if e["state"] == "open":
                             e["state"] = "read"
@@ -7200,9 +7573,10 @@ def scrape_linkedin(with_inbox: bool = True) -> list[dict]:
         "pace_top": round(top, 1), "pace_end": round(pace, 1), "eased": counts["eased"],
         "waiting": len(waiting), "inbox_unreadable": inbox_unreadable,
         "texts_left": counts["texts_left"],
-        "pools": {s["key"].split("|", 1)[1]: {"read": s["offset"], "hours": s["hours"],
-                                              "status": s["status"]}
+        "pools": {s["key"].split("|", 1)[1]: {"read": s["offset"], "hours": s["hours"], "status": s["status"],
+                                              **({"total": s["total"]} if s.get("total") is not None else {})}
                   for s in plan if s["pool"]},
+        "texts_elsewhere": counts["texts_elsewhere"],
         "switch": "on" if on else "off", "parts": by_part, "lists_given_up_h": given_up,
         "texts": {k: texts[k] for k in ("asked", "refused", "failed", "waited_s")} if on else {},
         "owed": said, "only_here": only_here, "unread_h": unread_h,
@@ -7244,8 +7618,12 @@ def scrape_linkedin(with_inbox: bool = True) -> list[dict]:
                 f"{name} {hours} h" for name, hours in given_up.items()))
     if LINKEDIN_REPORT["pools"] or not not_due:          # none read: the "not due" line says why
         print("  [LinkedIn] full lists: " + "; ".join(
-            f"{name} {p['read']} in {p['hours']}h ({p['status']})"
+            f"{name} {p['read']}" + (f" of {p['total']}" if "total" in p else "") + f" in {p['hours']}h ({p['status']})"
             for name, p in LINKEDIN_REPORT["pools"].items()))
+    if wide:
+        import text_lookup
+        if text_lookup.line():
+            print(text_lookup.line())
     print(f"  [LinkedIn] {counts['cards']} cards read, {len(results) - len(waiting)} postings kept "
           f"({counts['pool_other']} from the full lists left out, no tech work in the title), "
           f"{counts['known']} already seen; descriptions: {tally[0]}/{tally[1]} fetched, "
@@ -7284,6 +7662,8 @@ def _li_owed_sentences(owed: dict) -> list[str]:
     groups = {state: [] for state in _LI_OWED_STATES}
     for name, entries in (owed or {}).items():
         for e in entries:
+            if name.startswith("all|") and e.get("state") != "lost" and (e.get("read") or 0) >= _LI_FIRST_PAGE:
+                continue                 # its most likely ads were read, the rest comes in the next read
             if e.get("state") in groups and e.get("state") != e.get("said"):
                 groups[e["state"]].append((name, e))
     out = []
@@ -7324,6 +7704,13 @@ def linkedin_lane_note() -> str:
     if not r:
         return ""
     text = f"LinkedIn: {r['done']} of {r['searches']} searches were read as far as planned"
+    lists = [p for name, p in (r.get("pools") or {}).items() if name.startswith("all|")]
+    if lists:
+        # LinkedIn's own count against what was read (2026-12-28).
+        read = sum(1 for p in lists if p["status"] in _LI_DONE)
+        text = (f"LinkedIn: {read} of {len(lists)} lists for Germany read, the most likely ads first: "
+                f"{sum(p['read'] for p in lists)} of the {sum(max(p.get('total') or 0, p['read']) for p in lists)} "
+                f"results LinkedIn counts. {r['done']} of {r['searches']} searches in all were read as far as planned")
     if r["cut_short"]:
         reasons = r.get("reasons") or {r.get("halt") or "": r["cut_short"]}
         main_reason = max(reasons, key=reasons.get)
@@ -7371,10 +7758,10 @@ def linkedin_lane_warnings(hours: int = 48) -> list[str]:
         return out
     out += _li_owed_sentences(LINKEDIN_REPORT.get("owed"))
     # The lists are said above, hour by hour: their new hours are read first.
-    late = [key for key, _ in late if not key.startswith(("linkedin|nrw|", "linkedin|de|"))]
+    late = [key for key, _ in late if not key.startswith(_LI_LIST_KEYS)]
     if late:
         rows = sweep.outcomes("linkedin|")
-        keyword = [k for k in rows if not k.startswith(("linkedin|nrw|", "linkedin|de|"))]
+        keyword = [k for k in rows if not k.startswith(_LI_LIST_KEYS)]
         day = sum(1 for k in keyword if rows[k]["complete"] or 0 < sweep.hours_unread(k) <= 24)
         out.append(f"LinkedIn: {len(late)} of {len(keyword)} keyword searches were not read as far as planned "
                    f"in the last {hours} hours, so ads that only they would find can be missed; "
@@ -7459,13 +7846,14 @@ def scrape_stellenwerk() -> list[dict]:
             slug = u.rsplit("/", 1)[-1]
             # The board is mostly retail, tutoring and events; the slug carries
             # enough signal to skip those without spending a request.
-            if not (_STELLENWERK_STUDENT.search(slug) and _STELLENWERK_VOCAB.search(slug)):
+            if (not (_STELLENWERK_STUDENT.search(slug) and _STELLENWERK_VOCAB.search(slug))
+                    and not _wanted_title(_slug_words(u))):
                 continue
             seen_ids.add(job_id)
             picked.append(u)
 
-        picked = picked[:_STELLENWERK_CAP]
-        results = _parallel_collect(picked, _stellenwerk_page, "Stellenwerk")
+        picked = _pages_to_read("Stellenwerk", picked, _STELLENWERK_CAP)
+        results = _read_pages("Stellenwerk", picked, _stellenwerk_page)
         print(f"  [Stellenwerk] {len(results)} jobs from {len(picked)} slug-matched pages")
         return results
     except Exception as e:
@@ -7602,6 +7990,25 @@ def _rmk_stub(url: str, source: str) -> dict | None:
     return row
 
 
+def _rmk_place(soup) -> str:
+    """The place the page itself states: 'Köln, NW, DE, 51149' becomes 'Köln, NW, Germany'.
+    One abroad keeps its code, which the place filter knows ('Katowice, PL'). '' without one.
+    Until 28 December 2026 a town outside the list above was called "Deutschland", and EY's
+    and Zurich's lists hold the jobs of the whole world."""
+    shown = soup.select_one(".jobGeoLocation")
+    data = {m.get("itemprop"): m.get("content") or "" for m in soup.select("meta[itemprop]")}
+    for text in (shown.get_text(" ", strip=True) if shown else "", data.get("streetAddress", ""),
+                 ", ".join(data.get(k, "") for k in ("addressLocality", "addressRegion", "addressCountry"))):
+        parts = [p for p in (" ".join(x.split()) for x in text.split(",")) if p]
+        codes = [n for n, p in enumerate(parts) if re.fullmatch(r"[A-Z]{2}", p)]
+        if codes:
+            country, town = parts[codes[-1]], parts[:codes[-1]]
+            if country == "DE":
+                return ", ".join(town + ["Germany"])
+            return ", ".join((town or ["Office"]) + [country])      # the filter reads "place, code"
+    return ""
+
+
 def _rmk_page(url: str, source: str) -> list[dict]:
     try:
         host = urllib.parse.urlsplit(url).netloc
@@ -7647,7 +8054,7 @@ def _rmk_page(url: str, source: str) -> list[dict]:
         # meta description is "{City} {Title}, {PLZ}" on Fraunhofer and bare
         # title on DLR, so the URL path is the dependable city source.
         m = _RMK_CITY_RE.search(urllib.parse.unquote(url).replace("-", " "))
-        location = f"{m.group(1)}, Germany" if m else "Deutschland"
+        location = _rmk_place(soup) or (f"{m.group(1)}, Germany" if m else "Deutschland")
 
         body = soup.select_one(".jobdescription") or soup.select_one("#content") or soup.body
         desc = body.get_text(separator="\n", strip=True) if body else ""
@@ -7674,8 +8081,8 @@ def _rmk_page(url: str, source: str) -> list[dict]:
         return []
 
 
-def _rmk_pick(urls: list[str]) -> list[str]:
-    """Student-role URLs, home region first, capped.
+def _rmk_pick(urls: list[str], source: str = "") -> list[str]:
+    """Student-role URLs, home region first, capped (a page read before does not count).
 
     Ordering only - nothing is filtered by region. Stable sort: Bonn belt,
     then the rest of NRW, then everything else in sitemap order, so the cap
@@ -7683,7 +8090,7 @@ def _rmk_pick(urls: list[str]) -> list[str]:
     student = [u for u in urls if _RMK_STUDENT.search(u)]
     student.sort(key=lambda u: 0 if _RMK_REGION.search(u)
                  else 1 if _RMK_NRW.search(u) else 2)
-    return student[:_RMK_CAP]
+    return _pages_to_read(source, student, _RMK_CAP)
 
 
 def scrape_research_institutes() -> list[dict]:
@@ -7701,8 +8108,8 @@ def scrape_research_institutes() -> list[dict]:
             # Germany-wide since 2026-09-07: every institute's student roles,
             # not only the Bonn-area ones; the location filter runs downstream
             # and the digest shows the city.
-            picked = _rmk_pick(urls)
-            got = _parallel_collect(picked, lambda u, s=source: _rmk_page(u, s), source)
+            picked = _rmk_pick(urls, source)
+            got = _read_pages(source, picked, lambda u, s=source: _rmk_page(u, s))
             results.extend(got)
             with _RMK_LOCK:
                 refused = set(_RMK_REFUSED.get(urllib.parse.urlsplit(host).netloc, ()))
@@ -8041,8 +8448,8 @@ def scrape_bwi() -> list[dict]:
 
         sm = _guarded_get(jobs_sitemap, headers=HEADERS, timeout=25)
         urls = [u.replace("&amp;", "&") for u in re.findall(r"<loc>(.*?)</loc>", sm.text)]
-        picked = [u for u in urls if _BWI_STUDENT_URL.search(u)][:_BWI_CAP]
-        results = _parallel_collect(picked, _bwi_page, "BWI")
+        picked = _pages_to_read("BWI", [u for u in urls if _BWI_STUDENT_URL.search(u)], _BWI_CAP)
+        results = _read_pages("BWI", picked, _bwi_page)
         print(f"  [BWI] {len(results)} student roles from {len(urls)} postings")
         return results
     except Exception as e:
@@ -8111,12 +8518,19 @@ def scrape_rewe() -> list[dict]:
     seen_ids: set[str] = set()
     for term in _REWE_TERMS:
         try:
-            r = _guarded_get(_REWE_API, params={"term": term, "limit": 100},
-                             headers=HEADERS, timeout=25)
-            if r.status_code != 200:
-                print(f"  [REWE] '{term}' HTTP {r.status_code}")
-                continue
-            for it in r.json() or []:
+            items: list = []
+            for page in range(1, 11):               # 100 is the most one page gives (2026-12-28)
+                r = _guarded_get(_REWE_API, params={"term": term, "limit": 100, "page": page},
+                                 headers=HEADERS, timeout=25)
+                if r.status_code != 200:
+                    print(f"  [REWE] '{term}' HTTP {r.status_code}")
+                    break
+                found = r.json() or []
+                items += found
+                if len(found) < 100:
+                    break
+                time.sleep(0.5)
+            for it in items:
                 jid = str(it.get("id") or "")
                 if not jid or jid in seen_ids:
                     continue
@@ -8307,10 +8721,12 @@ def _csb_sitemap_links(host: str) -> dict[str, str]:
             pairs = _csb_rss_items(text)
         for u, item_title in pairs:
             slug = urllib.parse.unquote(urllib.parse.urlsplit(u).path)
-            if "/job/" not in slug or not _CSB_STUDENT_SLUG.search(slug.replace("-", " ")):
+            if "/job/" not in slug:
                 continue
             seg = slug.split("/job/", 1)[1].strip("/").split("/")[0]
-            out[u] = item_title or re.sub(r"\s+", " ", seg.replace("-", " ")).strip()
+            title = item_title or re.sub(r"\s+", " ", seg.replace("-", " ")).strip()
+            if _CSB_STUDENT_SLUG.search(slug.replace("-", " ")) or _wanted_title(title):
+                out[u] = title
     except Exception:
         pass
     return out
@@ -8370,8 +8786,10 @@ def scrape_csb() -> list[dict]:
                 if link not in seen:
                     seen.add(link)
                     hrefs.append(link)
-            picked = hrefs[:_CSB_CAP_PER_SITE]
-            got = _parallel_collect(picked, lambda u, s=source: _rmk_page(u, s), source)
+            # German towns first: EY's and Zurich's lists hold the jobs of the whole world.
+            hrefs.sort(key=lambda u: not _RMK_CITY_RE.search(urllib.parse.unquote(u).replace("-", " ")))
+            picked = _pages_to_read(source, hrefs, _CSB_CAP_PER_SITE)
+            got = _read_pages(source, picked, lambda u, s=source: _rmk_page(u, s))
             # Some CSB hosts (HDI) serve a generic og:title ("Apply online for
             # jobs at HDI AG") and no parseable body. The RSS item carries the
             # real title, and the visible page text is a usable description.
@@ -8446,10 +8864,11 @@ def scrape_beesite() -> list[dict]:
                       if _BEESITE_STUDENT.search(json.dumps(it.get("MatchedObjectDescriptor") or {},
                                                             ensure_ascii=False))]
             n = 0
-            for d in picked[:_BEESITE_CAP]:
+            to_read = set(_pages_to_read(company, [(d.get("PositionURI") or "").strip() for d in picked], _BEESITE_CAP))
+            for d in picked:
                 title = (d.get("PositionTitle") or "").strip()
                 uri = (d.get("PositionURI") or "").strip()
-                if not title or not uri:
+                if not title or not uri or uri not in to_read:
                     continue
                 loc = d.get("PositionLocation") or {}
                 if isinstance(loc, list):
@@ -8461,6 +8880,7 @@ def scrape_beesite() -> list[dict]:
                 out.append(job(title=title, company=company, location=city, url=uri,
                                source=company, description=desc,
                                posted_at=str(d.get("PublicationStartDate") or "")))
+                PAGE_OF_ROW[out[-1]["id"]] = _page_id(uri)
                 n += 1
             print(f"  [BeeSite/{company}] {n} student roles of {len(items)} postings")
             time.sleep(0.5)
@@ -8956,7 +9376,8 @@ def scrape_internship_watchlist() -> list[dict]:
                 # An employer page with no rows at all is a layout change, not
                 # a quiet day: every one of these lists jobs all year.
                 raise RuntimeError("page read but no job rows found")
-            picked = [r for r in rows if _WL_STUDENT.search(r["title"])][:_WL_CAP]
+            picked = sorted((r for r in rows if _WL_STUDENT.search(r["title"])),
+                            key=lambda r: make_id(r["url"], r["title"], name) in KNOWN_JOB_IDS)[:_WL_CAP]
             for r in picked:
                 known = make_id(r["url"], r["title"], name) in KNOWN_JOB_IDS
                 body = "" if known else (fetch_body or _page_text)(r["url"])
@@ -8974,6 +9395,9 @@ def scrape_internship_watchlist() -> list[dict]:
 def scrape_all() -> list[dict]:
     print("Scraping all sources...")
     _robots.reset()
+    PAGES_BEFORE.clear()
+    PAGES_EMPTY.clear()
+    PAGE_OF_ROW.clear()
     with _BODY_LOCK:
         _BODY_OUTCOMES.clear()
         _TEXT_REFUSED.clear()
@@ -8993,6 +9417,7 @@ def scrape_all() -> list[dict]:
         scrape_arbeitsagentur,     # Official German employment agency API
         scrape_open_index,         # freehire.me - employers' own pages on 187 systems, and boards (2026-12-27)
         scrape_student_board,      # workingstudentjobs.de - student jobs in English (2026-12-27)
+        scrape_entry_list,         # an open list of 240 employers' entry jobs, one file (2026-12-28)
         scrape_stellenwerk,        # Uni Bonn + H-BRS + Köln + Düsseldorf student boards
         scrape_research_institutes,  # Fraunhofer (IAIS/FKIE) + DLR student roles
         scrape_research_feeds,     # Helmholtz job XML + Max Planck RSS (2026-11-13)

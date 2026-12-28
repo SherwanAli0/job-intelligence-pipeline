@@ -32,6 +32,16 @@ def _no_robots_requests(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _job_boards_as_keyword_searches(monkeypatch):
+    """The tests written before 28 December 2026 describe the reading of LinkedIn and
+    Indeed that these switches bring back. tests/test_fixes_1228_coverage.py switches the
+    complete lists and the look for other copies of an ad on."""
+    for name in ("JOBHUNTER_LINKEDIN_WIDE", "JOBHUNTER_INDEED_LISTS", "JOBHUNTER_BA_LISTS",
+                 "JOBHUNTER_ADZUNA_LISTS", "JOBHUNTER_TEXT_LOOKUP"):
+        monkeypatch.setenv(name, "off")
+
+
+@pytest.fixture(autouse=True)
 def _workday_filters_forgotten():
     """The filters found for Germany hold for one run (scrapers._WD_OWN_FACETS,
     cleared by scrape_workday_cxs); a test that reads one employer is a run."""

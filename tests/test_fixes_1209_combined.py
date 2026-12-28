@@ -491,7 +491,8 @@ RUN_KEYS = {"ts", "sources", "scraped", "deduped", "new", "drops", "dq", "digest
             "closed", "track_mix", "email_ok", "warnings", "phases", "source_hours", "linkedin_lane", "web_search",
             "sources_skipped", "scrapers", "llm_cost_usd", "batch_means", "scoring", "tokens", "platform",
             "text_retry",      # 2026-12-09, follow-up: the rows without their ad text
-            "workday_legacy"}  # 2026-12-11: what the older Workday source's employers answered
+            "workday_legacy",  # 2026-12-11: what the older Workday source's employers answered
+            "indeed_lists", "ba_lists", "coverage"}   # 2026-12-28
 SCORING_KEYS = {"unscored", "left_out", "cut_off", "asked_again", "capped", "cap_mismatch", "cap_ignored",
                 "cap_refused", "cap_refused_kept", "cap_no_kind", "cap_unconfirmed", "key_mismatch",
                 "cap_quote_kept", "refused", "fallback"}
