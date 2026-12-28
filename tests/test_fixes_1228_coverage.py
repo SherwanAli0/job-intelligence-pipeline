@@ -387,6 +387,15 @@ class TestAnotherCopy:
         row = ad("Werkstudent (m/w/d)" if title == "Werkstudent (m/w/d)" else "Werkstudent (m/w/d) IT", "Acme", text="")
         assert text_lookup.fill(row) is found
 
+    @pytest.mark.parametrize("towns,found", [
+        (("Erlangen, BY, DE",), False),                               # one ad for another town: it can be another team
+        (("Erlangen, BY, DE", "Hamburg, HH, DE"), True),              # one text for several towns
+        (("Erlangen, BY, DE", "München, BY, DE"), True), (("Deutschland",), True), (("DE",), True)])
+    def test_another_towns_ad_counts_only_when_the_text_is_the_same_everywhere(self, lookup, towns, found):
+        for n, town in enumerate(towns):
+            scrapers._JOBSPY_PARTIAL.append({**ad("Werkstudent Data Science", "Siemens", source="indeed", id=str(n)), "location": town})
+        assert text_lookup.fill({**ad("Werkstudent Data Science", "Siemens", text=""), "location": "Munich, Bavaria, Germany"}) is found
+
     def test_munich_is_muenchen(self, lookup):
         scrapers._JOBSPY_PARTIAL.append({**ad("Werkstudent IT", "Acme", source="indeed"), "location": "München, BY, DE"})
         assert text_lookup.fill({**ad("Werkstudent IT", "Acme", text=""), "location": "Greater Munich Metropolitan Area"})
@@ -750,6 +759,36 @@ class TestTheAgencysLists:
         assert scrapers.scrape_arbeitsagentur() == [] and len(agency.asked) == 2 and not agency.texts
         assert "it refused" in ba_lists.warnings()[0] and ba_lists.REPORT["waiting"] == 1
 
+    def test_a_first_reading_over_several_runs_loses_nothing(self, agency, monkeypatch):
+        """500 new ads five days old, 300 texts a run: the 200 held back pass the age rule seven hours later."""
+        store = {}
+        monkeypatch.setattr(sweep.storage, "write_text", lambda name, text: store.__setitem__(name, text))
+        monkeypatch.setattr(sweep.storage, "read_text", lambda name: store.get(name))
+        monkeypatch.setattr(scrapers, "_ba_posted_at", lambda item: "2026-12-23")
+        agency.lists[34] = [agency.item(f"r{n}", f"Werkstudent Data {n}") for n in range(500)]
+        start, handed, kept = datetime(2026, 12, 29, 9, tzinfo=timezone.utc), [], 0
+        for hours in (0, 7, 24):
+            sweep.begin(start + timedelta(hours=hours))
+            new = [r for r in ba_lists.read() if r["id"] not in scrapers.KNOWN_JOB_IDS]
+            main._mark_new_on_read_boards(new)
+            assert not any(main._fresh_by_date(r) for r in new)
+            kept += sum(main._is_fresh_enough(r) for r in new)
+            handed.append(len(new))
+            scrapers.KNOWN_JOB_IDS |= {r["id"] for r in new}
+            sweep.save()
+        assert handed == [300, 200, 0] and kept == 500
+        assert {d for name, _p, d in agency.asked if name == 34} == {7, 1}      # the week again, then one day
+
+    def test_a_refusal_on_an_ad_page_ends_the_run_as_well(self, agency, monkeypatch):
+        def refused(ref):
+            agency.texts.append(ref)
+            scrapers._PAGE_STATUS.code = 429
+            return {}
+        monkeypatch.setattr(scrapers, "_ba_enrich", refused)
+        agency.lists[34] = [agency.item(str(n), f"Praktikum Data {n}") for n in range(20)]
+        assert scrapers.scrape_arbeitsagentur() == [] and len(agency.texts) == 1
+        assert ba_lists.REPORT["waiting"] == 20 and len(agency.asked) == len(ba_lists.LISTS)
+
     def test_ad_pages_that_do_not_answer_are_left_for_the_next_run(self, agency, monkeypatch):
         monkeypatch.setattr(scrapers, "_ba_enrich", lambda ref: agency.texts.append(ref) or {})
         agency.lists[34] = [agency.item(str(n), f"Praktikum Data {n}") for n in range(20)]
@@ -1011,7 +1050,13 @@ class TestPagesReadBefore:
         pages.state.empty, pages.state.code = {"a"}, 503
         for _ in range(4):
             pages(self.LIST, cap=10)
-        assert pages(self.LIST, cap=10)[0] == ["a"] and not scrapers.PAGES_EMPTY.get("Board")
+        assert pages(self.LIST, cap=10)[0] == ["a"]
+
+    def test_pages_that_always_fail_do_not_keep_the_others_from_being_read(self, pages):
+        pages.state.empty, pages.state.code = {"a", "b", "c"}, 500
+        assert pages(self.LIST)[0] == ["a", "b", "c"]
+        assert pages(self.LIST)[0] == ["d", "e", "f"]
+        assert pages(self.LIST)[0] == ["g", "a", "b"]
 
     def test_a_few_expired_pages_raise_no_alarm(self, pages):
         pages(self.LIST[:3])

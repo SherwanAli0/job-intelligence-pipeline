@@ -14,11 +14,13 @@ which cost nothing, and then in the open index, one small request per ad. A text
 job would mean a score for another job, so the rule is strict (_same, _one_text): the same
 employer and the same words in the title, apart from fillers; the title must name the work
 ("Werkstudent (m/w/d)" does not), and a short one ("Werkstudent IT") needs the same town as
-well; and when the copies found have different texts, as the German and the English version of
-one ad do, only one with exactly this title counts, or none. Tried on a week of Indeed's ads as if they had come from
-LinkedIn without a text: 3,709 got their own text, 14 none, and none that of another ad. Of
-238 whose own copy was taken away first, 201 got the text of the same ad in another entry; the
-others mostly another town's version or the one in the other language.
+well. A copy for another town counts only when two of them have the same text, which shows
+that the employer uses one text for all towns. When the copies found have different texts, as
+the German and the English version of one ad do, only one with exactly this title counts, or
+none. Tried on a week of Indeed's ads as if they had come from
+LinkedIn without a text: 3,711 got their own text, 12 none, and none that of another ad. Of
+125 whose own copy was taken away first, 109 got the text of the same ad in another entry; the
+others mostly the version in the other language, under the same title.
 What comes without a match is asked at LinkedIn as before.
 
 JOBHUNTER_TEXT_LOOKUP=off asks LinkedIn for every text, as before.
@@ -89,7 +91,8 @@ def _language(title: str) -> str:
 def _town(place: str) -> str:
     """The first word of a place that names a town: 'Greater Munich Metropolitan Area', 'München, BY, DE'."""
     for word in _WORD.findall((place or "").split(",")[0].lower()):
-        if word not in ("greater", "metropolitan", "area", "region", "bad", "sankt", "st"):
+        if word not in ("greater", "metropolitan", "area", "region", "bad", "sankt", "st", "germany", "deutschland",
+                        "de", "remote", "home", "office", "homeoffice"):
             return _TOWNS.get(word, word)
     return ""
 
@@ -119,6 +122,11 @@ def _one_text(row: dict, copies: list[dict]) -> str:
     def plain(title) -> str:
         return " ".join(str(title or "").lower().split())
 
+    town = _town(row.get("location"))
+    here = [c for c in copies if not town or _town(c.get("location")) in ("", town)]      # "": all of Germany
+    if not here and len(copies) < 2:
+        return ""                                # one ad for another town: it can be another team
+    copies = here or copies
     if len(copies) > 1:
         copies = [c for c in copies if plain(c.get("title")) == plain(row.get("title"))] or copies
     texts = [str(c["description"]) for c in copies]

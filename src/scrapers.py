@@ -583,11 +583,11 @@ def _boards_done(scraper: str) -> None:
 # seen_jobs beside the ad's id, so an ad that waits for its text or a score is opened again.
 # A page that answers without an ad (an expired one: 71 of the first 150 at Absolventa) is
 # asked once more, behind the new ones, and then left alone. One that was refused, or did not
-# answer, is asked again as if it were new. A site none of whose new pages gives an ad
+# answer, is asked again until it does, behind the new ones too. A site none of whose new pages gives an ad
 # has changed or refuses: nothing is noted, and it counts as silent for the dead-source alarm.
 # JOBHUNTER_PAGE_MEMORY=off opens the first ones of the list in every run, as before.
 PAGES_BEFORE: dict[str, set] = {}      # source -> pages listed now that an earlier run read
-PAGES_EMPTY: dict[str, set] = {}       # source -> marks of the pages that held no ad in this run
+PAGES_EMPTY: dict[str, set] = {}       # source -> marks of the pages that gave no ad in this run
 PAGE_OF_ROW: dict[str, str] = {}       # id of a row made in this run -> its page
 _PAGES_BROKEN = 5                      # so many new pages without one ad: the site has changed
 
@@ -602,13 +602,15 @@ def _page_memory_on() -> bool:
 
 def _pages_to_read(source: str, urls: list[str], cap: int) -> list[str]:
     """The pages of `urls` to open in this run, in their order: those no earlier run has
-    read, at most `cap`. One that held no ad last time comes after the others."""
+    read, at most `cap`. One that gave no ad last time comes after the others, so that pages
+    which always fail never keep the ones behind them from being read."""
     if not _page_memory_on():
         return urls[:cap]
     before = {_page_id(u) for u in urls} & set(KNOWN_JOB_IDS)
     if before:
         PAGES_BEFORE.setdefault(source, set()).update(before)
-    new = sorted((u for u in urls if _page_id(u) not in before), key=lambda u: _page_id(u, "void") in KNOWN_JOB_IDS)
+    new = sorted((u for u in urls if _page_id(u) not in before),
+                 key=lambda u: _page_id(u, "void") in KNOWN_JOB_IDS or _page_id(u, "late") in KNOWN_JOB_IDS)
     if len(new) > cap:
         print(f"  [{source}] {len(new)} pages not read before: {cap} now, the others in the next runs")
     return new[:cap]
@@ -632,6 +634,8 @@ def _read_pages(source: str, urls: list[str], fetch_one, workers: int | None = N
     out = _parallel_collect(urls, one, source, **({"workers": workers} if workers else {}))
     if not _page_memory_on():
         return out
+    if silent:
+        PAGES_EMPTY.setdefault(source, set()).update(_page_id(u, "late") for u in silent)
     again = {u for u in empty if _page_id(u, "void") in KNOWN_JOB_IDS}      # empty for the second time
     if out:
         PAGES_EMPTY.setdefault(source, set()).update(

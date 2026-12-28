@@ -5395,10 +5395,12 @@ def _board_standing(j: dict) -> str:
         if read is None:
             return "first" if key.startswith("board|") and "_board_new" not in j else ""
         hours = (sweep.run_start() - read).total_seconds() / 3600.0
-        # Indeed's and the Bundesagentur's lists ask for all the time since their last read,
-        # up to a week, so after a gap of days an ad of those days is new as well.
-        limit = sweep.MAX_HOURS if key.startswith(_TIMED_LISTS) else max_filter_age_hours()
-        return "new" if 0 < hours <= limit else ""
+        # Indeed's and the Bundesagentur's lists ask for all the time since their last complete
+        # read. So whatever they show that no run has seen is new, also after a gap of days and
+        # while a first reading goes on over several runs.
+        if key.startswith(_TIMED_LISTS):
+            return "new" if hours > 0 else ""
+        return "new" if 0 < hours <= max_filter_age_hours() else ""
     except Exception:
         return ""
 

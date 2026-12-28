@@ -210,7 +210,7 @@ the repository.
 | [handler.py](src/handler.py) / [storage.py](src/storage.py) | AWS entrypoint, S3 state and the overlap claim guard |
 | [secrets_loader.py](src/secrets_loader.py) / [metrics.py](src/metrics.py) | SSM secrets into the environment; optional CloudWatch metrics |
 | [robots.py](src/robots.py) / [robots_audit.py](src/robots_audit.py) | robots.txt rules every scraper request is checked against, and the audit that lists what they do not allow |
-| [tests/](tests/) | 5,809 offline tests (`pytest --collect-only -q`, 2026-12-28), run on every push to `main` and every pull request |
+| [tests/](tests/) | 5,817 offline tests (`pytest --collect-only -q`, 2026-12-28), run on every push to `main` and every pull request |
 | [data/](data/) | The two state files the rollback workflow commits: a snapshot from July 2026, production state lives in S3 |
 | [examples/](examples/) | Fictional profile file that shows the schema of the private one |
 | [aws/](aws/) | Task, schedule and IAM definitions, and `run-now.ps1` for a manual run |
@@ -2155,8 +2155,9 @@ no run had seen. The pace, the waits and the time of a read are the same.
 
 *Texts.* A LinkedIn ad mostly stands somewhere else as well. Before its page is asked, its text is looked for in
 this run's rows from Indeed and in the open index ([text_lookup.py](src/text_lookup.py)). A text of another job would
-be a score for another job, so employer and title must agree, a short title ("Werkstudent IT") needs the same town, and
-copies whose texts differ give none. In that read 23 of 55 texts came this way, before the rule was that strict.
+be a score for another job, so employer and title must agree, a short title ("Werkstudent IT") needs the same town, an ad
+for another town counts only when two of them have one text, and copies whose texts differ give none. Tried on 3,723 ads of
+Indeed: 3,711 got their own text, 12 none, none another's. In that read 23 of 55 texts came this way, before the rule was that strict.
 
 *Bundesagentur.* Of one week's 249 ads with tech work in the title 152 were wanted by place; 54 had been met, and
 50 came through no other source either. The text of an ad is one request more: a run asks for 300, and the rest of

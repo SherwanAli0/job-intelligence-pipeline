@@ -61,7 +61,11 @@ def _days(key: str) -> int:
     hours = (sweep.run_start() - covered).total_seconds() / 3600 if covered is not None else None
     if hours is None or hours < 0:
         return 7                                    # the first reading
-    return next((d for d in scrapers._BA_WINDOWS if hours <= d * 24 - 4), scrapers._BA_WINDOWS[-1])
+    days = next((d for d in scrapers._BA_WINDOWS if hours <= d * 24 - 4), scrapers._BA_WINDOWS[-1])
+    asked = scrapers._li_time(sweep.mark_value(key, "asked"))
+    if asked is not None and (sweep.run_start() - asked).total_seconds() < 3 * 86400:
+        return min(days, 7)                         # read in the last days, only its texts are behind
+    return days
 
 
 def _rank(title: str) -> int:
@@ -144,10 +148,16 @@ def read(clock=time.monotonic) -> list[dict]:
         if refused or silent >= _NO_ANSWER or texts >= _TEXTS or clock() - started > _SECONDS:
             waiting.add(ref)
             continue
+        scrapers._PAGE_STATUS.code = None
         details = scrapers._ba_enrich(ref)
         texts += 1
-        silent = 0 if details else silent + 1
         time.sleep(0.25)
+        status = getattr(scrapers._PAGE_STATUS, "code", None)
+        if not details and status in _REFUSED:
+            refused = str(status)
+            waiting.add(ref)
+            continue
+        silent = 0 if details else silent + 1
         text = details.get("description", "")
         for field in ("apply_url", "contact", "salary"):
             row[field] = details.get(field, "") or row[field]
