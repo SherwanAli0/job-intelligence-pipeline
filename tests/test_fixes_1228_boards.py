@@ -237,6 +237,49 @@ class TestESO:
         assert there["Engineering & Technology Internship"] and not there["Site Characterization Student"]
 
 
+def _rwth(number, title, about="", published="14/12/2026"):
+    return (f'<tr> <td style="x"> <h3 class="h5"> <a href="/cms/root/?sortby=STELLENBEZ">Job Description</a> </h3>'
+            f'<a href="/go/id/kbag/file/{number}/lidx/1/" target="_self" class="iconless">{title} [{number}]</a>'
+            f'{"<br/>" + about if about else ""}<br />[published {published}]</td> <td>Chair of X [125710]</td> <td>11/01/2027</td> </tr>')
+
+
+RWTH_PAGE = "<table><tbody>" + "".join([
+    _rwth("V000011783", "Research Assistant with a bachelor&#39;s degree (f/m/d)",
+          "Development of an LLM-based assistant for exam preparation"),
+    _rwth("V000011806", "Studentische Hilfskraft (w/m/d) – Fokus Data Intelligence Management (in German only)"),
+    _rwth("V000011801", "Research Assistant (f/m/d) - PhD Position on Driving Behavior"),
+    _rwth("V000011775", "Research Assistant/Associate (f/m/d)"),
+    _rwth("V000011827", "Wissenschaftliche Hilfskraft mit Bachelorabschluss (w/m/d) - Regelung (in German only)"),
+]) + "</tbody></table>"
+
+
+class TestRWTH:
+    LLM = "Research Assistant with a bachelor's degree (f/m/d) (student job) - Development of an LLM-based assistant for exam preparation"
+
+    def test_the_list(self):
+        rows = scrapers._wl_rwth_rows(RWTH_PAGE)
+        assert len(rows) == 5 and rows[0] == {
+            "title": self.LLM, "location": "Aachen, Germany", "posted": "",
+            "url": "https://www.rwth-aachen.de/go/id/kbag/file/V000011783/lidx/1/"}
+        assert rows[1]["title"] == "Studentische Hilfskraft (w/m/d) – Fokus Data Intelligence Management"
+
+    def test_only_student_jobs_are_opened(self, monkeypatch):
+        opened = []
+        monkeypatch.setattr(scrapers, "_WATCHLIST", [w for w in scrapers._WATCHLIST if w[0].startswith("RWTH")])
+        monkeypatch.setattr(scrapers, "_wl_get", lambda url: RWTH_PAGE)
+        monkeypatch.setattr(scrapers, "_page_text", lambda url: opened.append(url[-19:-8]) or "Python and large language models")
+        monkeypatch.setattr(scrapers, "KNOWN_JOB_IDS", set())
+        out = scrapers.scrape_internship_watchlist()
+        assert [u.strip("/") for u in opened] == ["V000011783", "V000011806", "V000011827"] and len(out) == 3
+        assert {j["company"] for j in out} == {"RWTH Aachen University"}
+
+    def test_the_english_name_of_the_job_is_read_as_a_student_job(self):
+        j = scrapers.job(title=self.LLM, company="RWTH Aachen University", location="Aachen, Germany", url="https://x.example/1",
+                         source="Watchlist", posted_at="", description="Good programming skills in Python, machine learning. " * 5)
+        assert main._job_form(j) == "student" and main._is_eligible_form(j) and main._is_attendable_from_germany(j)
+        assert scorer._student_job({**j, "_form": "student"})
+
+
 class TestWhoPassesFirstOnNewBoards:
     """What stands on a new board passes the age rule within a limit of 60 a run. On 28 December the
     52 new boards held 2,639 ads; in the order of the boards 30 student and junior jobs would have

@@ -8730,6 +8730,11 @@ _WL_FZJ_RSS = ("https://www.fz-juelich.de/++api++/@@rss?portal_type=Joboffer"
 # students at universities in its member states, in English, on no job board. The
 # list is one table on the start page; Chile is on it too.
 _WL_ESO = "https://recruitment.eso.org/"
+# RWTH Aachen's own job list (2026-12-28), the 50 latest on one page with title, subject,
+# institute and deadline. Its chairs look here for student assistants, some of them in
+# English (an LLM assistant for exam preparation at the Chair of AI Methodology), and none
+# of it stands on the student boards or in the open index. robots.txt allows everything.
+_WL_RWTH = "https://www.rwth-aachen.de/cms/root/wir/karriere/~buym/rwth-jobportal/?lidx=1"
 _WL_DE_MONTHS = {"jan": 1, "feb": 2, "mär": 3, "mrz": 3, "apr": 4, "mai": 5, "jun": 6,
                  "jul": 7, "aug": 8, "sep": 9, "okt": 10, "nov": 11, "dez": 12}
 
@@ -8903,12 +8908,41 @@ def _wl_eso() -> list[dict]:
     return _wl_eso_rows(_wl_get(_WL_ESO))
 
 
+def _wl_rwth_rows(text: str) -> list[dict]:
+    rows = []
+    for tr in re.findall(r"<tr>(.*?)</tr>", text, re.S):
+        a = re.search(r'<a href="(/go/id/[^"]+/file/V\d+[^"]*)"[^>]*>(.*?)</a>(.*?)</td>', tr, re.S)
+        if not a:
+            continue
+        title, about = (re.sub(r"\s+", " ", _html.unescape(re.sub(r"<[^>]+>", " ", part))).strip()
+                        for part in (a.group(2), a.group(3)))
+        title = re.sub(r"\s*\[V\d+\]$", "", title)
+        title = re.sub(r"\s*\(in German only\)$", "", title)
+        # "Research Assistant with a bachelor's degree" is the English name of the job of an
+        # enrolled Master's student (wissenschaftliche Hilfskraft), not of a staff scientist.
+        if re.search(r"assistant with an? bachelor", title, re.IGNORECASE):
+            title += " (student job)"
+        about = about.split("[published")[0].strip()
+        rows.append({"title": f"{title} - {about}" if about else title,
+                     "url": urllib.parse.urljoin(_WL_RWTH, a.group(1)),
+                     "location": "Aachen, Germany",
+                     # The list holds open jobs only, up to about four weeks old. With its date a
+                     # job would be dropped as old on the first read; the page names the deadline.
+                     "posted": ""})
+    return rows
+
+
+def _wl_rwth() -> list[dict]:
+    return _wl_rwth_rows(_wl_get(_WL_RWTH))
+
+
 _WATCHLIST = (
     ("Google", _WL_GOOGLE, _wl_google, None),
     ("Apple", _WL_APPLE, _wl_apple, _wl_apple_body),
     ("SAP", "https://careers.sap.com/search/?q=intern&locationsearch=germany", _wl_sap, None),
     ("Forschungszentrum Jülich", _WL_FZJ, _wl_fzj, None),
     ("ESO", _WL_ESO, _wl_eso, None),
+    ("RWTH Aachen University", _WL_RWTH, _wl_rwth, None),
 )
 
 
