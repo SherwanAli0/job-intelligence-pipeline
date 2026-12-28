@@ -3954,20 +3954,22 @@ def _wd_has_facet(node, name: str) -> bool:
 
 # -- Each employer's own filter for Germany (2026-12-28) ------------------------
 # The country filter was asked under one name, locationCountry. 13 of the 43 employers
-# name theirs otherwise (locationHierarchy1, Country, Location_Country) and 11 more list
+# name theirs otherwise (locationHierarchy1, Country, Location_Country) and 12 more list
 # only single places, so all of them were searched worldwide, and a search reads its first
-# 100 hits: NVIDIA had 23 internships open in Germany on 28 December, and since 1 December
-# the pipeline had met one of them here. Deutsche Bank (276 open jobs in Germany), Thermo
-# Fisher, AstraZeneca, Abbott, GE Vernova, KONE, Sartorius, Cisco, Roche and ING were read
-# the same way. Every list answer names the employer's filters. So when the usual name is
-# refused or ignored, the whole list is asked once, and Germany is looked up in it: the
-# country filter that has it, else every single place in Germany. The searches then ask
-# for these alone, most of them one page instead of five. What was found holds for both
-# passes of the run. An empty answer to a filter that is known to work is an empty answer:
-# the search is not repeated worldwide.
+# 100 hits. In December 6,384 of the 7,040 Workday ads that reached the filters were abroad.
+# NVIDIA (31 open jobs in Germany on 28 December), Deutsche Bank (276), Thermo Fisher,
+# AstraZeneca, Abbott, GE Vernova, KONE, Sartorius, Cisco, Roche and ING were read that way.
+# Every list answer names the employer's filters. So when the usual name is refused or
+# ignored, the whole list is asked once, and Germany is looked up in it: the country filter
+# that has it, else every single place in Germany. The searches then ask for these alone,
+# most of them one page instead of five. What was found holds for both passes of the run.
+# An empty answer to a filter that is known to work is an empty answer: the search is not
+# repeated worldwide. Among single places only those count that the place lists know, and
+# de_towns.py for bare towns: Roche lists "Penzberg" and "Grenzach" without a country.
 # JOBHUNTER_WORKDAY_OWN_FACET=off: the usual name or none, as before.
 _WD_OWN_FACETS: dict = {}         # "tenant/site" -> its filter for Germany, {} when it has none
 _RE_WD_GERMANY = re.compile(r"\s*(?:germany|deutschland)\s*", re.IGNORECASE)
+_RE_WD_PLACE_PARAM = re.compile(r"countr|locat|region|land", re.IGNORECASE)     # not hiringCompany
 
 
 def _wd_own_facet_on() -> bool:
@@ -3986,21 +3988,31 @@ def _wd_facet_values(node, param: str = ""):
         yield from _wd_facet_values(node.get("values") or [], name or param)
 
 
+def _wd_in_germany(place: str) -> bool:
+    """Is this value of an employer's list of places in Germany? By the place lists of the
+    whole pipeline, or as a bare town (de_towns.py) that names nothing abroad."""
+    if _de_place(place):
+        return True
+    from de_towns import town_in_germany
+    return town_in_germany(place) and not _foreign_place(place)
+
+
 def _wd_germany_facet(data) -> dict:
     """The employer's own filter for Germany in a list answer: {parameter: [ids]}, or {}."""
     values = list(_wd_facet_values(data.get("facets") if isinstance(data, dict) else None))
     for param, name, value in values:
-        if param != "locations" and _RE_WD_GERMANY.fullmatch(name):
+        if param != "locations" and _RE_WD_PLACE_PARAM.search(param) and _RE_WD_GERMANY.fullmatch(name):
             return {param: [value]}
-    places = [value for param, name, value in values if param == "locations" and _de_place(name)]
+    places = [value for param, name, value in values if param == "locations" and _wd_in_germany(name)]
     return {"locations": places} if places else {}
 
 
 def _wd_known_skipped() -> bool:
-    """An ad every earlier run has judged is dropped by its id whatever its text says, but
+    """An ad an earlier run has judged is dropped by its id whatever its text says, but
     its page was asked again in every run, up to 30 per employer. Its row now goes on
-    without one, and the pages go to the new ads (2026-12-28).
-    JOBHUNTER_WORKDAY_KNOWN_ADS=ask: as before."""
+    without one, so that it counts as still listed, and the pages go to the new ads
+    (2026-12-28). Such a row never stands for a new copy of the job from another source
+    (main._better_copy). JOBHUNTER_WORKDAY_KNOWN_ADS=ask: as before."""
     return os.environ.get("JOBHUNTER_WORKDAY_KNOWN_ADS", "skip").strip().lower() != "ask"
 
 
@@ -4237,13 +4249,14 @@ def _workday_cxs_tenant(entry, deadlines=None, mode="all", known=frozenset()) ->
     if _wd_known_skipped() and KNOWN_JOB_IDS:
         for c in ranked:
             c["known"] = make_id(_wd_job_link(host, site, c["path"]) or list_url, c["title"], tenant) in KNOWN_JOB_IDS
-        ranked.sort(key=lambda c: c["known"])            # the new ones first, each part in its order
-    picked = ranked[:keep]
+    # The limit is one on pages asked: a known ad asks for none, so it takes no slot.
+    known_ads = [c for c in ranked if c.get("known")]
+    picked = known_ads + [c for c in ranked if not c.get("known")][:keep]
 
     # Phase 3 - DETAIL. One GET per kept posting that is new.
     for n, c in enumerate(picked):
-        if time.time() >= detail_stop:
-            _wd_count("details_skipped", sum(1 for x in picked[n:] if not x.get("known")))   # the lowest-ranked ones
+        if n >= len(known_ads) and time.time() >= detail_stop:
+            _wd_count("details_skipped", len(picked) - n)   # the lowest-ranked ones
             break
         try:
             job_url = _wd_job_link(host, site, c["path"]) or list_url
@@ -4273,6 +4286,8 @@ def _workday_cxs_tenant(entry, deadlines=None, mode="all", known=frozenset()) ->
             )
             if not desc:
                 row["_stub"] = True       # a link is not an ad body
+            if known_ad:
+                row["_known_ad"] = True
             out.append(row)
             if ask:
                 time.sleep(0.15)  # rate-limit description fetches

@@ -1019,6 +1019,12 @@ def _dedup_cross_source(jobs: list[dict]) -> list[dict]:
 
 def _better_copy(j: dict, prior: dict, identity: bool = True) -> bool:
     """Should copy j be kept instead of prior? Decided before any score."""
+    if bool(j.get("_known_ad")) != bool(prior.get("_known_ad")):
+        # A Workday ad judged in an earlier run comes back without its text
+        # (2026-12-28, scrapers._wd_known_skipped) and is dropped by its id. A
+        # copy from another source never goes with it: it is judged by its own
+        # text, or stopped by the emailed memory, which knows the merged copy.
+        return not j.get("_known_ad")
     if _title_only(j) != _title_only(prior):
         # One copy is known by title only (its site refuses the page, or its
         # page is not the ad), the other can be read and scored: the readable

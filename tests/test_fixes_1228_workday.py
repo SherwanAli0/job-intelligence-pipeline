@@ -1,12 +1,14 @@
 """Workday: each employer's own filter for Germany, and no page for known ads (28 December 2026).
 
 The country filter was asked under one name. 13 of the 43 employers use another and
-11 list only single places, so they were searched worldwide and a search read its first
-100 hits: 23 internships at NVIDIA in Germany, of which the pipeline had met one in
-December. The answers below have the shape the real ones had on 28 December 2026.
+12 list only single places, so they were searched worldwide and a search read its first
+100 hits: 6,384 of the 7,040 Workday ads that reached the filters in December were abroad.
+The answers below have the shape the real ones had on 28 December 2026.
 """
 import pytest
 
+import de_towns
+import main
 import scrapers
 
 DE = scrapers._WD_COUNTRY_DE
@@ -37,6 +39,25 @@ class TestTheLookUp:
                                   "Warsaw, Poland", "Germany, Munich")}
         assert scrapers._wd_germany_facet(data) == {"locations": ["id-0", "id-1", "id-3", "id-5"]}
 
+    def test_bare_towns(self):
+        """Roche names its sites without a country, GEA with an address or a building."""
+        names = ("Penzberg", "Grenzach", "Buechen - TUC", "Elsdorf : Siemensstraße 9", "Kitzingen", "Mannheim",
+                 "Hudson", "Baden", "Kirchberg", "Kaiseraugst", "Rotkreuz", "Springfield", "ERROR:#N/A", "FT Home Based",
+                 "Hanover, NH", "Wallau, Switzerland")
+        assert scrapers._wd_germany_facet({"facets": _places(*names)}) == {
+            "locations": [f"id-{i}" for i in range(6)]}
+
+    def test_the_town_list_names_no_place_the_filters_call_foreign(self):
+        assert len(de_towns.TOWNS) > 700 and not [t for t in de_towns.TOWNS if scrapers._foreign_place(t)]
+        assert not [t for t in de_towns.TOWNS if t != de_towns.fold(t) or "_" in t or "- " in t]
+
+    def test_only_a_filter_of_places_counts(self):
+        """"Germany" as the value of another filter (the hiring company) is no country filter."""
+        company = {"facetParameter": "hiringCompany", "values": [{"descriptor": "Germany", "id": "c-1", "count": 3}]}
+        assert scrapers._wd_germany_facet({"facets": [company]}) == {}
+        assert scrapers._wd_germany_facet({"facets": [company, *_places("Berlin, Germany")]}) == {"locations": ["id-0"]}
+        assert scrapers._wd_germany_facet({"facets": [company, *_country("Country")]}) == {"Country": ["de-1"]}
+
     @pytest.mark.parametrize("data", [
         {}, None, {"facets": []}, {"facets": None}, {"facets": _places("Warsaw, Poland")}, {"facets": [TIME]},
         {"facets": [{"facetParameter": "locations", "values": [{"descriptor": "Berlin, Germany"}]}]},     # no id
@@ -65,7 +86,7 @@ def tenant(monkeypatch):
     scrapers._WD_FACET_IGNORED.clear()
     monkeypatch.setitem(scrapers._WD_STATS, "details_refused", 0)
 
-    def run(answer, entry=("nvidia", "wd5", "Site"), mode="base"):
+    def run(answer, entry=("nvidia", "wd5", "Site"), mode="base", deadlines=None):
         calls, details = [], []
 
         def post(url, json=None, headers=None, timeout=0):
@@ -75,7 +96,7 @@ def tenant(monkeypatch):
         monkeypatch.setattr(scrapers, "_wd_fetch_description",
                             lambda host, t, s, path: details.append(path) or "An English ad about data. " * 20)
         monkeypatch.setattr(scrapers.time, "sleep", lambda *_: None)
-        return scrapers._workday_cxs_tenant(entry, None, mode), calls, details
+        return scrapers._workday_cxs_tenant(entry, deadlines, mode), calls, details
     return run
 
 
@@ -189,15 +210,51 @@ class TestKnownAdsTakeNoPage:
         known = self._known(monkeypatch, range(0, 28))                       # three of the 31 are new
         rows, _, pages = tenant(_nvidia)
         assert sorted(pages) == ["/job/28", "/job/29", "/job/30"]
-        assert len(rows) == 30 and [r["id"] in known for r in rows[:4]] == [False, False, False, True]
-        assert all(r.get("_stub") for r in rows if r["id"] in known)
+        assert len(rows) == 31 and sum(r["id"] in known for r in rows) == 28
+        assert all(bool(r.get("_known_ad")) is bool(r.get("_stub")) is (r["id"] in known) for r in rows)
         assert scrapers._WD_STATS["details_refused"] == 0
+
+    def test_they_take_no_slot_from_the_new_ones(self, tenant, monkeypatch):
+        self._known(monkeypatch, range(0, 10))
+        monkeypatch.setattr(scrapers, "_WD_KEEP_PER_TENANT", scrapers._WD_KEEP_FULLTIME + 4)
+        rows, _, pages = tenant(_nvidia)
+        assert len(pages) == 4 and len(rows) == 10 + 4          # still listed: every known one comes back
+
+    def test_the_time_limit_costs_none_of_them(self, tenant, monkeypatch):
+        """No time left for pages: the known ads need none, the new ones are counted as skipped."""
+        known = self._known(monkeypatch, range(0, 28))
+        monkeypatch.setitem(scrapers._WD_STATS, "details_skipped", 0)
+        rows, _, pages = tenant(_nvidia, deadlines=(float("inf"), 0))
+        assert {r["id"] for r in rows} == known and not pages and scrapers._WD_STATS["details_skipped"] == 3
 
     def test_the_switch(self, tenant, monkeypatch):
         self._known(monkeypatch, range(0, 28))
         monkeypatch.setenv("JOBHUNTER_WORKDAY_KNOWN_ADS", "ask")
         _, _, pages = tenant(_nvidia)
         assert len(pages) == 30
+
+
+class TestACopyFromAnotherSource:
+    """A known ad comes back without its text. A new copy of the job must not go down with it."""
+    ENGLISH = "We are looking for a working student who builds data pipelines with our team every week. " * 5
+
+    def _row(self, number, source, text, **more):
+        j = scrapers.job(title="Data Intern", company="gea", location="Bonn, Germany", url=f"https://x.example/{number}",
+                         source=source, description=text, posted_at="")
+        return {**j, **more}
+
+    def _kept(self, *rows):
+        return [r["url"][-1] for r in main._dedup_cross_source([dict(r) for r in rows])]
+
+    def test_the_new_copy_is_kept_whichever_comes_first(self):
+        old = self._row(1, "Workday-CXS", "View full job on Workday: https://x.example/1", _stub=True, _known_ad=True)
+        new = self._row(2, "linkedin", self.ENGLISH)
+        assert self._kept(old, new) == self._kept(new, old) == ["2"]
+        kept = main._dedup_cross_source([dict(old), dict(new)])[0]
+        assert kept["_merged_ids"] == [old["id"]] and kept["_also"][0]["url"] == old["url"]    # the emailed memory sees it
+
+    def test_between_new_ads_the_employers_own_still_wins(self):
+        assert self._kept(self._row(1, "Workday-CXS", self.ENGLISH), self._row(2, "linkedin", self.ENGLISH)) == ["1"]
 
 
 def test_the_log_names_them(monkeypatch, capsys):
