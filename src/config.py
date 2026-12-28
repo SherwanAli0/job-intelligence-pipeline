@@ -542,6 +542,7 @@ PERSONIO_SLUGS = [
     "revel8",          # 24 - München, applied-AI internships
     "audi-formula-racing", # 16 - Neuburg, data internships
     "tngtech",         # 16 - TNG, München/Karlsruhe, robotics and AI internships
+    "cloover",         # 34 - Berlin, AI engineering and automation
     "mpcm",            # 9 - Münchmeyer Petersen, Hamburg, AI products
     "shipzero",        # 2 - Hamburg, working student data engineering
     "sungrow-emea",    # 164 - München, IT and data internships in English
@@ -780,6 +781,7 @@ ASHBY_SLUGS = [
     "sereact",         # 50 - Stuttgart, robotics AI
     "neura-robotics-gmbh", # 452 - Metzingen, robotics
     "thorit",          # 13 - Böblingen, working student AI
+    "uplane",          # 10 - Berlin, AI marketing, internships in English
     "reonic",          # 31 - Berlin, AI and data internships
     "limetax",         # 18 - Berlin, AI engineering internships
     "lyceum",          # 22 - Berlin, GPU cloud
@@ -820,5 +822,6 @@ RECRUITEE_SLUGS = [
     "wmdservicegmbh",  # 90 - Dortmund
     "tytantechnologiesgmbh", # 48 - München, data engineering, English
     "quantumsystemsgmbh", # 216 - Gilching, drones, 18 student ads
+    "forwardearth",    # 3 - Berlin, climate software, internships in English
     "maibornwolffgmbh", # 6 - Bonn office, software/AI consultancy
 ]
