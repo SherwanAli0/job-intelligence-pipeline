@@ -2,8 +2,8 @@
 
 The country filter was asked under one name. 13 of the 43 employers use another and
 12 list only single places, so they were searched worldwide and a search read its first
-100 hits: 6,384 of the 7,040 Workday ads that reached the filters in December were abroad.
-The answers below have the shape the real ones had on 28 December 2026.
+100 hits: of the 7,040 Workday rows that reached the filters in December, 656 named a
+place in Germany. The answers below have the shape the real ones had on 28 December 2026.
 """
 import pytest
 

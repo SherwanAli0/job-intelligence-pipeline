@@ -3956,7 +3956,8 @@ def _wd_has_facet(node, name: str) -> bool:
 # The country filter was asked under one name, locationCountry. 13 of the 43 employers
 # name theirs otherwise (locationHierarchy1, Country, Location_Country) and 12 more list
 # only single places, so all of them were searched worldwide, and a search reads its first
-# 100 hits. In December 6,384 of the 7,040 Workday ads that reached the filters were abroad.
+# 100 hits. Of the 7,040 Workday rows that reached the filters in December, 656 named a
+# place in Germany, 4,204 one abroad and the others none that could be told.
 # NVIDIA (31 open jobs in Germany on 28 December), Deutsche Bank (276), Thermo Fisher,
 # AstraZeneca, Abbott, GE Vernova, KONE, Sartorius, Cisco, Roche and ING were read that way.
 # Every list answer names the employer's filters. So when the usual name is refused or

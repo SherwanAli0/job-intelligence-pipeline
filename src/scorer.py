@@ -2627,11 +2627,17 @@ _RE_STUDENT_JOB_TITLE = re.compile(
     r"\bintern(?:ship|s)?\b|praktik\w*|praxissemester|werkstud\w*|\bworking[\s-]+stud\w*"
     r"|\bstudent(?:ische\w*|\w*[\s-]+(?:worker|assistant|job))|hilfskraft|hilfskräfte|\bhiwi\b",
     re.IGNORECASE)
-_RE_NOT_A_STUDENT_JOB = re.compile(
-    r"^\s*(?:senior|sr\.?|principal|head\s+of|lead(?!\s+gen)|leiter\w*|leitung|director)\b"
-    r"|\b(?:intern(?:ship)?s?|student\w*|praktik\w*)[\s-]+program\w*[\s-]+(?:manager\w*|coordinator|lead|leiter\w*)\b"
+# A title that opens with a rank is no student job, whatever follows ("Senior Data Scientist -
+# mentoring interns", "Head of Internships"); the other phrases speak of somebody else's
+# internship, and what is left of the title decides ("Werkstudent Recruiting &
+# Praktikantenbetreuung" is one, "Internship Program Manager" is none).
+_RE_RANK_TITLE = re.compile(
+    r"^\s*(?:senior(?!\s+year)|sr\.?|principal|head\s+of|lead(?!\s+gen)|leiter\w*|leitung|director(?!'))\b",
+    re.IGNORECASE)
+_RE_OTHERS_INTERNSHIP = re.compile(
+    r"\b(?:intern(?:ship)?s?|student\w*|praktik\w*)[\s-]+program\w*[\s-]+(?:manager\w*|coordinator|lead|leiter\w*)\b"
     r"|(?:praktikant|werkstudent)\w*(?:programm|betreu)\w*"
-    r"|\b(?:mentor|supervis|coach|betreu)\w*\s+(?:\w+\s+){0,2}(?:interns|praktikant\w*|werkstudent\w*|students)\b"
+    r"|\b(?:mentor|supervis|coach|betreu)\w*\s+(?:\w+\s+){0,2}(?:interns|praktikant(?:en|innen)|werkstudent(?:en|innen)|students)\b"
     r"|\b(?:kein\w*|no|not\s+an?)\s+(?:intern(?:ship)?|praktik\w*|werkstud\w*|working\s+student)\b",
     re.IGNORECASE)
 _RE_SOFTWARE_TITLE = re.compile(
@@ -2644,14 +2650,15 @@ _RE_DOCTORATE = re.compile(
 
 
 _RE_MASTER_WORD = re.compile(
-    r"\bmaster(?:abschluss|studium|degree|'?s)?\b(?!'?s?\s+(?:data|thesis)|\s+of\s+(?!science|arts|engineering))"
-    r"|\bmsc\b", re.IGNORECASE)
+    r"(?<!scrum )\bmaster(?:abschluss|studium|niveau|degree|'?s)?\b(?!'?s?\s+(?:data|thesis)|\s+of\s+(?!science|arts|engineering))"
+    r"|\bmsc\b|\bms\s+degree", re.IGNORECASE)
 _RE_FINISHED_WORD = re.compile(
     r"\b(?:holds?|completed|finished|obtained|required|mandatory|must|erforderlich|vorausgesetzt|zwingend)\b"
-    r"|abgeschlossen|abschluss", re.IGNORECASE)
-_RE_STUDYING_WORD = re.compile(
-    r"enrol|pursu|studying|student|studier|immatrikul|eingeschrieben|currently|derzeit|aktuell|laufend|bachelor",
+    r"|abgeschlossen|abschluss|\b(?:have|with|possess)\s+(?:an?\s+)?(?:\w+\s+)?(?:master|msc)|^\W*(?:an?\s+)?(?:master|msc)",
     re.IGNORECASE)
+_RE_STUDYING_WORD = re.compile(
+    r"enrol|pursu|studying|\bstudy\b|student|studier|immatrikul|eingeschrieben|currently|derzeit|aktuell|laufend|bachelor"
+    r"|semester|bevor\b|program", re.IGNORECASE)
 
 
 def _asks_finished_master(text: str) -> bool:
@@ -2672,7 +2679,8 @@ def _student_job(j: dict) -> bool:
     """An internship or a student job by its title; one the form check read as something
     else ("(Junior) Consultant ... oder Werkstudent" as full-time) is none."""
     title = j.get("title") or ""
-    return (bool(_RE_STUDENT_JOB_TITLE.search(title)) and not _RE_NOT_A_STUDENT_JOB.search(title)
+    return (not _RE_RANK_TITLE.search(title)
+            and bool(_RE_STUDENT_JOB_TITLE.search(_RE_OTHERS_INTERNSHIP.sub(" ", title)))
             and (j.get("_form") or "student") in ("internship", "student"))
 
 

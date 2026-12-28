@@ -207,7 +207,7 @@ the repository.
 | [handler.py](src/handler.py) / [storage.py](src/storage.py) | AWS entrypoint, S3 state and the overlap claim guard |
 | [secrets_loader.py](src/secrets_loader.py) / [metrics.py](src/metrics.py) | SSM secrets into the environment; optional CloudWatch metrics |
 | [robots.py](src/robots.py) / [robots_audit.py](src/robots_audit.py) | robots.txt rules every scraper request is checked against, and the audit that lists what they do not allow |
-| [tests/](tests/) | 5,641 offline tests (`pytest --collect-only -q`, 2026-12-28), run on every push to `main` and every pull request |
+| [tests/](tests/) | 5,658 offline tests (`pytest --collect-only -q`, 2026-12-28), run on every push to `main` and every pull request |
 | [data/](data/) | The two state files the rollback workflow commits: a snapshot from July 2026, production state lives in S3 |
 | [examples/](examples/) | Fictional profile file that shows the schema of the private one |
 | [aws/](aws/) | Task, schedule and IAM definitions, and `run-now.ps1` for a manual run |
@@ -2057,12 +2057,12 @@ A second look the same night at open jobs that had never reached an email.
 each employer for its jobs in Germany, under the one name that filter usually has. 13 of the 43
 employers name it otherwise (`locationHierarchy1`, `Country`, `Location_Country`) and 12 more list only
 single places. Those 25 were searched worldwide, and a search reads its first 100 hits: of the 60 ads read
-from NVIDIA and Deutsche Bank on 28 December, 4 were in Germany, where the two had 307 open jobs, and
-6,384 of the 7,040 Workday ads that reached the filters in December were abroad. Every answer names the
-employer's own filters. So when the usual name is refused or ignored, the whole list is asked once and
+from NVIDIA and Deutsche Bank on 28 December, 4 were in Germany, where the two had 307 open jobs. Of the
+7,040 Workday rows that reached the filters in December, 656 named a place in Germany and 4,204 one abroad.
+Every answer names the employer's own filters. So when the usual name is refused or ignored, the whole list is asked once and
 Germany is looked up in it, as a country or as all its places there. The same two employers then gave 25
 ads, all in Germany, with 27 list requests instead of 38. An empty answer to a filter that works is no
-longer repeated worldwide. Some lists hold bare towns ("Penzberg", "Buechen - TUC"): 718 German towns that
+longer repeated worldwide. Some lists hold bare towns ("Penzberg", "Buechen - TUC"): 713 German towns that
 the place filters do not name stand in [de_towns.py](src/de_towns.py), read for these lists alone.
 
 The page of an ad that earlier runs have judged is not asked again (up to 30 per employer and run until
