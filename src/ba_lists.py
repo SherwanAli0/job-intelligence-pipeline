@@ -3,10 +3,9 @@ ba_lists.py - the Bundesagentur für Arbeit read as complete lists (28 December 
 
 The agency's search was asked 41 keyword searches a run for student jobs and internships
 ("Werkstudent Data Science" around Bonn, "Praktikum Machine Learning" with home office).
-Read whole, one week of its board held 249 student, internship and beginner ads with tech
-work in the title. By the owner's rule on places 152 of them were wanted; the pipeline had
-met 54 through any source, 48 more come through the open index and Indeed's lists, and 50
-through nothing: "Praktikum Corporate Reporting & Analytics" or "Werkstudent*in
+Read whole, one week of its board held 155 different student, internship and beginner ads
+with tech work in the title that the owner's rule on places lets through. The pipeline had met
+60 of them through any source: "Praktikum Corporate Reporting & Analytics" or "Werkstudent*in
 IT-Sicherheit" in Essen match no keyword pair.
 
 The agency marks internships, trainee and student posts itself (angebotsart 34), and all of

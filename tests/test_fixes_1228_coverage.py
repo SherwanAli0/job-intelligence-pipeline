@@ -296,7 +296,11 @@ class TestWhatTheEmailSays:
         linkedin.fill("werkstudent", student(60) + ["Werkstudent Verkauf"] * 140)
         scrapers.scrape_linkedin(with_inbox=False)
         note = scrapers.linkedin_lane_note()
-        assert note.startswith("LinkedIn: 7 of 7 lists for Germany read, the most likely ads first: 80 of the 200 results")
+        assert note == ("LinkedIn: 80 of 200 matching ads read, the most likely ones first. 7 of 7 lists and 30 of 30 "
+                        "other searches were finished.")
+        scrapers.LINKEDIN_REPORT.update(cut_short=4, reasons={"refused": 3, "time": 1}, done=33, waiting=12)
+        assert scrapers.linkedin_lane_note().endswith("26 of 30 other searches were finished (LinkedIn refused further "
+                                                      "requests); the rest follows. 12 ads came from the LinkedIn reads in between.")
         assert not scrapers.linkedin_lane_warnings()
 
     def test_a_list_whose_first_page_was_read_is_no_warning(self, linkedin):
@@ -968,6 +972,14 @@ class TestTheWeeklyCheckFromOutside:
         assert coverage_check.note().startswith("Weekly check from outside: 240 employers listed 3 student, internship and "
                                                 "beginner tech jobs in Germany 2 to 10 days ago, and the pipeline had found 2")
         assert "(67%). Not found: Praktikum Machine Learning (Acme GmbH, Köln, NRW, Germany)." in coverage_check.note()
+
+    @pytest.mark.parametrize("title,company,known", [
+        ("Werkstudent (m/w/d) GenAI & Agentic AI", "SopraSteria1", True),
+        ("Werkstudent GenAI & Agentic AI Consulting", "Sopra Steria SE", True),
+        ("Werkstudent Buchhaltung", "Sopra Steria", False), ("Werkstudent GenAI & Agentic AI", "Sopra Bank", False)])
+    def test_employers_and_titles_are_compared_loosely(self, title, company, known):
+        role = {"title": "Werkstudent GenAI & Agentic AI (m/w/d)", "company": "Sopra Steria", "location": "Köln"}
+        assert coverage_check._alike(role, {"title": title, "company": company, "location": ""}) is known
 
     def test_without_the_list_nothing_is_said(self, entry):
         assert coverage_check.check([], self.WANTED) == {} and coverage_check.note() == ""

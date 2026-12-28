@@ -4,9 +4,8 @@ indeed_lists.py - Indeed read as complete lists (28 December 2026).
 Until now Indeed was asked 84 keyword searches a run ("Werkstudent Data Science",
 "Praktikum Datenanalyse" and so on). Each came back whole, so nothing looked wrong. But an
 ad that none of the 84 word pairs matches was never seen. Measured over the week to 28
-December against the full lists: of 247 student and internship ads with tech work in the
-title the pipeline had met 137 through Indeed and 28 through another source, and 82 (33%)
-never; of 65 junior ones 38 never (58%).
+December against the full lists: of 235 student and internship ads with tech work in the
+title the pipeline had met 161 through any source (69%), of 71 beginner ads 35 (49%).
 
 The full lists are short: one search for one form word ("werkstudent") returns every ad with
 it, 100 to a page and with its text. All student, internship, trainee and junior ads of a

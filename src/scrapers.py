@@ -4558,9 +4558,9 @@ _ADZUNA_QUERIES = (
 
 
 # Lists instead of the 20 searches above (2026-12-28). A search gave its newest 50 ads and
-# no more, and an ad that matched none of the word pairs was never seen: of the 197 student,
-# internship and beginner ads in tech that Adzuna held for some days, 76 had been met before
-# and 37 came through no other source either. Now it is asked for every ad with the form in
+# no more, and an ad that matched none of the word pairs was never seen: of the 207 student,
+# internship and beginner ads in tech that Adzuna held for some days, 88 had been met through
+# any source. Now it is asked for every ad with the form in
 # its title and a word of tech work in its text, newest first, back to the last read. The
 # lists take turns page by page, and a run sends at most _ADZUNA_CALLS requests: the free
 # plan's month holds 1,000. JOBHUNTER_ADZUNA_LISTS=off: the searches above.
@@ -4884,8 +4884,8 @@ def scrape_recruitee() -> list[dict]:
 # company out of the title. Feed is ~14 MB.
 #
 # Until 28 December 2026 the first 300 items were read. The feed held 1,983 then, 387 of
-# them of one day, and behind the 300 stood 21 student and beginner ads of the last two
-# weeks that no run had seen. Now every item of the last _GTJ_DAYS is read. The text of an
+# them of one day, and of its 33 student and beginner ads of the last two weeks no run had
+# seen 12. Now every item of the last _GTJ_DAYS is read. The text of an
 # ad seen before is not worked out again.
 
 _GERMANTECHJOBS_RSS = "https://www.germantechjobs.de/rss"
@@ -6370,8 +6370,8 @@ _li_clock = time.monotonic
 # searches of the same 24 hours found together; the three others were an engineer's
 # internship, an HR job and a thesis in optics. "Trainee" and "Entry Level" held all 18
 # beginner ads that six searches found. Before, only NRW was read as a list. The rest of
-# Germany came from 84 keyword searches, of which a read reached a few, and of the
-# student, internship and junior ads of one day 4 in 10 had never been seen.
+# Germany came from 84 keyword searches, of which a read reached a few: in twelve days 23 of
+# all 112 had a turn, so an ad could wait for days.
 #
 # So a read begins with the first page of each list in _LI_WIDE, the most likely ads.
 # Then it goes deeper into them by turns, into each until two pages in a row bring no new
@@ -7731,10 +7731,16 @@ def linkedin_lane_note() -> str:
     lists = [p for name, p in (r.get("pools") or {}).items() if name.startswith("all|")]
     if lists:
         # LinkedIn's own count against what was read (2026-12-28).
-        read = sum(1 for p in lists if p["status"] in _LI_DONE)
-        text = (f"LinkedIn: {read} of {len(lists)} lists for Germany read, the most likely ads first: "
-                f"{sum(p['read'] for p in lists)} of the {sum(max(p.get('total') or 0, p['read']) for p in lists)} "
-                f"results LinkedIn counts. {r['done']} of {r['searches']} searches in all were read as far as planned")
+        read, others = sum(1 for p in lists if p["status"] in _LI_DONE), r["searches"] - len(lists)
+        text = (f"LinkedIn: {sum(p['read'] for p in lists):,} of "
+                f"{sum(max(p.get('total') or 0, p['read']) for p in lists):,} matching ads read, the most likely ones "
+                f"first. {read} of {len(lists)} lists and {r['done'] - read} of {others} other searches were finished")
+        if r["cut_short"]:
+            reasons = r.get("reasons") or {r.get("halt") or "": r["cut_short"]}
+            text += f" ({_LI_WHY.get(max(reasons, key=reasons.get), 'the reading stopped early')}); the rest follows"
+        if r.get("waiting"):
+            text += f". {r['waiting']} ads came from the LinkedIn reads in between"
+        return text + "."
     if r["cut_short"]:
         reasons = r.get("reasons") or {r.get("halt") or "": r["cut_short"]}
         main_reason = max(reasons, key=reasons.get)

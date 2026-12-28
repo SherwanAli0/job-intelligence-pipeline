@@ -30,7 +30,7 @@ github.com/heynish/werkstudent-praktikum-jobs (source "EntryJobsDACH") is a file
 student, internship, graduate and junior jobs that 240 employers in Germany, Austria and
 Switzerland list on their own recruiting systems, renewed every morning and free to use
 ("Frei nutzbar"). One request reads it. Most of it comes through other sources already: of
-66 fitting ads of two weeks 61 did. So it closes gaps, and coverage.py measures once a week
+66 fitting ads of two weeks 63 did. So it closes gaps, and coverage.py measures once a week
 with it how much of it the pipeline had found by itself.
 
 JOBHUNTER_OPEN_INDEX=off, JOBHUNTER_STUDENT_BOARD=off and JOBHUNTER_ENTRY_LIST=off switch

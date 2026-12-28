@@ -210,7 +210,7 @@ the repository.
 | [handler.py](src/handler.py) / [storage.py](src/storage.py) | AWS entrypoint, S3 state and the overlap claim guard |
 | [secrets_loader.py](src/secrets_loader.py) / [metrics.py](src/metrics.py) | SSM secrets into the environment; optional CloudWatch metrics |
 | [robots.py](src/robots.py) / [robots_audit.py](src/robots_audit.py) | robots.txt rules every scraper request is checked against, and the audit that lists what they do not allow |
-| [tests/](tests/) | 5,817 offline tests (`pytest --collect-only -q`, 2026-12-28), run on every push to `main` and every pull request |
+| [tests/](tests/) | 5,821 offline tests (`pytest --collect-only -q`, 2026-12-28), run on every push to `main` and every pull request |
 | [data/](data/) | The two state files the rollback workflow commits: a snapshot from July 2026, production state lives in S3 |
 | [examples/](examples/) | Fictional profile file that shows the schema of the private one |
 | [aws/](aws/) | Task, schedule and IAM definitions, and `run-now.ps1` for a manual run |
@@ -2126,9 +2126,11 @@ Tests: [test_fixes_1228_workday.py](tests/test_fixes_1228_workday.py),
 
 Every run read its sources without an error, and still nobody could say how much of the market it saw.
 So each big board was read whole once and held against what the pipeline had met in December.
-In one week LinkedIn, Indeed, the Bundesagentur für Arbeit and Adzuna held 781 different student,
-internship and beginner ads in Germany with tech work in the title. The pipeline had met 427 of them (55%): 62%
-of the student jobs and internships, 36% of the beginner jobs. Nothing had failed. The boards were asked
+In one week LinkedIn, Indeed, the Bundesagentur für Arbeit and Adzuna held 767 different student,
+internship and beginner ads in Germany with tech work in the title. The pipeline had met 440 of them (57%): 66%
+of the student jobs and internships, 37% of the beginner jobs. By board: 89% of LinkedIn's, 64% of Indeed's, 43% of
+Adzuna's and 39% of the Bundesagentur's. An ad counts as met when any source had brought a job of the same employer with
+nearly the same title. Nothing had failed. The boards were asked
 word pairs ("Werkstudent Data Science"), and an ad that matches none of the pairs is never listed.
 
 **Now they are asked for every ad that carries the form in its words, and the filters decide.**
@@ -2150,8 +2152,10 @@ gives 60 ads in one answer and says how many there are in all. LinkedIn searches
 "Working Student" bring the same number of results. Joined with words of tech work, the first 60 results of two searches held
 29 of the 32 student and internship ads that eleven searches of the same day found together. A read now begins with the
 first page of seven lists, goes on in each until two pages bring nothing new of its kind, for half of the
-read at most, and only then asks for texts. One read with 44 answers looked at 790 results and found 100 ads
-no run had seen. The pace, the waits and the time of a read are the same.
+read at most, and only then asks for texts. One read with 44 answers looked at 790 results and found 100 postings
+no run had seen; of the 46 student, internship and beginner jobs among them 19 had come through no other source. What the
+lists add here is mostly time: an ad no longer waits for days until its keyword search has a turn (23 of the 112 had one
+in twelve days). The pace, the waits and the time of a read are the same.
 
 *Texts.* A LinkedIn ad mostly stands somewhere else as well. Before its page is asked, its text is looked for in
 this run's rows from Indeed and in the open index ([text_lookup.py](src/text_lookup.py)). A text of another job would
@@ -2159,8 +2163,8 @@ be a score for another job, so employer and title must agree, a short title ("We
 for another town counts only when two of them have one text, and copies whose texts differ give none. Tried on 3,723 ads of
 Indeed: 3,711 got their own text, 12 none, none another's. In that read 23 of 55 texts came this way, before the rule was that strict.
 
-*Bundesagentur.* Of one week's 249 ads with tech work in the title 152 were wanted by place; 54 had been met, and
-50 came through no other source either. The text of an ad is one request more: a run asks for 300, and the rest of
+*Bundesagentur.* Of the 155 ads of one week with tech work in the title that the rule on places lets through 60 had
+been met. The text of an ad is one request more: a run asks for 300, and the rest of
 the first reading follows in the next runs.
 
 *What passes.* The lists hold care, sales and restaurant jobs as well. An ad goes on when its title names tech work or its
@@ -2170,19 +2174,19 @@ reached the scorer, without this check 313.
 **The same fault in smaller readers.** Arbeitnow, XING, Stellenwerk and Absolventa kept only ads with a word from
 short lists of their own, which knew "data" and "software" but not "IT", "SAP" or "Digitalisierung": XING's left out 144 of 393
 fitting ads in two days. They now also take every title that the pipeline's own test ranks as a student, internship or beginner
-job in tech (`_wanted_title`). GermanTechJobs' feed held 1,983 ads and the first 300 were read; now
-all of the last two weeks are. EY, Vodafone, Deloitte and others list links, and the first 60 were opened in every run: of the next 300 ads
+job in tech (`_wanted_title`). GermanTechJobs' feed held 1,983 ads and the first 300 were read, and of its 33 student and
+beginner ads of two weeks no run had seen 12; now all of the last two weeks are read. EY, Vodafone, Deloitte and others list links, and the first 60 were opened in every run: of the next 300 ads
 154 had never been seen. A page read once is no longer opened again (`_pages_to_read`), so each run goes on where the
 last one stopped, and the page itself says where the job is (EY's list holds the whole world).
 
 **An open list of entry jobs** (source "EntryJobsDACH"): the student, internship and junior jobs that 240 employers have on
 their own systems, one file a day, free to use. Its main use is a check from outside
 ([coverage_check.py](src/coverage_check.py)): in the first email run of a Monday the email says how many of that list's tech jobs the
-pipeline had found by itself, and names the ones it had not. By hand on 28 December: 33 of 66 with the
-sources of that morning, 61 with the open index and these lists.
+pipeline had found by itself, and names the ones it had not. By hand on 28 December: 57 of 66 with the
+sources of that morning, and the open index held six of the nine others.
 
-The email also says how much of each board was read ("6 of 7 lists for Germany read ... 790 of the 4,701 results
-LinkedIn counts"), and warns when a list could not be read to its end. One email now holds up to 150 jobs instead of 55, because a
+The email also says how much of each board was read ("LinkedIn: 790 of 4,701 matching ads read, the most likely ones
+first"), and warns when a list could not be read to its end. One email now holds up to 150 jobs instead of 55, because a
 job past the limit never came back. If LinkedIn's result page cannot be read twice, the read goes on with the address
 that gives 10 ads an answer, and the email says so.
 
