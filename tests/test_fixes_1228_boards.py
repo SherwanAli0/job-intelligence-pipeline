@@ -106,10 +106,47 @@ class TestCapsOnStudentJobs:
         ("AI Research Intern (PhD) – 3D Computer Vision", "Research in our lab."),
         ("Praktikum Machine Learning", "Du bist Doktorandin oder Doktorand."),
         ("Data Science Intern", "A completed Master's degree in statistics."),
+        ("Data Science Intern", "A Master's degree in Computer Science is required."),
+        ("Data Science Intern", "You hold an M.Sc. in physics."),
+        ("Praktikum Data Science", "Abgeschlossenes Studium (Master) der Informatik."),
     ])
     def test_a_doctorate_or_a_finished_master_keeps_it(self, title, desc):
         j = _judge(_job(title, desc), score=18, cap=20, cap_kind="degree", uncapped_score=45, reason="Capped at 20: PhD")
         assert j["score"] == 18
+
+    @pytest.mark.parametrize("desc", [
+        "You are pursuing a Master's degree in computer science.",
+        "Enrolled in a Bachelor's or Master's degree programme. A certificate of enrolment is required.",
+        "Abgeschlossenes Bachelor- oder Masterstudium.",
+        "First experience with master data is required.",
+        "Your Master's thesis must be written in English.",
+    ])
+    def test_a_degree_still_running_is_no_finished_one(self, desc):
+        j = _judge(_job("Data Science Intern", desc), score=18, cap=20, cap_kind="degree", uncapped_score=60, reason="field")
+        assert j["score"] == 60
+
+    @pytest.mark.parametrize("kind", ["domain", "experience", "degree"])
+    def test_a_doctorate_in_the_title_keeps_every_cap(self, kind):
+        j = _judge(_job("AI Research Intern (PhD) – 3D Computer Vision", "Research in our lab."),
+                   score=20, cap=20, cap_kind=kind, uncapped_score=70)
+        assert j["score"] == 20
+
+    @pytest.mark.parametrize("title", [
+        "Internship Program Manager Data", "Leiter Praktikantenprogramm Data & AI", "Senior Data Scientist - mentoring interns",
+        "Data Engineer (m/w/d) - kein Praktikum", "Lead Data Scientist (supervising interns)", "Data Analyst (no internship)",
+    ])
+    def test_a_job_with_interns_in_it_is_no_student_job(self, title):
+        j = _judge(_job(title, "At least 5 years of experience required."), score=35, cap=35, cap_kind="experience",
+                   uncapped_score=80, reason="Capped at 35: 5 years")
+        assert j["score"] == 35
+
+    @pytest.mark.parametrize("title", [
+        "Lead Generation & Data Intern", "Praktikum Tech & KI - Leitung Markets (w/m/d)",
+        "Summer Internship Program 2027 - Data Science", "Working Student AI Product Manager",
+    ])
+    def test_these_are(self, title):
+        j = _judge(_job(title, "Interest in data."), score=35, cap=35, cap_kind="experience", uncapped_score=80)
+        assert j["score"] == 80
 
     @pytest.mark.parametrize("kind", ["german", "seniority", "stack", "employment_form", "work_authorization", "off_target"])
     def test_every_other_cap_still_holds(self, kind, monkeypatch):

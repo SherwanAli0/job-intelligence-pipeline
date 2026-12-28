@@ -2615,6 +2615,9 @@ _REFUSED_WHY = {
 # - an experience cap is not applied,
 # - a degree cap is applied only when the ad speaks of a doctorate or asks for a finished
 #   Master's degree.
+# None of this holds when the title names a doctorate ("AI Research Intern (PhD)"), nor for a
+# job that only has interns in it ("Internship Program Manager", "Senior Data Scientist -
+# mentoring interns", "Data Engineer - kein Praktikum").
 # The score is then the one the model gave without the cap, and the reason says so. The same
 # student titles are no longer dropped before the model for a domain word that stands only in
 # the ad text, when they name software work (_hard_disqualify, check 4: four software
@@ -2623,6 +2626,13 @@ _REFUSED_WHY = {
 _RE_STUDENT_JOB_TITLE = re.compile(
     r"\bintern(?:ship|s)?\b|praktik\w*|praxissemester|werkstud\w*|\bworking[\s-]+stud\w*"
     r"|\bstudent(?:ische\w*|\w*[\s-]+(?:worker|assistant|job))|hilfskraft|hilfskräfte|\bhiwi\b",
+    re.IGNORECASE)
+_RE_NOT_A_STUDENT_JOB = re.compile(
+    r"^\s*(?:senior|sr\.?|principal|head\s+of|lead(?!\s+gen)|leiter\w*|leitung|director)\b"
+    r"|\b(?:intern(?:ship)?s?|student\w*|praktik\w*)[\s-]+program\w*[\s-]+(?:manager\w*|coordinator|lead|leiter\w*)\b"
+    r"|(?:praktikant|werkstudent)\w*(?:programm|betreu)\w*"
+    r"|\b(?:mentor|supervis|coach|betreu)\w*\s+(?:\w+\s+){0,2}(?:interns|praktikant\w*|werkstudent\w*|students)\b"
+    r"|\b(?:kein\w*|no|not\s+an?)\s+(?:intern(?:ship)?|praktik\w*|werkstud\w*|working\s+student)\b",
     re.IGNORECASE)
 _RE_SOFTWARE_TITLE = re.compile(
     r"\bsoftware\w*|\b(?:web|app|backend|frontend|full[\s-]?stack)\b|entwickler\w*|\bdeveloper\w*"
@@ -2633,6 +2643,27 @@ _RE_DOCTORATE = re.compile(
     r"|\bpost-?doc\w*", re.IGNORECASE)
 
 
+_RE_MASTER_WORD = re.compile(
+    r"\bmaster(?:abschluss|studium|degree|'?s)?\b(?!'?s?\s+(?:data|thesis)|\s+of\s+(?!science|arts|engineering))"
+    r"|\bmsc\b", re.IGNORECASE)
+_RE_FINISHED_WORD = re.compile(
+    r"\b(?:holds?|completed|finished|obtained|required|mandatory|must|erforderlich|vorausgesetzt|zwingend)\b"
+    r"|abgeschlossen|abschluss", re.IGNORECASE)
+_RE_STUDYING_WORD = re.compile(
+    r"enrol|pursu|studying|student|studier|immatrikul|eingeschrieben|currently|derzeit|aktuell|laufend|bachelor",
+    re.IGNORECASE)
+
+
+def _asks_finished_master(text: str) -> bool:
+    """Does a sentence of the ad ask for a finished Master's degree? One that also takes a
+    Bachelor's, or speaks of people still studying, does not."""
+    if _RE_MASTERS_REQ.search(text):
+        return True
+    text = re.sub(r"\bm\.\s?sc\b\.?", "msc", text, flags=re.IGNORECASE)
+    return any(_RE_MASTER_WORD.search(s) and _RE_FINISHED_WORD.search(s) and not _RE_STUDYING_WORD.search(s)
+               for s in re.split(r"[.;!?\n\u2022]", text))
+
+
 def _student_caps_on() -> bool:
     return os.environ.get("JOBHUNTER_STUDENT_CAPS", "on").strip().lower() != "off"
 
@@ -2640,7 +2671,8 @@ def _student_caps_on() -> bool:
 def _student_job(j: dict) -> bool:
     """An internship or a student job by its title; one the form check read as something
     else ("(Junior) Consultant ... oder Werkstudent" as full-time) is none."""
-    return (bool(_RE_STUDENT_JOB_TITLE.search(j.get("title") or ""))
+    title = j.get("title") or ""
+    return (bool(_RE_STUDENT_JOB_TITLE.search(title)) and not _RE_NOT_A_STUDENT_JOB.search(title)
             and (j.get("_form") or "student") in ("internship", "student"))
 
 
@@ -2654,10 +2686,12 @@ def _student_cap_refused(j: dict, kind) -> bool:
     if kind not in ("domain", "experience", "degree") or not (_student_caps_on() and _student_job(j)):
         return False
     title, text = j.get("title") or "", j.get("description") or ""
+    if _RE_DOCTORATE.search(title):
+        return False
     if kind == "domain":
         return _names_tech_work(title)
     if kind == "degree":
-        return not (_RE_DOCTORATE.search(f"{title}\n{text}") or _RE_MASTERS_REQ.search(text))
+        return not (_RE_DOCTORATE.search(text) or _asks_finished_master(text))
     return True
 
 
