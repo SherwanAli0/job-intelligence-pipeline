@@ -3010,7 +3010,8 @@ _SCORE_RETRY_MAX = 3             # total attempts, including the first
 _SCORE_RETRY_TEXT_CHARS = 8000
 _SCORE_RETRY_ROWS_MAX = 300      # a run judges up to about 140 new jobs
 _RETRY_ROW_FIELDS = ("id", "title", "company", "location", "url", "apply_url", "source", "description",
-                     "posted_at", "salary", "contact", "_seen_on", "_merged_ids", "_also", "_merged_from")
+                     "posted_at", "salary", "contact", "_seen_on", "_merged_ids", "_also", "_merged_from",
+                     "_tech", "_origin")               # the open index's marks (2026-12-28)
 
 
 def _score_retry_rows_on() -> bool:

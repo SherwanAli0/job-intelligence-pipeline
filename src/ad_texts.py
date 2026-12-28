@@ -31,11 +31,12 @@ from typing import NamedTuple
 
 _WORD = re.compile(r"[a-z0-9äöüß]+")
 _SPELLED = (("c++", " cplusplus "), ("c#", " csharp "), (".net", " dotnet "), ("node.js", "nodejs"))
-# "(m/w/d)", "f|m|x", "(all genders)", and the endings of "Mitarbeiter*in", "Entwickler/-in",
-# "Studentische:r": gone before the words are read, so the R of an "R Developer" stays.
+# "m/w/d", "f|m|x", and the endings of "Mitarbeiter*in", "Entwickler/-in", "Studentische:r":
+# gone before the words are read, so the R of an "R Developer" stays. The mark alone: of
+# "(Marketing, m/w/d)" the word stays.
 _GENDER = re.compile(
-    r"\((?:[^()]*\W)?[mwfdxi](?:\s*[/|,]\s*(?:div(?:erse?)?|gn|[mwfdxin*])\.?)+[^()]*\)"
-    r"|(?<![\w/|])[mwfdx](?:\s*[/|]\s*[mwfdx*])+(?![\w/|])|(?<=\w)[/:*_]-?(?:innen|in|r|n|e|en|er|s)\b", re.IGNORECASE)
+    r"(?<![\w/|])[mwfdxi](?:\s*[/|,]\s*(?:div(?:erse?|\.)?|gn|[mwfdxin*])(?!\w))+"
+    r"|(?<=\w)[/:*_]-?(?:innen|in|r|n|e|en|er|s)\b", re.IGNORECASE)
 # Words of a title that say nothing about the job: the form of address, the start,
 # and what boards add ("Sofort einstellen", "New").
 _FILLER = frozenset(

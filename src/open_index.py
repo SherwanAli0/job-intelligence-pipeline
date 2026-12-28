@@ -214,17 +214,22 @@ def index_row(r: dict, now: datetime) -> dict | None:
     return _note_new(row, posted, now)
 
 
-def _rows(items, make) -> list[dict]:
-    """The rows of the ads that can be read; one odd ad never costs the others."""
-    out = []
+def _rows(items, make, source: str) -> tuple[list[dict], bool]:
+    """(the rows of the ads that can be read, were they readable at all). One odd ad never
+    costs the others; when none of them can be read, the site has changed its answers and
+    nothing counts as read."""
+    out, odd = [], 0
     for item in items:
         try:
-            row = make(item) if isinstance(item, dict) else None
+            row = make(item)
         except Exception:
-            row = None
+            odd += 1
+            continue
         if row is not None:
             out.append(row)
-    return out
+    if odd:
+        print(f"  [{source}] {odd} of {len(items)} ads could not be read")
+    return out, not items or odd < len(items)
 
 
 def _read_search(query: dict, since: datetime, now: datetime, until: float) -> tuple[list[dict], bool, int, object]:
@@ -270,9 +275,10 @@ def read_index() -> list[dict]:
         ads, done, sent, status = _read_search(query, _since(key, now), now, until)
         requests += sent
         before = len(rows)
-        for row in _rows(ads, lambda r: index_row(r, now)):
+        made, readable = _rows(ads, lambda r: index_row(r, now), INDEX)
+        for row in made:
             rows.setdefault(row["url"], row)
-        if done:
+        if done and readable:
             read.append(name)
         parts.append(f"{name} {len(rows) - before}" + ("" if done else f" (cut short: {status})"))
         if status in _REFUSED or status == "time":
@@ -370,7 +376,11 @@ def read_student_board() -> list[dict]:
         found = data.get("data") if data else None
         if not isinstance(found, list):
             break
-        rows += _rows(found, lambda x: board_row(x, now))
+        made, readable = _rows(found, lambda x: board_row(x, now), BOARD)
+        rows += made
+        if not readable:
+            status = "ads that could not be read"
+            break
         links = data.get("links")
         following = links.get("next") if isinstance(links, dict) else None
         if not found or not following:

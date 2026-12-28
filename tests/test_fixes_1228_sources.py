@@ -167,6 +167,18 @@ class TestTheOpenIndex:
         Site(monkeypatch, lambda n, url, q: _Answer(200, {"data": odd, "meta": ["no total"]}) if n == 1 else _page([], 0))
         assert {"Werkstudent Data 1 (m/w/d)", "Werkstudent Data 5 (m/w/d)"} <= {r["title"] for r in open_index.read_index()}
 
+    def test_answers_that_cannot_be_read_at_all_keep_no_mark(self, monkeypatch, capsys):
+        self._one_search(monkeypatch)
+        monkeypatch.setattr(open_index, "SEARCHES", open_index.SEARCHES + (("junior", {"countries": "DE", "seniority": "junior"}),))
+        Site(monkeypatch, lambda n, url, q: _page([_ad(1)] if q["seniority"] == "junior" else [_ad(2, title={"a": 1}, skills=3)], 1))
+        monkeypatch.setattr(open_index, "_place", lambda r: 1 / 0 if isinstance(r["title"], dict) else "Bonn, Germany")
+        assert len(open_index.read_index()) == 1
+        assert set(scrapers._BOARDS_READ["scrape_open_index"]) == {"board|freehire|junior"}
+        assert "1 of 1 ads could not be read" in capsys.readouterr().out
+
+    def test_the_marks_of_a_row_survive_a_retry(self):
+        assert {"_tech", "_origin"} <= set(main._RETRY_ROW_FIELDS)
+
     def test_an_ad_without_a_text_is_listed_by_hand_and_its_page_never_asked(self, monkeypatch):
         row = open_index.index_row(_ad(1, description="Python."), NOW)
         assert row["_by_hand"] and "no text" in row["_hand_note"]

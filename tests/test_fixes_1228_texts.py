@@ -19,6 +19,7 @@ import pytest
 import ad_texts
 import main
 import notifier
+import open_index
 import storage
 from test_fixes_1209_text_fetch import _offline  # noqa: F401  (autouse: no connection out, a fresh run)
 from test_fixes_1209_text_fetch import world  # noqa: F401  (the whole run over storage in memory)
@@ -66,6 +67,9 @@ class TestSameAd:
         for company in ("Beispiel Cloud GmbH", "Musterfabrik AG"):
             assert not _same(_ad(first, "Beispiel Cloud GmbH"), _ad(second, company))
 
+    def test_two_jobs_of_one_template_with_the_field_beside_the_gender_mark(self):
+        assert not _same(_ad("Werkstudent (Marketing, m/w/d)"), _ad("Werkstudent (Data Engineering, m/w/d)"))
+
     def test_a_longer_title_whose_words_the_text_knows_is_the_same_job(self):
         text = _text("a") + " Your focus is Kafka."
         assert _same(_ad("Software Engineer", text=text), _ad("Software Engineer - Kafka", text=text))
@@ -83,6 +87,10 @@ class TestSameAd:
         ("Werkstudent (m/w/d) Data Analytics", "", {"werkstudent", "data", "analytics"}),
         ("Beispielwerk: Praktikum Data Science in Köln ab März 2027", "Beispielwerk GmbH", {"praktikum", "science", "data"}),
         ("Junior Data Analyst (all genders) New", "", {"junior", "data", "analyst"}),
+        ("Werkstudent (Marketing, m/w/d)", "", {"werkstudent", "marketing"}),
+        ("Werkstudent (m/w/d - Data Engineering)", "", {"werkstudent", "data", "engineering"}),
+        ("Founders Associate (Internship, m/f/d)", "", {"founders", "associate", "internship"}),
+        ("Data Analyst (w|m|d) (all genders)", "", {"data", "analyst"}), ("Praktikant (m/w/div.) IT", "", {"praktikant", "it"}),
         ("R Developer (f/m/x)", "", {"r", "developer"}), ("C#/.NET Entwickler:in m/w/d", "", {"csharp", "dotnet", "entwickler"}),
         ("Studentische*r Mitarbeiter*in Datenanalyse", "", {"studentische", "mitarbeiter", "datenanalyse"})])
     def test_the_words_that_name_a_job(self, title, company, words):
@@ -271,6 +279,18 @@ def test_the_short_email_itself(monkeypatch):
     assert "&lt;b&gt;new&lt;/b&gt;" in body and "A source is down" in body and "64 sources" in body
     subject = str(email.header.make_header(email.header.decode_header(message["Subject"])))
     assert subject == f"No new job matches \u2014 {date.today().strftime('%d %b %Y')}"
+
+
+def test_an_index_ad_without_a_text_through_two_whole_runs(world):
+    now = datetime.now(timezone.utc)
+    row = open_index.index_row({
+        "public_slug": "working-student-data-science-1", "title": "Working Student Data Science", "company": "Beispielwerk",
+        "location": "Bonn", "countries": ["de"], "source": "softgarden", "description": "Python.", "posted_at": now.isoformat(),
+        "apply_url": "https://freehire.me/api/v1/go/working-student-data-science-1"}, now)
+    mail = world([row])
+    assert (mail["jobs"], mail["by_hand"]) == ([], [row["id"]])
+    assert "The job index has no text for it" in mail["html"] and "/api/v1/go/" not in mail["html"]
+    assert world([row]) is None                              # marked seen, not listed again
 
 
 def test_an_ad_of_the_open_index_names_where_it_was_found():
