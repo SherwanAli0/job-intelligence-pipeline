@@ -3952,18 +3952,70 @@ def _wd_has_facet(node, name: str) -> bool:
     return False
 
 
-def _wd_facet_honoured(data: dict, postings: list) -> bool:
+# -- Each employer's own filter for Germany (2026-12-28) ------------------------
+# The country filter was asked under one name, locationCountry. 13 of the 43 employers
+# name theirs otherwise (locationHierarchy1, Country, Location_Country) and 11 more list
+# only single places, so all of them were searched worldwide, and a search reads its first
+# 100 hits: NVIDIA had 23 internships open in Germany on 28 December, and since 1 December
+# the pipeline had met one of them here. Deutsche Bank (276 open jobs in Germany), Thermo
+# Fisher, AstraZeneca, Abbott, GE Vernova, KONE, Sartorius, Cisco, Roche and ING were read
+# the same way. Every list answer names the employer's filters. So when the usual name is
+# refused or ignored, the whole list is asked once, and Germany is looked up in it: the
+# country filter that has it, else every single place in Germany. The searches then ask
+# for these alone, most of them one page instead of five. What was found holds for both
+# passes of the run. An empty answer to a filter that is known to work is an empty answer:
+# the search is not repeated worldwide.
+# JOBHUNTER_WORKDAY_OWN_FACET=off: the usual name or none, as before.
+_WD_OWN_FACETS: dict = {}         # "tenant/site" -> its filter for Germany, {} when it has none
+_RE_WD_GERMANY = re.compile(r"\s*(?:germany|deutschland)\s*", re.IGNORECASE)
+
+
+def _wd_own_facet_on() -> bool:
+    return os.environ.get("JOBHUNTER_WORKDAY_OWN_FACET", "on").strip().lower() != "off"
+
+
+def _wd_facet_values(node, param: str = ""):
+    """(facetParameter, descriptor, id) of every value in a Workday facets tree."""
+    if isinstance(node, list):
+        for v in node:
+            yield from _wd_facet_values(v, param)
+    elif isinstance(node, dict):
+        name = str(node.get("facetParameter") or "")
+        if not name and param and node.get("id") and node.get("descriptor"):
+            yield param, str(node["descriptor"]), str(node["id"])
+        yield from _wd_facet_values(node.get("values") or [], name or param)
+
+
+def _wd_germany_facet(data) -> dict:
+    """The employer's own filter for Germany in a list answer: {parameter: [ids]}, or {}."""
+    values = list(_wd_facet_values(data.get("facets") if isinstance(data, dict) else None))
+    for param, name, value in values:
+        if param != "locations" and _RE_WD_GERMANY.fullmatch(name):
+            return {param: [value]}
+    places = [value for param, name, value in values if param == "locations" and _de_place(name)]
+    return {"locations": places} if places else {}
+
+
+def _wd_known_skipped() -> bool:
+    """An ad every earlier run has judged is dropped by its id whatever its text says, but
+    its page was asked again in every run, up to 30 per employer. Its row now goes on
+    without one, and the pages go to the new ads (2026-12-28).
+    JOBHUNTER_WORKDAY_KNOWN_ADS=ask: as before."""
+    return os.environ.get("JOBHUNTER_WORKDAY_KNOWN_ADS", "skip").strip().lower() != "ask"
+
+
+def _wd_facet_honoured(data: dict, postings: list, name: str = "locationCountry") -> bool:
     """Did the tenant apply the Germany facet, or accept the parameter and
     ignore it? Until 2026-11-13 any 200 reply counted as "Germany", and nine
     tenants (pwc, micron, thermofisher, roche, cisco, ing, msd, gevernova,
     astrazeneca) put 395 foreign postings into three days of runs, labelled
     ", Germany" - two of them scored above the send threshold.
 
-    A reply without a locationCountry facet did not apply it. A reply without
+    A reply without that facet (`name`) did not apply it. A reply without
     any facets list (older tenants, test doubles) is judged by its postings:
     two or more foreign locations, or only foreign ones, means ignored."""
     facets = data.get("facets") if isinstance(data, dict) else None
-    if isinstance(facets, list) and facets and not _wd_has_facet(facets, "locationCountry"):
+    if isinstance(facets, list) and facets and not _wd_has_facet(facets, name):
         return False
     from filters import is_foreign_location
     locs = [str(jp.get("locationsText") or "") for jp in postings]
@@ -4009,8 +4061,9 @@ def _workday_cxs_tenant(entry, deadlines=None, mode="all", known=frozenset()) ->
     # The Germany country facet is tried on EVERY tenant (2026-10-04; it used
     # to be opt-in). Verified live: Sanofi and Adobe accept it (49 and 7
     # German postings - the whole German list fits in one walk), NVIDIA,
-    # Salesforce, Intel and Philips answer HTTP 400, which falls back to the
-    # plain request, as does a facet that matches nothing.
+    # Salesforce, Intel and Philips answer HTTP 400. Then the employer's own
+    # filter is looked up (2026-12-28, _wd_germany_facet); without one the plain
+    # request is asked, as after a facet that matches nothing.
     #
     # Order = value under a time limit: the student searches, then the plain
     # walk (both as in production before 2026-10-14), then the full-time ones.
@@ -4023,8 +4076,15 @@ def _workday_cxs_tenant(entry, deadlines=None, mode="all", known=frozenset()) ->
     if not searches:
         return out
     cands: dict[str, dict] = {}
-    facet_ok = True                     # until the tenant answers 400 to it
+    own_key = f"{tenant}/{site}"
+    with _WD_STATS_LOCK:
+        own = _WD_OWN_FACETS.get(own_key) if _wd_own_facet_on() else None
+    de_facet = own or {"locationCountry": [_WD_COUNTRY_DE]}
+    facet_ok = own != {}                # until the tenant answers 400 to it
     facet_judged = False                # the first faceted reply with postings decides
+    own_asked_on = _wd_own_facet_on()
+    own_asked = own is not None or not own_asked_on
+    look_up = False                     # the next request asks for the tenant's own filter
     retried = False                     # one wait after a 429 or 503 per tenant
     refused = False                     # a 403, or a second 429/503: leave this tenant alone
     answered = cut = False              # for the retry counts (2026-12-09): a list answer; a search cut short
@@ -4032,7 +4092,7 @@ def _workday_cxs_tenant(entry, deadlines=None, mode="all", known=frozenset()) ->
         for search in searches:
             if refused:
                 break
-            facets = {"locationCountry": [_WD_COUNTRY_DE]} if facet_ok else {}
+            facets = de_facet if facet_ok else {}
             limit = _WD_SEARCH_LIMIT if search else _WD_WALK_LIMIT
             offset = 0
             while offset < limit:
@@ -4042,15 +4102,16 @@ def _workday_cxs_tenant(entry, deadlines=None, mode="all", known=frozenset()) ->
                     cut = True
                     break
                 payload = dict(_WD_PAYLOAD)
-                payload["appliedFacets"] = facets
-                payload["searchText"] = search
-                payload["offset"] = offset
+                payload["appliedFacets"] = {} if look_up else facets
+                payload["searchText"] = "" if look_up else search
+                payload["offset"] = 0 if look_up else offset
                 payload["limit"] = 20
                 r = _guarded_post(list_url, json=payload,
                                   headers=_wd_headers(host), timeout=15)
-                if r.status_code == 400 and facets:
+                if r.status_code == 400 and facets and not look_up:
                     facets = {}             # tenant rejects the facet: retry plain
                     facet_ok = False        # ...and stop offering it to this tenant
+                    look_up = not own_asked
                     continue
                 if r.status_code in (429, 503) and not retried:
                     retried = True
@@ -4074,25 +4135,46 @@ def _workday_cxs_tenant(entry, deadlines=None, mode="all", known=frozenset()) ->
                     # (115 such answers on 5 December 08:00, one per search).
                     refused = r.status_code in (403, 429, 503) or (
                         r.status_code == 451 and refusals_left_alone())
+                    if look_up and not refused:
+                        look_up, own_asked = False, True    # no filter to be had: go on without one
+                        continue
                     cut = True
                     break
                 answered = True
                 data = r.json() or {}
+                if look_up:
+                    look_up, own_asked = False, True
+                    own = _wd_germany_facet(data)
+                    with _WD_STATS_LOCK:
+                        _WD_OWN_FACETS[own_key] = own
+                    if own:
+                        facets = de_facet = own
+                        facet_ok, facet_judged = True, False
+                    time.sleep(0.3)
+                    continue                # the search itself, now for Germany
                 postings = data.get("jobPostings", []) or []
                 if not postings:
-                    if facets and offset == 0:
-                        facets = {}         # facet matched nothing here: retry plain
+                    # An empty answer to a filter that works is no job in Germany; to one
+                    # not proven yet it may be a filter that matches nothing: retry plain.
+                    if facets and offset == 0 and not own and not (own_asked_on and facet_judged):
+                        facets = {}
                         continue
                     break
                 if facets and not facet_judged:
                     facet_judged = True
-                    if not _wd_facet_honoured(data, postings):
+                    if not _wd_facet_honoured(data, postings, next(iter(facets))):
                         # Accepted and ignored: this reply IS the plain list.
                         # Keep it, but nothing in it is known to be German.
                         facets = {}
                         facet_ok = False
                         with _WD_STATS_LOCK:
-                            _WD_FACET_IGNORED.add(tenant)
+                            if own:
+                                own = _WD_OWN_FACETS[own_key] = {}
+                            else:
+                                _WD_FACET_IGNORED.add(tenant)
+                        if not own_asked:
+                            look_up = True      # ...unless it has a filter of its own
+                            continue
                 for jp in postings:
                     title = (jp.get("title") or "").strip()
                     if not title:
@@ -4151,12 +4233,17 @@ def _workday_cxs_tenant(entry, deadlines=None, mode="all", known=frozenset()) ->
 
     keep = (_WD_KEEP_PER_TENANT - _WD_KEEP_FULLTIME if mode == "base"
             else _WD_KEEP_FULLTIME if mode == "fulltime" else _WD_KEEP_PER_TENANT)
-    picked = sorted(cands.values(), key=_rank)[:keep]
+    ranked = sorted(cands.values(), key=_rank)
+    if _wd_known_skipped() and KNOWN_JOB_IDS:
+        for c in ranked:
+            c["known"] = make_id(_wd_job_link(host, site, c["path"]) or list_url, c["title"], tenant) in KNOWN_JOB_IDS
+        ranked.sort(key=lambda c: c["known"])            # the new ones first, each part in its order
+    picked = ranked[:keep]
 
-    # Phase 3 - DETAIL. One GET per kept posting.
+    # Phase 3 - DETAIL. One GET per kept posting that is new.
     for n, c in enumerate(picked):
         if time.time() >= detail_stop:
-            _wd_count("details_skipped", len(picked) - n)    # the lowest-ranked ones
+            _wd_count("details_skipped", sum(1 for x in picked[n:] if not x.get("known")))   # the lowest-ranked ones
             break
         try:
             job_url = _wd_job_link(host, site, c["path"]) or list_url
@@ -4164,9 +4251,10 @@ def _workday_cxs_tenant(entry, deadlines=None, mode="all", known=frozenset()) ->
             # left alone, or a single ad refused) none of its single ads is
             # asked; the row goes on without text, with its link, to the retry
             # path. No wait and no faster asking makes up for it.
-            ask = not _wd_refused(host)
+            known_ad = bool(c.get("known"))
+            ask = not known_ad and not _wd_refused(host)
             desc = _wd_fetch_description(host, tenant, site, c["path"]) if ask else ""
-            if not ask:
+            if not ask and not known_ad:
                 _wd_count("details_refused")
             location = c["location"]
             if c["de_facet"] and not _de_place(location) and not _foreign_place(location):
@@ -4213,6 +4301,7 @@ def scrape_workday_cxs() -> list[dict]:
     with _WD_STATS_LOCK:
         _WD_STATS.update(searches_skipped=0, details_skipped=0, details_refused=0)
         _WD_FACET_IGNORED.clear()
+        _WD_OWN_FACETS.clear()
     _wd_answers_reset()
     # What the reader of the nearby employers noted a moment ago stays (2026-12-28: it runs
     # first now): the later text fetch asks none of the pages of one that refused it.
@@ -4233,9 +4322,16 @@ def scrape_workday_cxs() -> list[dict]:
         _WD_WARNINGS.append(
             f"Workday company pages: no jobs from any of the {len(WORKDAY_CXS_TENANTS)} companies, and "
             f"{len(refused)} of them answered with an error (the run log names the codes and companies).")
-    if _WD_FACET_IGNORED:
-        print(f"  [WD-CXS] {len(_WD_FACET_IGNORED)} tenants ignore the Germany facet; their "
-              f"postings are not labelled Germany: {', '.join(sorted(_WD_FACET_IGNORED))}")
+    with _WD_STATS_LOCK:
+        found = sorted({k.split("/")[0] for k, v in _WD_OWN_FACETS.items() if v})
+        none = sorted({k.split("/")[0] for k, v in _WD_OWN_FACETS.items() if not v})
+    if found:
+        print(f"  [WD-CXS] {len(found)} employers asked with their own filter for Germany: {', '.join(found)}")
+    ignored = sorted(_WD_FACET_IGNORED - set(found)) if _wd_own_facet_on() else sorted(_WD_FACET_IGNORED)
+    if none or ignored:
+        who = sorted(set(none) | set(ignored))
+        print(f"  [WD-CXS] {len(who)} tenants have no filter for Germany; their "
+              f"postings are not labelled Germany: {', '.join(who)}")
     _WD_BASE_URLS.clear()
     _WD_BASE_URLS.update(r["url"] for r in results)
     print(f"  [WD-CXS] {len(results)} AI/ML-relevant jobs across {len(WORKDAY_CXS_TENANTS)} tenants "
@@ -8614,6 +8710,10 @@ _WL_FZJ = "https://www.fz-juelich.de/de/karriere/stellenangebote"
 # with the same recruiting.fz-juelich.de links, so known jobs keep their ids.
 _WL_FZJ_RSS = ("https://www.fz-juelich.de/++api++/@@rss?portal_type=Joboffer"
                "&path=/Plone/de/karriere/stellenangebote")
+# ESO in Garching (2026-12-28): paid internships in engineering and software for
+# students at universities in its member states, in English, on no job board. The
+# list is one table on the start page; Chile is on it too.
+_WL_ESO = "https://recruitment.eso.org/"
 _WL_DE_MONTHS = {"jan": 1, "feb": 2, "mär": 3, "mrz": 3, "apr": 4, "mai": 5, "jun": 6,
                  "jul": 7, "aug": 8, "sep": 9, "okt": 10, "nov": 11, "dez": 12}
 
@@ -8766,11 +8866,33 @@ def _wl_fzj() -> list[dict]:
     return _wl_fzj_rows(_wl_get(_WL_FZJ))
 
 
+def _wl_eso_rows(text: str) -> list[dict]:
+    rows = []
+    for tr in re.findall(r"<tr>(.*?)</tr>", text, re.S):
+        a = re.search(r'<a href="(/jobs/[^"]+)" class="jobs">(.*?)</a>', tr, re.S)
+        if not a:
+            continue
+        cells = [_html.unescape(re.sub(r"<[^>]+>", " ", c)).strip() for c in re.findall(r"<td>(.*?)</td>", tr, re.S)]
+        place = cells[3] if len(cells) > 3 else ""
+        rows.append({"title": re.sub(r"\s+", " ", _html.unescape(a.group(2))).strip(),
+                     "url": urllib.parse.urljoin(_WL_ESO, a.group(1)),
+                     # Every place but Garching is in Chile (Santiago, Vitacura, Paranal, La Silla).
+                     "location": "Garching, Germany" if "garching" in place.lower() or not place
+                                 else f"{place}, Chile",
+                     "posted": ""})
+    return rows
+
+
+def _wl_eso() -> list[dict]:
+    return _wl_eso_rows(_wl_get(_WL_ESO))
+
+
 _WATCHLIST = (
     ("Google", _WL_GOOGLE, _wl_google, None),
     ("Apple", _WL_APPLE, _wl_apple, _wl_apple_body),
     ("SAP", "https://careers.sap.com/search/?q=intern&locationsearch=germany", _wl_sap, None),
     ("Forschungszentrum Jülich", _WL_FZJ, _wl_fzj, None),
+    ("ESO", _WL_ESO, _wl_eso, None),
 )
 
 

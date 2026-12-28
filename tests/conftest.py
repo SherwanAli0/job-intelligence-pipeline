@@ -31,6 +31,14 @@ def _no_robots_requests(monkeypatch):
     monkeypatch.setenv("JOBHUNTER_ROBOTS", "0")
 
 
+@pytest.fixture(autouse=True)
+def _workday_filters_forgotten():
+    """The filters found for Germany hold for one run (scrapers._WD_OWN_FACETS,
+    cleared by scrape_workday_cxs); a test that reads one employer is a run."""
+    import scrapers
+    scrapers._WD_OWN_FACETS.clear()
+
+
 @pytest.fixture
 def job():
     """Factory for a minimal valid job dict; override any field per test."""

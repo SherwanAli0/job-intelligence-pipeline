@@ -359,6 +359,7 @@ class TestWorkdayTwoPasses:
     def test_the_full_time_pass_runs_only_the_full_time_searches(self, monkeypatch):
         calls, _ = self._setup(monkeypatch, self._answer)
         scrapers._workday_cxs_tenant(("nvidia", "wd5", "Site"), None, "fulltime")
+        assert calls.pop(1) == ("", 0, False)           # the look-up of its own filter (2026-12-28)
         assert {c[0] for c in calls} == set(scrapers._WD_FULLTIME_SEARCHES)
 
     def test_a_tenant_with_an_explicit_search_has_no_full_time_pass(self, monkeypatch):
