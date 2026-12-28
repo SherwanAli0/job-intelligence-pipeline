@@ -326,6 +326,7 @@ class TestTheTwoCapSwitchesAreIndependent:
     def _defaults(self, monkeypatch):
         for name in ("JOBHUNTER_SCORE_CAP", "JOBHUNTER_SCORE_CAP_REFUSE"):
             monkeypatch.delenv(name, raising=False)
+        monkeypatch.setenv("JOBHUNTER_STUDENT_CAPS", "off")       # see tests/test_fixes_1228_boards.py
         monkeypatch.setattr(scorer, "SCORE_CHECKS", dict.fromkeys(scorer.SCORE_CHECKS, 0))
 
     def _check(self, score, cap, kind, uncapped):

@@ -39,6 +39,8 @@ def _defaults(monkeypatch):
     for name in ("JOBHUNTER_SCORE_CAP", "JOBHUNTER_SCORE_CAP_REFUSE", "JOBHUNTER_SCORE_REASK",
                  "JOBHUNTER_GERMAN_PHRASES", "JOBHUNTER_GERMAN_WORDINGS", "DISABLE_BATCH_API"):
         monkeypatch.delenv(name, raising=False)
+    # The caps on student jobs have their own tests (tests/test_fixes_1228_boards.py).
+    monkeypatch.setenv("JOBHUNTER_STUDENT_CAPS", "off")
     monkeypatch.setattr(scorer.time, "sleep", lambda *_: None)
     monkeypatch.setattr(scorer, "_BATCH_POLL_SECONDS", 0)
     for key in list(scorer.SCORE_CHECKS):
