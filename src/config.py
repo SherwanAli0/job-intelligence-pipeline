@@ -433,6 +433,7 @@ LEVER_SLUGS = [
     "vestiairecollective", # Vestiaire Collective - 12 jobs
     "factor",          # Factor - 11 jobs, meal kits
     # -- Boards that bring student, intern or junior ads in tech (2026-12-28, each read live; the number is its jobs) --
+    "netlight",        # 42 - Köln, Berlin, Hamburg, IT consultancy, works in English
     "quantco-",        # 15 - QuantCo, Köln/Berlin/München; the hyphen belongs to the name
     "sonarsource",     # 110 - Bochum office, English
     "impossiblecloud", # 11 - Hamburg
@@ -543,6 +544,7 @@ PERSONIO_SLUGS = [
     "audi-formula-racing", # 16 - Neuburg, data internships
     "tngtech",         # 16 - TNG, München/Karlsruhe, robotics and AI internships
     "cloover",         # 34 - Berlin, AI engineering and automation
+    "1nce",            # 14 - Köln, network for connected devices, works in English
     "mpcm",            # 9 - Münchmeyer Petersen, Hamburg, AI products
     "shipzero",        # 2 - Hamburg, working student data engineering
     "sungrow-emea",    # 164 - München, IT and data internships in English

@@ -80,7 +80,7 @@ read stops the run: carrying on with empty history would re-send old jobs.
 
 **Sources** (public endpoints; some are unofficial scrapes of public pages): Greenhouse,
 Lever, Ashby, Personio, Recruitee, SmartRecruiters and Workday endpoints across 300+
-company boards (370 boards plus 47 Workday tenants in
+company boards (372 boards plus 47 Workday tenants in
 [config.py](src/config.py), counted 2026-12-28); the official **Bundesagentur für Arbeit**
 job-search API; the **Adzuna** API; the **Brave Search** API (off until 13 December 2026,
 when a web search through the Claude API takes its place: see the section of 4 December); the JobSpy library
@@ -2089,7 +2089,7 @@ scored since 20 November, 14 more would have been emailed, none lost. A software
 dropped before the model for a word like "embedded" that stands only in its text.
 
 **More boards** ([config.py](src/config.py)). The open index shows which employers publish fitting ads and on
-which system. 52 of their boards are now read directly as well, so they do not depend on the index
+which system. 54 of their boards are now read directly as well, so they do not depend on the index
 (QuantCo, Scalefree, amber, Statkraft, Miltenyi Biotec, Bitmovin and others), and six more Workday employers
 (GEA, Cognex, ZEISS, TRUMPF's student board, Miele, EMBL). Five boards had moved and are read at their new
 address (Trade Republic, GetYourGuide, Qonto, MaibornWolff, tonies). Choco is gone from the systems
@@ -2098,7 +2098,7 @@ paid internships in English that stand on no job board.
 
 What stands on a board read for the first time passes the age rule 60 ads a run, 600 wait, and for the rest
 the printed date decides. That limit went to every title that names tech work, in the order of the boards.
-With 52 boards on one day (2,639 ads) 35 of the 93 fitting ads would have been dropped as old, 30 of them student or
+With the first 52 of them on one day (2,639 ads) 35 of the 93 fitting ads would have been dropped as old, 30 of them student or
 junior jobs. Now tech ads that are new on a known board go first, then the new boards' student and junior jobs, and
 ads abroad and senior titles last ([main.py](src/main.py), `_board_queue`): 44 fitting ads of the new boards in the
 first run instead of 22, 76 after three, and no student or junior job lost.
@@ -2185,7 +2185,7 @@ not been re-measured.
 | Figure | Value | Measured | Source |
 |---|---|---|---|
 | Offline tests | 4,492 collected, run in CI on every push | 2026-12-10 | `pytest --collect-only -q`, Python 3.11, `constraints.txt` |
-| Configured company boards | 370 boards + 47 Workday tenants | 2026-12-28 | [config.py](src/config.py) |
+| Configured company boards | 372 boards + 47 Workday tenants | 2026-12-28 | [config.py](src/config.py) |
 | Postings scraped per run | 8,589 to 9,019 before dedup, 7,415 to 7,776 after | 2026-07-19 and 07-20 (4 runs) | [run_stats.jsonl](data/run_stats.jsonl) |
 | Posting IDs in seen-state | 26,501 | 2026-07-20 snapshot | [seen_jobs.json](data/seen_jobs.json) |
 | Postings sent to Claude | 252 (20 reached the digest) | 2026-09-04 | commit `7d68eba` message |
