@@ -248,9 +248,9 @@ class TestWhoPassesFirstOnNewBoards:
     ORDER = ["Working Student Data Science", "Junior Data Analyst", "Marketing Intern", "Data Engineer",
              "Account Executive", "Software Engineer Intern", "Senior Data Engineer"]
 
-    def _passed(self, monkeypatch, limit):
+    def _passed(self, monkeypatch, limit, known=()):
         monkeypatch.setattr(main, "_NEW_ON_BOARD_CAP", limit)
-        monkeypatch.setattr(main, "_board_standing", lambda j: "first")
+        monkeypatch.setattr(main, "_board_standing", lambda j: "new" if j["title"] in known else "first")
         jobs = [scrapers.job(title=t, company="Example", location=p, url=f"https://jobs.example.org/{n}",
                              source="Ashby", description="An ad.", posted_at="2026-10-01")
                 for n, (t, p) in enumerate(self.ADS)]
@@ -261,13 +261,21 @@ class TestWhoPassesFirstOnNewBoards:
     def test_student_and_junior_jobs_go_first(self, monkeypatch, limit):
         assert self._passed(monkeypatch, limit) == set(self.ORDER[:limit])
 
+    def test_an_ad_new_on_a_known_board_never_waits_for_that_backlog(self, monkeypatch):
+        assert self._passed(monkeypatch, 1, known=("Data Engineer",)) == {"Data Engineer"}
+        assert self._passed(monkeypatch, 2, known=("Data Engineer",)) == {"Data Engineer", self.ORDER[0]}
+
+    def test_a_flood_of_other_ads_on_a_known_board_does_not_hold_it_up(self, monkeypatch):
+        """A board that changes every link at once makes all its old ads look new."""
+        assert self._passed(monkeypatch, 4, known=("Account Executive", "Senior Data Engineer")) == set(self.ORDER[:4])
+
     def test_the_switch_restores_tech_titles_first(self, monkeypatch):
         monkeypatch.setenv("JOBHUNTER_NEW_BOARD_ORDER", "old")
         assert self._passed(monkeypatch, 2) == {"Senior Data Engineer", "Software Engineer Intern"}
 
     def test_an_odd_row_never_stops_the_run(self):
-        assert main._board_queue({"title": None, "location": None}) == (False, 4)
-        assert main._board_queue({"title": 5, "location": ["x"]}) == (False, 4)
+        assert main._board_queue({"title": None, "location": None}) == (False, True, 4, False)
+        assert main._board_queue({"title": 5, "location": ["x"]}, True) == (False, True, 4, True)
 
 
 class TestTheNewBoards:
