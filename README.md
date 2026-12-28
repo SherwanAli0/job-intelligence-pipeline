@@ -80,9 +80,8 @@ read stops the run: carrying on with empty history would re-send old jobs.
 
 **Sources** (public endpoints; some are unofficial scrapes of public pages): Greenhouse,
 Lever, Ashby, Personio, Recruitee, SmartRecruiters and Workday endpoints across 300+
-company boards (317 distinct board slugs plus 43 Workday tenants in
-[config.py](src/config.py), counted 2026-12-02 after 41 boards that answer 404 were
-removed); the official **Bundesagentur für Arbeit**
+company boards (367 boards plus 47 Workday tenants in
+[config.py](src/config.py), counted 2026-12-28); the official **Bundesagentur für Arbeit**
 job-search API; the **Adzuna** API; the **Brave Search** API (off until 13 December 2026,
 when a web search through the Claude API takes its place: see the section of 4 December); the JobSpy library
 (`scrape_jobspy`), further job-board scrapers (see `scrape_all` in
@@ -208,7 +207,7 @@ the repository.
 | [handler.py](src/handler.py) / [storage.py](src/storage.py) | AWS entrypoint, S3 state and the overlap claim guard |
 | [secrets_loader.py](src/secrets_loader.py) / [metrics.py](src/metrics.py) | SSM secrets into the environment; optional CloudWatch metrics |
 | [robots.py](src/robots.py) / [robots_audit.py](src/robots_audit.py) | robots.txt rules every scraper request is checked against, and the audit that lists what they do not allow |
-| [tests/](tests/) | 5,540 offline tests (`pytest --collect-only -q`, 2026-12-28), run on every push to `main` and every pull request |
+| [tests/](tests/) | 5,614 offline tests (`pytest --collect-only -q`, 2026-12-28), run on every push to `main` and every pull request |
 | [data/](data/) | The two state files the rollback workflow commits: a snapshot from July 2026, production state lives in S3 |
 | [examples/](examples/) | Fictional profile file that shows the schema of the private one |
 | [aws/](aws/) | Task, schedule and IAM definitions, and `run-now.ps1` for a manual run |
@@ -2050,6 +2049,58 @@ Tests: [test_fixes_1228_sources.py](tests/test_fixes_1228_sources.py),
 [test_fixes_1228_linkedin_turns.py](tests/test_fixes_1228_linkedin_turns.py),
 [test_fixes_1228_texts.py](tests/test_fixes_1228_texts.py).
 
+## Workday asked for Germany, caps on student jobs, more boards (28 December 2026, second part)
+
+A second look the same night at open jobs that had never reached an email.
+
+**Workday was searched worldwide** ([scrapers.py](src/scrapers.py), `_wd_germany_facet`). The reader asks
+each employer for its jobs in Germany, under the one name that filter usually has. 13 of the 43
+employers name it otherwise (`locationHierarchy1`, `Country`, `Location_Country`) and 11 more list only
+single places. Those 24 were searched worldwide, and a search reads its first 100 hits: of the 60 ads read
+from NVIDIA and Deutsche Bank on 28 December, 4 were in Germany, where the two had 307 open jobs. Every
+answer names the employer's own filters. So when the usual name is refused or ignored, the whole list
+is asked once and Germany is looked up in it, as a country or as all its places there. The same two
+employers then gave 25 ads, all in Germany, with fewer requests. An empty answer to a filter that works
+is no longer repeated worldwide, and the page of an ad that earlier runs have judged is not asked
+again (up to 30 per employer and run until now).
+
+**Caps meant for experienced hires were held against student jobs** ([scorer.py](src/scorer.py),
+`_student_cap_refused`). Since 20 November the model held 20 internships and student jobs to its cap for
+an unknown domain although its own score without it was 45 or more: a quantitative internship in
+power trading (Python, machine learning, in English) went from 65 to 20 for "interest in and
+knowledge of energy or financial markets". Others met the cap for years of experience, for years of
+programming in a degree, or a degree cap for their field of study. For a title that names an internship or
+a student job
+
+- the domain cap is not applied when the title also names data, AI, agent or software work,
+- the experience cap is not applied,
+- the degree cap holds only when the ad speaks of a doctorate or asks for a finished Master's degree.
+
+The score is then the model's own without the cap, and the reason says so. Replayed over the 4,612 jobs
+scored since 20 November, 14 more would have been emailed, none lost. A software internship is no longer
+dropped before the model for a word like "embedded" that stands only in its text.
+
+**More boards** ([config.py](src/config.py)). The open index shows which employers publish fitting ads and on
+which system. 49 of their boards are now read directly as well, so they do not depend on the index
+(QuantCo, Scalefree, amber, Statkraft, Miltenyi Biotec, Bitmovin and others), and six more Workday employers
+(GEA, Cognex, ZEISS, TRUMPF's student board, Miele, EMBL). Five boards had moved and are read at their new
+address (Trade Republic, GetYourGuide, Qonto, MaibornWolff, tonies). Choco is gone from the systems
+read here, and PwC's two worldwide lists hold no job in Germany. **ESO** in Garching joins the watchlist:
+paid internships in English that stand on no job board.
+
+| Setting | Meaning | Default |
+|---|---|---|
+| `JOBHUNTER_WORKDAY_OWN_FACET` | `off`: the usual name of the filter or none | on |
+| `JOBHUNTER_WORKDAY_KNOWN_ADS` | `ask`: the pages of known ads are asked in every run again | skip |
+| `JOBHUNTER_STUDENT_CAPS` | `off`: every cap holds for student jobs too | on |
+
+Limits: an employer whose Workday list names no place in Germany that the place list knows is still
+searched worldwide; the score without a cap is the model's own estimate; and a board read for the first
+time brings only ads the usual age rules let through.
+
+Tests: [test_fixes_1228_workday.py](tests/test_fixes_1228_workday.py),
+[test_fixes_1228_boards.py](tests/test_fixes_1228_boards.py).
+
 ## Evidence retrieval (RAG)
 
 An optional layer that checks every job against what the candidate can actually show. For
@@ -2117,7 +2168,7 @@ not been re-measured.
 | Figure | Value | Measured | Source |
 |---|---|---|---|
 | Offline tests | 4,492 collected, run in CI on every push | 2026-12-10 | `pytest --collect-only -q`, Python 3.11, `constraints.txt` |
-| Configured company boards | 317 distinct slugs + 43 Workday tenants | 2026-12-02 | [config.py](src/config.py) |
+| Configured company boards | 367 boards + 47 Workday tenants | 2026-12-28 | [config.py](src/config.py) |
 | Postings scraped per run | 8,589 to 9,019 before dedup, 7,415 to 7,776 after | 2026-07-19 and 07-20 (4 runs) | [run_stats.jsonl](data/run_stats.jsonl) |
 | Posting IDs in seen-state | 26,501 | 2026-07-20 snapshot | [seen_jobs.json](data/seen_jobs.json) |
 | Postings sent to Claude | 252 (20 reached the digest) | 2026-09-04 | commit `7d68eba` message |
