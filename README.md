@@ -210,7 +210,7 @@ the repository.
 | [handler.py](src/handler.py) / [storage.py](src/storage.py) | AWS entrypoint, S3 state and the overlap claim guard |
 | [secrets_loader.py](src/secrets_loader.py) / [metrics.py](src/metrics.py) | SSM secrets into the environment; optional CloudWatch metrics |
 | [robots.py](src/robots.py) / [robots_audit.py](src/robots_audit.py) | robots.txt rules every scraper request is checked against, and the audit that lists what they do not allow |
-| [tests/](tests/) | 5,784 offline tests (`pytest --collect-only -q`, 2026-12-28), run on every push to `main` and every pull request |
+| [tests/](tests/) | 5,809 offline tests (`pytest --collect-only -q`, 2026-12-28), run on every push to `main` and every pull request |
 | [data/](data/) | The two state files the rollback workflow commits: a snapshot from July 2026, production state lives in S3 |
 | [examples/](examples/) | Fictional profile file that shows the schema of the private one |
 | [aws/](aws/) | Task, schedule and IAM definitions, and `run-now.ps1` for a manual run |
@@ -2125,7 +2125,7 @@ Tests: [test_fixes_1228_workday.py](tests/test_fixes_1228_workday.py),
 ## The big boards read as complete lists (28 December 2026, third part)
 
 Every run read its sources without an error, and still nobody could say how much of the market it saw.
-So each big board was read whole once and held against everything the pipeline had met since 19 December.
+So each big board was read whole once and held against what the pipeline had met in December.
 In one week LinkedIn, Indeed, the Bundesagentur für Arbeit and Adzuna held 781 different student,
 internship and beginner ads in Germany with tech work in the title. The pipeline had met 427 of them (55%): 62%
 of the student jobs and internships, 36% of the beginner jobs. Nothing had failed. The boards were asked
@@ -2154,11 +2154,17 @@ read at most, and only then asks for texts. One read with 44 answers looked at 7
 no run had seen. The pace, the waits and the time of a read are the same.
 
 *Texts.* A LinkedIn ad mostly stands somewhere else as well. Before its page is asked, its text is looked for in
-this run's rows from Indeed and in the open index ([text_lookup.py](src/text_lookup.py)): the same employer and
-nearly the same title. In that read 23 of 55 texts came this way.
+this run's rows from Indeed and in the open index ([text_lookup.py](src/text_lookup.py)). A text of another job would
+be a score for another job, so employer and title must agree, a short title ("Werkstudent IT") needs the same town, and
+copies whose texts differ give none. In that read 23 of 55 texts came this way, before the rule was that strict.
 
 *Bundesagentur.* Of one week's 249 ads with tech work in the title 152 were wanted by place; 54 had been met, and
-50 came through no other source either.
+50 came through no other source either. The text of an ad is one request more: a run asks for 300, and the rest of
+the first reading follows in the next runs.
+
+*What passes.* The lists hold care, sales and restaurant jobs as well. An ad goes on when its title names tech work or its
+text names a tool of it (Python, Java, a dashboard, Power Platform): in the first week of Indeed and the Bundesagentur 109 ads
+reached the scorer, without this check 313.
 
 **The same fault in smaller readers.** Arbeitnow, XING, Stellenwerk and Absolventa kept only ads with a word from
 short lists of their own, which knew "data" and "software" but not "IT", "SAP" or "Digitalisierung": XING's left out 144 of 393
@@ -2175,7 +2181,9 @@ pipeline had found by itself, and names the ones it had not. By hand on 28 Decem
 sources of that morning, 61 with the open index and these lists.
 
 The email also says how much of each board was read ("6 of 7 lists for Germany read ... 790 of the 4,701 results
-LinkedIn counts"), and warns when a list could not be read to its end.
+LinkedIn counts"), and warns when a list could not be read to its end. One email now holds up to 150 jobs instead of 55, because a
+job past the limit never came back. If LinkedIn's result page cannot be read twice, the read goes on with the address
+that gives 10 ads an answer, and the email says so.
 
 | Setting | Meaning | Default |
 |---|---|---|

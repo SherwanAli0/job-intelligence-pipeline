@@ -227,14 +227,11 @@ LOCATION = "Germany"
 # etc.) get score=0 and are excluded by the >=45 cutoff.
 MIN_SCORE = 45
 
-# Per-band caps for email size (no more global MAX_RESULTS truncation that
-# silently hid borderline matches).
-BAND_A_MAX = 20   # high-confidence - always show
-BAND_B_MAX = 20
-BAND_C_MAX = 15
-
-# Legacy alias retained for any code still importing MAX_RESULTS.
-MAX_RESULTS = BAND_A_MAX + BAND_B_MAX + BAND_C_MAX
+# The most jobs one email holds. A job past it is marked as seen like the others and never
+# comes back, so the number is there to stop a broken scorer and not to shorten a good day:
+# 55 until 28 December 2026 (the largest email of the weeks before had 19), 150 since the big
+# boards are read as whole lists. When it cuts after all, the email says so.
+MAX_RESULTS = 150
 
 # -- Boards removed on 2026-12-02 -----------------------------------------------
 # Each answered HTTP 404 on its own public endpoint every time it was asked on

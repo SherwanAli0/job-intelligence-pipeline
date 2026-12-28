@@ -217,6 +217,9 @@ def _other_site_html(j: dict) -> str:
             + "; ".join(parts) + "</span>")
 
 
+_NOTES_SHOWN = 8              # plain facts about the run, in grey under the warnings
+
+
 def _build_html(jobs: list[dict], warnings: list[str] | None = None,
                 notes: list[str] | None = None, by_hand: list[dict] | None = None) -> str:
     today = date.today().strftime("%d %b %Y")
@@ -244,10 +247,11 @@ def _build_html(jobs: list[dict], warnings: list[str] | None = None,
     # Plain facts about this run (which sources were checked), in grey. Not
     # warnings: they are the proof that a quiet day was a checked day.
     # Five since 2026-12-04: a run every two hours already has four, and the
-    # web-search line is the fifth.
+    # web-search line is the fifth. Eight since 2026-12-28: how much of LinkedIn, Indeed
+    # and the Bundesagentur was read, and on Mondays the check from outside.
     if notes:
         # Escaped like everything else that comes from a board (2026-12-04).
-        items = "".join(f"<div>{html.escape(str(n), quote=False)}</div>" for n in notes[:5])
+        items = "".join(f"<div>{html.escape(str(n), quote=False)}</div>" for n in notes[:_NOTES_SHOWN])
         warn_html += (
             f'<div style="background:#f9fafb;border:1px solid #e5e7eb;color:#4b5563;'
             f'border-radius:8px;padding:8px 14px;margin:10px 28px 0;font-size:12px;">'
@@ -643,7 +647,7 @@ def send_quiet_note(line: str, warnings: list[str] | None = None, notes: list[st
     msg["From"]    = gmail_user
     msg["To"]      = gmail_to
     small = "".join(f"<p style=\"margin:8px 0 0;font-size:12px;color:{colour};\">{html.escape(str(t), quote=False)}</p>"
-                    for colour, texts in (("#991b1b", (warnings or [])[:5]), ("#6b7280", (notes or [])[:5]))
+                    for colour, texts in (("#991b1b", (warnings or [])[:5]), ("#6b7280", (notes or [])[:_NOTES_SHOWN]))
                     for t in texts)
     msg.attach(MIMEText(
         '<!DOCTYPE html><html><head><meta charset="UTF-8"></head>'

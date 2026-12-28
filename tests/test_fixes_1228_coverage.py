@@ -274,6 +274,23 @@ class TestTheLists:
         assert set(linkedin.asked) == {scrapers._LI_GUEST_URL}
 
 
+class TestAResultPageThatCannotBeRead:
+    def test_after_two_the_read_goes_on_with_ten_ads_an_answer(self, linkedin):
+        linkedin.fill("werkstudent nrw", student(13))
+        linkedin.fill("trainee", ["Trainee Data Science"], first_id=7000)
+        linkedin.answers = {1: "<html>something else" + "x" * 2000, 2: "<html>something else" + "x" * 2000}
+        found = scrapers.scrape_linkedin(with_inbox=False)
+        assert len(found) == 14 and linkedin.of("werkstudent nrw") == [0, 0, 0, 10]
+        assert scrapers.LINKEDIN_REPORT["result_page_unread"]
+        assert "10 ads an answer instead of 60" in scrapers.linkedin_lane_warnings()[0]
+
+    def test_one_alone_is_waited_out(self, linkedin):
+        linkedin.fill("werkstudent nrw", student(80))
+        linkedin.answers = {1: "<html>something else" + "x" * 2000}
+        scrapers.scrape_linkedin(with_inbox=False)
+        assert linkedin.of("werkstudent nrw") == [0, 0, 60, 70] and not scrapers.LINKEDIN_REPORT["result_page_unread"]
+
+
 class TestWhatTheEmailSays:
     def test_linkedins_own_count_stands_beside_what_was_read(self, linkedin):
         linkedin.fill("werkstudent", student(60) + ["Werkstudent Verkauf"] * 140)
@@ -288,6 +305,19 @@ class TestWhatTheEmailSays:
         assert scrapers._li_owed_sentences(owed) == []
         owed["all|werkstudent"][0]["state"] = "lost"
         assert "lost hours" in scrapers._li_owed_sentences(owed)[0]
+
+    def test_the_email_shows_eight_notes_and_the_weekly_check_first(self, entry, monkeypatch):
+        import notifier
+        notes = [f"note {n}" for n in range(10)]
+        for html in (notifier._build_html([], [], notes, []),):
+            assert "note 7" in html and "note 8" not in html
+        rows = entry([role("Werkstudent Data Science")])
+        monkeypatch.setenv("JOBHUNTER_COVERAGE_CHECK", "now")
+        monkeypatch.setattr(main, "scrape_all", lambda: [dict(r) for r in rows])
+        for name in ("read_text", "write_text", "append_line"):
+            monkeypatch.setattr(main.storage, name, lambda *a, **k: None)
+        monkeypatch.setattr(main, "_load_run_history", lambda: [])
+        assert main.node_scrape({})["run_notes"][0].startswith("Weekly check from outside")
 
     def test_the_new_page_stands_in_the_list_of_addresses_checked_against_robots(self):
         import robots_audit
@@ -346,6 +376,40 @@ class TestAnotherCopy:
     def test_another_job_or_employer_is_no_copy(self, lookup, title, company):
         scrapers._JOBSPY_PARTIAL.append(ad(title, company, source="indeed"))
         assert not text_lookup.fill(ad("Werkstudent Data Science", "Acme", text=""))
+
+    @pytest.mark.parametrize("title,place,found", [
+        ("Werkstudent IT (m/w/d)", "Berlin, BE, DE", True),            # a short title in the same town
+        ("Werkstudent IT (m/w/d)", "Hamburg, HH, DE", False),          # ... and in another: it can be another job
+        ("Werkstudent (m/w/d)", "Berlin, BE, DE", False),              # names no work at all
+        ("Werkstudent IT (m/f/d)", "Berlin, BE, DE", False)])          # the English version of a German ad
+    def test_a_short_title_needs_the_same_town(self, lookup, title, place, found):
+        scrapers._JOBSPY_PARTIAL.append({**ad(title, "Acme", source="indeed"), "location": place})
+        row = ad("Werkstudent (m/w/d)" if title == "Werkstudent (m/w/d)" else "Werkstudent (m/w/d) IT", "Acme", text="")
+        assert text_lookup.fill(row) is found
+
+    def test_munich_is_muenchen(self, lookup):
+        scrapers._JOBSPY_PARTIAL.append({**ad("Werkstudent IT", "Acme", source="indeed"), "location": "München, BY, DE"})
+        assert text_lookup.fill({**ad("Werkstudent IT", "Acme", text=""), "location": "Greater Munich Metropolitan Area"})
+
+    def test_copies_with_different_texts_give_none_unless_one_has_exactly_this_title(self, lookup):
+        other = "Du berätst Kunden im Vertrieb und erstellst Angebote für unsere Produkte im ganzen Land. " * 9
+        scrapers._JOBSPY_PARTIAL.extend([ad("Data Operator Intern Robotics", "Acme", source="indeed", id="1"),
+                                         ad("Data Operator Intern: Robotics", "Acme", other, source="indeed", id="2")])
+        assert not text_lookup.fill(ad("Data Operator Intern, Robotics", "Acme", text="", id="a"))
+        row = ad("Data Operator  Intern: Robotics", "Acme", text="", id="b")
+        assert text_lookup.fill(row) and row["description"].startswith("Du berätst")
+
+    @pytest.mark.parametrize("ours,theirs", [
+        (("Werkstudent Softwareentwicklung", "Siemens", "München"), ("Werkstudent Softwareentwicklung", "Siemens Energy", "Erlangen")),
+        (("Werkstudent IT", "Müller", "Ulm"), ("Werkstudent IT", "Müller Milch", "Aretsried")),
+        (("Software Engineer Backend", "Acme", "Berlin"), ("Senior Software Engineer Backend", "Acme", "Berlin")),
+        (("Data Analyst Sales", "Acme", "Berlin"), ("Junior Data Analyst Sales", "Acme", "Berlin")),
+        (("Werkstudent Data Science", "Acme", "Berlin"), ("Werkstudent Data Science Marketing", "Acme", "Berlin")),
+        (("Werkstudent (m/w/d)", "Bosch", "Stuttgart"), ("Werkstudent (w/m/d)", "Bosch", "Hildesheim"))])
+    def test_near_misses_are_other_jobs(self, ours, theirs):
+        def row(title, company, place):
+            return {"title": title, "company": company, "location": place}
+        assert not text_lookup._same(row(*ours), row(*theirs)) and not text_lookup._same(row(*theirs), row(*ours))
 
     def test_a_refusal_ends_the_lookups_of_the_run(self, lookup):
         lookup.answer.update(data=None, status=429)
@@ -540,6 +604,11 @@ class TestWhatPassesTheFilters:
         ("Werkstudent Restaurant (Systemgastronomie)", "Du servierst Burger.", False),
         ("Praktikum Redaktion", "Du schreibst Nachrichten.", False),
         ("Praktikum Controlling", "Du arbeitest mit SQL und Excel.", True),
+        ("Werkstudent (m/w/d)", "You write Java and React code.", True),
+        ("Student Assistant", "C++ and machine vision for our robots.", True),
+        ("Praktikum Prozessmanagement", "Dashboards, Reporting, Power Platform.", True),
+        ("Werkstudent Controlling", "Reporting, dashboards, database.", True),
+        ("Werkstudent Personal", "Bewirb dich auf www.acme.net.", False),
         ("Werkstudent Data Science", "", True),
         ("Werkstudent Digitalisierung", "", True)])
     def test_an_ad_only_indeed_holds_must_be_about_tech_work(self, monkeypatch, title, text, kept):
@@ -566,11 +635,17 @@ class TestWhatPassesTheFilters:
         assert [bool(r.get("_new_on_board")) for r in rows] == [True, True, False, False, True, True, True]
         assert all(main._is_fresh_enough(r) is bool(r.get("_new_on_board")) for r in rows)
 
-    def test_later_an_ad_new_on_a_list_passes_with_an_old_date(self, monkeypatch):
-        when = (sweep.run_start() - timedelta(hours=7)).isoformat()
-        monkeypatch.setattr(sweep, "_marks", {"board|indeed|werkstudent": {"covered": when}})
-        rows = self.rows(1)
-        assert main._mark_new_on_read_boards(rows) == (1, 0) and main._is_fresh_enough(rows[0])
+    @pytest.mark.parametrize("hours", [7, 90])
+    def test_later_an_ad_new_on_a_list_passes_with_an_old_date(self, monkeypatch, hours):
+        """Also after a gap of days: the list was asked for all of it. Not on an employer's board."""
+        when = (sweep.run_start() - timedelta(hours=hours)).isoformat()
+        monkeypatch.setattr(sweep, "_marks", {"board|indeed|werkstudent": {"covered": when},
+                                              "board|greenhouse|acme": {"covered": when}})
+        monkeypatch.setattr(main, "_NEW_ON_BOARD_CAP", 1)
+        rows = self.rows(3)
+        board = {**self.rows(1)[0], "id": "b", "_board": "board|greenhouse|acme"}
+        main._mark_new_on_read_boards(rows + [board])
+        assert all(main._is_fresh_enough(r) for r in rows) and main._is_fresh_enough(board) is (hours == 7)
 
     def test_the_statistics_line_holds_the_reading(self, monkeypatch):
         monkeypatch.setitem(indeed_lists.REPORT, "lists", 3)
@@ -656,13 +731,29 @@ class TestTheAgencysLists:
         monkeypatch.setattr(ba_lists, "_TEXTS", 2)
         agency.lists[34] = [agency.item("1", "Praktikum Marketing"), agency.item("2", "Junior Data Analyst"),
                             agency.item("3", "Praktikum Data Science")]
-        ba_lists.read()
-        assert agency.texts == ["3", "2"]
+        assert [r["title"] for r in ba_lists.read()] == ["Junior Data Analyst", "Praktikum Data Science"]
+        assert agency.texts == ["3", "2"] and ba_lists.REPORT["waiting"] == 1
+        # What waits for its text is not handed on, and its list is asked for the week again.
+        key = "board|arbeitsagentur|internships, trainees, students"
+        assert not sweep.outcomes(key)[key]["complete"] and not ba_lists.warnings()
+        assert sweep.outcomes("board|arbeitsagentur|junior")["board|arbeitsagentur|junior"]["complete"]
         agency.texts.clear()
-        known = scrapers.make_id("https://www.arbeitsagentur.de/jobsuche/jobdetail/3", "Praktikum Data Science", "Acme GmbH")
-        monkeypatch.setattr(scrapers, "KNOWN_JOB_IDS", {known})
+        known = {scrapers.make_id(f"https://www.arbeitsagentur.de/jobsuche/jobdetail/{ref}", title, "Acme GmbH")
+                 for ref, title in (("3", "Praktikum Data Science"), ("2", "Junior Data Analyst"))}
+        monkeypatch.setattr(scrapers, "KNOWN_JOB_IDS", known)
         ba_lists.read()
-        assert agency.texts == ["2", "1"]
+        assert agency.texts == ["1"] and sweep.outcomes(key)[key]["complete"]
+
+    def test_after_a_refusal_nothing_more_is_asked(self, agency):
+        agency.refuse = {"Werkstudent"}
+        agency.lists[34] = [agency.item("1", "Praktikum Data")]
+        assert scrapers.scrape_arbeitsagentur() == [] and len(agency.asked) == 2 and not agency.texts
+        assert "it refused" in ba_lists.warnings()[0] and ba_lists.REPORT["waiting"] == 1
+
+    def test_ad_pages_that_do_not_answer_are_left_for_the_next_run(self, agency, monkeypatch):
+        monkeypatch.setattr(scrapers, "_ba_enrich", lambda ref: agency.texts.append(ref) or {})
+        agency.lists[34] = [agency.item(str(n), f"Praktikum Data {n}") for n in range(20)]
+        assert len(ba_lists.read()) == 5 == len(agency.texts) and ba_lists.REPORT["waiting"] == 15
 
     @pytest.mark.parametrize("hours,days", [(7, 1), (17, 1), (30, 7), (150, 7), (190, 14)])
     def test_the_window_covers_the_time_since_the_last_read(self, agency, monkeypatch, hours, days):
@@ -671,11 +762,14 @@ class TestTheAgencysLists:
         ba_lists.read()
         assert ("Werkstudent", 1, days) in agency.asked and ("Trainee", 1, 7) in agency.asked
 
-    def test_a_list_that_was_refused_is_said_and_not_marked(self, agency):
+    def test_a_list_that_fails_is_said_and_not_marked(self, agency, monkeypatch):
         agency.lists["Junior"] = [agency.item("1", "Junior Data Analyst")]
-        agency.refuse = {34}
+        get = agency.get
+        monkeypatch.setattr(scrapers, "_guarded_get", lambda url, params=None, **kw: (
+            SimpleNamespace(status_code=500) if params.get("angebotsart") else get(url, params=params, **kw)))
         assert len(ba_lists.read()) == 1
-        assert not sweep.outcomes("board|arbeitsagentur|internships")["board|arbeitsagentur|internships, trainees, students"]["complete"]
+        key = "board|arbeitsagentur|internships, trainees, students"
+        assert not sweep.outcomes(key)[key]["complete"]
         assert sweep.outcomes("board|arbeitsagentur|junior")["board|arbeitsagentur|junior"]["complete"]
         assert "1 of 18 lists could not be read" in ba_lists.warnings()[0] and "17 of 18" in ba_lists.note()
 
@@ -783,6 +877,22 @@ def entry(monkeypatch):
     coverage_check.REPORT.clear()
 
 
+class TestNoGoodJobIsCutFromTheEmail:
+    def scored(self, n):
+        return [{"id": str(i), "title": f"Data Analyst {'abcdefghijklmnopqrstuvwxyz'[i % 26]}{i}", "company": f"Firma {i}",
+                 "location": "Köln", "score": 60, "url": f"https://x.de/{i}", "source": "Board"} for i in range(n)]
+
+    def test_a_long_day_is_sent_whole(self, monkeypatch):
+        import application_kit
+        monkeypatch.setattr(application_kit, "enrich_with_kits", lambda top, persist=True: None)
+        monkeypatch.setattr(main, "_one_row_per_job", lambda jobs: jobs)
+        out = main.node_rank({"scored": self.scored(120)})
+        assert len(out["top"]) == 120 and "health_warnings" not in out
+        out = main.node_rank({"scored": self.scored(153), "health_warnings": ["first"]})
+        assert len(out["top"]) == 150 and out["health_warnings"][0] == "first"
+        assert out["health_warnings"][1].startswith("3 more jobs reached 45 points than one email holds (150)")
+
+
 class TestTheOpenListOfEntryJobs:
     def test_german_roles_of_the_last_weeks_with_a_link_to_the_employer(self, entry):
         rows = entry([role("Werkstudent Data"), role("Werkstudent KI", location="Wien, Austria"), role("Praktikum IT", days=40),
@@ -853,10 +963,11 @@ def pages(monkeypatch):
     for name in ("PAGES_BEFORE", "PAGES_EMPTY", "PAGE_OF_ROW"):
         monkeypatch.setattr(scrapers, name, {})
     monkeypatch.setattr(scrapers, "KNOWN_JOB_IDS", set())
-    state = SimpleNamespace(empty=set(), opened=[])
+    state = SimpleNamespace(empty=set(), opened=[], code=200)
 
     def fetch(url):
         state.opened.append(url)
+        scrapers._PAGE_STATUS.code = state.code
         return [] if url in state.empty else [scrapers.job(f"Ad {url}", "Acme", "Köln", url, "Board")]
 
     def run(urls, cap=3):
@@ -895,6 +1006,12 @@ class TestPagesReadBefore:
         first = pages(self.LIST + ["h", "i"], cap=10)[0]
         assert len(first) == 6 and not scrapers.PAGES_EMPTY and not scrapers.PAGES_BEFORE
         assert pages(self.LIST + ["h", "i"], cap=10)[0] == first
+
+    def test_a_page_that_was_refused_or_did_not_answer_stays_new(self, pages):
+        pages.state.empty, pages.state.code = {"a"}, 503
+        for _ in range(4):
+            pages(self.LIST, cap=10)
+        assert pages(self.LIST, cap=10)[0] == ["a"] and not scrapers.PAGES_EMPTY.get("Board")
 
     def test_a_few_expired_pages_raise_no_alarm(self, pages):
         pages(self.LIST[:3])

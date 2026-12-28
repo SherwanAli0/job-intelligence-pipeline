@@ -15,7 +15,9 @@ form words themselves, and the filters after it decide what fits, as for any oth
 
 Indeed stops every search near 600 results ("mitarbeiter" for all of Germany: 599). A search
 that comes near that is asked again for each of the 16 states, which holds the rest: for one
-week of "werkstudent" 526 results for Germany, 770 with the states.
+week of "werkstudent" 526 results for Germany, 770 with the states. The longest state list then
+held 182. One that is too long all the same counts as read, since asking again would bring the
+same ads, and the email names it.
 
 A list asks for the last _HOURS, or for everything since it was last read to its end when
 that is longer (sweep.py), so a failed run or a holiday loses nothing. Its first reading asks

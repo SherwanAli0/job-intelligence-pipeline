@@ -10,9 +10,16 @@ junior ads with tech work in the title that LinkedIn listed from 19 to 27 Decemb
 (54%) had their full text in the open index (open_index.py) or among Indeed's ads.
 
 So before a job page is asked, the same ad is looked for in this run's rows from Indeed,
-which cost nothing, and then in the open index, one small request per ad. "The same ad"
-means the same employer and nearly the same title words (_same): the text is used only for
-that ad, and what comes without a match is asked at LinkedIn as before.
+which cost nothing, and then in the open index, one small request per ad. A text of another
+job would mean a score for another job, so the rule is strict (_same, _one_text): the same
+employer and the same words in the title, apart from fillers; the title must name the work
+("Werkstudent (m/w/d)" does not), and a short one ("Werkstudent IT") needs the same town as
+well; and when the copies found have different texts, as the German and the English version of
+one ad do, only one with exactly this title counts, or none. Tried on a week of Indeed's ads as if they had come from
+LinkedIn without a text: 3,709 got their own text, 14 none, and none that of another ad. Of
+238 whose own copy was taken away first, 201 got the text of the same ad in another entry; the
+others mostly another town's version or the one in the other language.
+What comes without a match is asked at LinkedIn as before.
 
 JOBHUNTER_TEXT_LOOKUP=off asks LinkedIn for every text, as before.
 """
@@ -37,6 +44,22 @@ _COMPANY_FILLER = frozenset(
     "gmbh ag se kg kgaa co mbh ohg ug ev e v inc ltd llc plc bv sa group gruppe holding deutschland germany europe "
     "international services service the und and".split())
 _WORD = re.compile(r"[a-z0-9äöüß]+")
+# Words of a title that name the form of the job and not the work, and those of an
+# employer's collective entry ("Aktuelle Jobangebote weltweit").
+_FORM_WORDS = frozenset(
+    "werkstudent werkstudentin werkstudentinnen werkstudenten werkstudierende werkstudierender working student students "
+    "studentische studentischer studentisches hilfskraft hilfskräfte aushilfe mitarbeiter mitarbeiterin mitarbeitende "
+    "praktikum praktikant praktikantin praktika pflichtpraktikum praxissemester intern interns internship internships "
+    "trainee traineeprogramm junior graduate absolvent absolventin absolventen berufseinsteiger berufseinstieg associate "
+    "teilzeit vollzeit part full time job jobs stelle stellen aktuelle jobangebote stellenangebote initiativbewerbung "
+    "weltweit bereich team".split())
+# How a title addresses people tells the language of its ad: "(m/w/d)", "(Mensch)",
+# "Mitarbeiter:in" or "(m/f/d)", "(human)", "(all genders)" in a German or an English version.
+_GERMAN_MARK = re.compile(r"(?<!\w)(?:[mdx]\W{1,2})?w\W{1,2}[mdx]\b|(?<!\w)m\W{1,2}w\b|\bmensch\b|\w[:*/_]-?in(?:nen)?\b", re.IGNORECASE)
+_ENGLISH_MARK = re.compile(r"(?<!\w)(?:[mdx]\W{1,2})?f\W{1,2}[mdx]\b|(?<!\w)m\W{1,2}f\b|\bhuman\b", re.IGNORECASE)
+# The towns LinkedIn writes in English.
+_TOWNS = {"munich": "münchen", "cologne": "köln", "nuremberg": "nürnberg", "hanover": "hannover",
+          "dusseldorf": "düsseldorf", "brunswick": "braunschweig"}
 
 REPORT: dict = {}            # asked, from Indeed, from the index, stopped
 _state: dict = {"spent": 0.0, "tried": set(), "stopped": "", "rows": -1, "by_name": {}}
@@ -58,21 +81,52 @@ def _employer(name: str) -> tuple:
     return tuple(dict.fromkeys(words))
 
 
+def _language(title: str) -> str:
+    german, english = bool(_GERMAN_MARK.search(title or "")), bool(_ENGLISH_MARK.search(title or ""))
+    return "" if german == english else "de" if german else "en"
+
+
+def _town(place: str) -> str:
+    """The first word of a place that names a town: 'Greater Munich Metropolitan Area', 'München, BY, DE'."""
+    for word in _WORD.findall((place or "").split(",")[0].lower()):
+        if word not in ("greater", "metropolitan", "area", "region", "bad", "sankt", "st"):
+            return _TOWNS.get(word, word)
+    return ""
+
+
 def _same(a: dict, b: dict) -> bool:
-    """The same employer and the same job. With one name inside the other ("Siemens",
-    "Siemens Energy": another company) all title words must agree."""
+    """The same employer and the same words in the title. One word more is another job often
+    enough ("Data Analyst Sales" and "Junior Data Analyst Sales", "Werkstudent Data Science"
+    and "Werkstudent Data Science Marketing"). A title with one word for the work, and an
+    employer whose name holds the other's ("Siemens", "Siemens Energy"), need the same town."""
     ours, theirs = _employer(a.get("company")), _employer(b.get("company"))
     if not ours or not theirs or ours[0] != theirs[0]:
         return False
-    equal = set(ours) == set(theirs)
-    if not equal and not (set(ours) <= set(theirs) or set(theirs) <= set(ours)):
+    if not (set(ours) <= set(theirs) or set(theirs) <= set(ours)):
         return False
     x = ad_texts.title_words(a.get("title") or "", a.get("company") or "", a.get("location") or "")
     y = ad_texts.title_words(b.get("title") or "", b.get("company") or "", b.get("location") or "")
-    if not x or not y:
+    if x != y or {_language(a.get("title")), _language(b.get("title"))} == {"de", "en"}:
         return False
-    alike = len(x & y) / len(x | y)
-    return alike >= (0.75 if equal else 1.0)
+    work = len(x - _FORM_WORDS)
+    if work >= 2 and set(ours) == set(theirs):
+        return True
+    return work >= 1 and _town(a.get("location")) == _town(b.get("location")) != ""
+
+
+def _one_text(row: dict, copies: list[dict]) -> str:
+    """The text the copies of this ad agree on; "" when they do not."""
+    def plain(title) -> str:
+        return " ".join(str(title or "").lower().split())
+
+    if len(copies) > 1:
+        copies = [c for c in copies if plain(c.get("title")) == plain(row.get("title"))] or copies
+    texts = [str(c["description"]) for c in copies]
+    runs = [ad_texts.ad_text({"description": t}).runs for t in texts]
+    for other in runs[1:]:
+        if len(runs[0] & other) < 0.6 * min(len(runs[0]), len(other)):
+            return ""
+    return max(texts, key=len, default="")
 
 
 def _from_indeed(row: dict) -> str:
@@ -86,11 +140,8 @@ def _from_indeed(row: dict) -> str:
             if name and len(other.get("description") or "") >= _LEAST:
                 by_name.setdefault(name[0], []).append(other)
         _state.update(rows=len(rows), by_name=by_name)
-    for first in _employer(row.get("company"))[:1]:
-        for other in _state["by_name"].get(first, ()):
-            if _same(row, other):
-                return other["description"]
-    return ""
+    return _one_text(row, [other for first in _employer(row.get("company"))[:1]
+                           for other in _state["by_name"].get(first, ()) if _same(row, other)])
 
 
 def _from_index(row: dict) -> str:
@@ -112,10 +163,8 @@ def _from_index(row: dict) -> str:
     if status in open_index._REFUSED:
         _state["stopped"] = f"refused ({status})"
     found = data.get("data") if data else None
-    for r in found if isinstance(found, list) else ():
-        if isinstance(r, dict) and len(str(r.get("description") or "")) >= _LEAST and _same(row, r):
-            return str(r["description"])
-    return ""
+    return _one_text(row, [r for r in found if isinstance(r, dict) and len(str(r.get("description") or "")) >= _LEAST
+                           and _same(row, r)] if isinstance(found, list) else [])
 
 
 def fill(row: dict) -> bool:

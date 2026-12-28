@@ -340,10 +340,16 @@ def _robots_full_url(url: str, params) -> str:
         return url
 
 
+_PAGE_STATUS = threading.local()       # .code: what the last page asked in this thread was answered
+
+
 def _guarded_get(url, *args, **kwargs):
+    _PAGE_STATUS.code = None
     if not _robots_exempt(url) and not _robots.allowed(_robots_full_url(url, kwargs.get("params"))):
         return _RobotsBlocked(url)
-    return requests.get(url, *args, **kwargs)
+    r = requests.get(url, *args, **kwargs)
+    _PAGE_STATUS.code = getattr(r, "status_code", None)
+    return r
 
 
 def _guarded_post(url, *args, **kwargs):
@@ -575,8 +581,9 @@ def _boards_done(scraper: str) -> None:
 #
 # A page counts as read once its ad is marked as seen: main.node_persist writes it to
 # seen_jobs beside the ad's id, so an ad that waits for its text or a score is opened again.
-# A page that holds no ad (an expired one: 71 of the first 150 at Absolventa) is asked once
-# more, behind the new ones, and then left alone. A site none of whose new pages gives an ad
+# A page that answers without an ad (an expired one: 71 of the first 150 at Absolventa) is
+# asked once more, behind the new ones, and then left alone. One that was refused, or did not
+# answer, is asked again as if it were new. A site none of whose new pages gives an ad
 # has changed or refuses: nothing is noted, and it counts as silent for the dead-source alarm.
 # JOBHUNTER_PAGE_MEMORY=off opens the first ones of the list in every run, as before.
 PAGES_BEFORE: dict[str, set] = {}      # source -> pages listed now that an earlier run read
@@ -609,14 +616,17 @@ def _pages_to_read(source: str, urls: list[str], cap: int) -> list[str]:
 
 def _read_pages(source: str, urls: list[str], fetch_one, workers: int | None = None) -> list[dict]:
     """The rows of these pages, each remembered with its page, and the pages without one."""
-    empty: list[str] = []
+    empty: list[str] = []                # answered, and no ad on it
+    silent: list[str] = []               # refused, or no answer
 
     def one(url: str) -> list[dict]:
         rows = fetch_one(url)
         for row in rows:
             PAGE_OF_ROW[row["id"]] = _page_id(url)
-        if not rows:
+        if not rows and getattr(_PAGE_STATUS, "code", None) in (200, 404, 410):
             empty.append(url)
+        elif not rows:
+            silent.append(url)
         return rows
 
     out = _parallel_collect(urls, one, source, **({"workers": workers} if workers else {}))
@@ -626,7 +636,7 @@ def _read_pages(source: str, urls: list[str], fetch_one, workers: int | None = N
     if out:
         PAGES_EMPTY.setdefault(source, set()).update(
             _page_id(u) if u in again else _page_id(u, "void") for u in empty)
-    elif len(empty) - len(again) >= _PAGES_BROKEN:
+    elif len(empty) - len(again) + len(silent) >= _PAGES_BROKEN:
         PAGES_BEFORE.pop(source, None)
     return out
 
@@ -2394,6 +2404,8 @@ def scrape_arbeitsagentur() -> list[dict]:
         # Every student, internship and beginner ad, as complete lists (2026-12-28): the
         # searches for them below are parts of these.
         results += ba_lists.read()
+        if ba_lists.REPORT.get("refused"):          # it has said no: nothing more is asked in this run
+            return results
         listed.update((r["url"].rsplit("/", 1)[-1], r) for r in results)
         seen_refs.update(listed)
     for query in () if whole else ARBEITSAGENTUR_NATIONWIDE_QUERIES:
@@ -6368,6 +6380,9 @@ _li_clock = time.monotonic
 # JOBHUNTER_LINKEDIN_WIDE=off: ten ads an answer, the NRW lists, every keyword search.
 _LI_PAGE_URL = "https://www.linkedin.com/jobs/search"
 _LI_FIRST_PAGE = 60
+# So many result pages that cannot be read, and the read goes on with the other address: a
+# changed page must not cost LinkedIn as a whole.
+_LI_PAGE_UNREAD = 2
 _LI_WIDE_DRY = 2
 # The lists get at most this much of a read, so that the texts of what they found and the
 # other searches get the rest; what a list did not reach is read again (_li_again_plan). In
@@ -6939,10 +6954,10 @@ def _li_tech_title(title: str) -> bool:
         return True
 
 
-def _li_ask(s: dict) -> tuple[str, str]:
-    """('ok' | 'refused' | 'error', body) for the next page of one search."""
+def _li_ask(s: dict, first: bool = False) -> tuple[str, str]:
+    """('ok' | 'refused' | 'error', body) for the next page of one search. `first`: the
+    result page itself, with 60 ads."""
     params = {"keywords": s["words"], "location": s["location"], "f_TPR": f"r{s['hours'] * 3600}"}
-    first = not s["offset"] and linkedin_wide_on()       # the result page itself: 60 ads
     if not first:
         params["start"] = s["offset"]
     try:
@@ -7309,6 +7324,7 @@ def scrape_linkedin(with_inbox: bool = True) -> list[dict]:
     # With the lists of 28 December the texts come after them: first the new ads', then
     # those of the wanted ads that wait. Before, the waiting ones came first of all.
     lists_first = wide
+    unread_pages = 0                     # result pages that were no result page, or held no readable card
 
     def room() -> bool:
         return _li_clock() - started <= min(_LI_WIDE_SECONDS, _LI_SECONDS / 2)
@@ -7323,8 +7339,8 @@ def scrape_linkedin(with_inbox: bool = True) -> list[dict]:
             if _li_clock() - started > _LI_SECONDS:
                 halt = "time"
                 break
-        first = wide and not s["offset"]
-        outcome, body = _li_ask(s)
+        first = wide and not s["offset"] and unread_pages < _LI_PAGE_UNREAD
+        outcome, body = _li_ask(s, first)
         counts["requests"] += 1
         part = parts["again" if s.get("again") else "lists" if s["pool"] else "keyword"]
         part["requests"] += 1
@@ -7336,11 +7352,15 @@ def scrape_linkedin(with_inbox: bool = True) -> list[dict]:
         if (outcome == "ok" and not n_cards and len(body.strip()) > _LI_EMPTY_PAGE_CHARS
                 and not (first and _li_found_nothing(body))):
             outcome = "refused"          # a page of something else: a wall, not an empty result
+            unread_pages += first
         elif outcome == "ok" and n_cards and not cards:
+            unread_pages += first
             # Cards, and not one of them readable: LinkedIn's page has changed.
             # That is not the end of a search, and nothing was read.
             outcome = "error"
             counts["unreadable"] += 1
+        if first and unread_pages == _LI_PAGE_UNREAD and outcome != "ok":
+            print("  [LinkedIn] the result page cannot be read: going on with the address that gives 10 ads an answer")
         if outcome == "refused":
             wait = _LI_WAITS[min(streak, len(_LI_WAITS) - 1)]
             refusals += 1
@@ -7576,7 +7596,7 @@ def scrape_linkedin(with_inbox: bool = True) -> list[dict]:
         "pools": {s["key"].split("|", 1)[1]: {"read": s["offset"], "hours": s["hours"], "status": s["status"],
                                               **({"total": s["total"]} if s.get("total") is not None else {})}
                   for s in plan if s["pool"]},
-        "texts_elsewhere": counts["texts_elsewhere"],
+        "texts_elsewhere": counts["texts_elsewhere"], "result_page_unread": unread_pages >= _LI_PAGE_UNREAD,
         "switch": "on" if on else "off", "parts": by_part, "lists_given_up_h": given_up,
         "texts": {k: texts[k] for k in ("asked", "refused", "failed", "waited_s")} if on else {},
         "owed": said, "only_here": only_here, "unread_h": unread_h,
@@ -7739,6 +7759,9 @@ def linkedin_lane_warnings(hours: int = 48) -> list[str]:
         # dead-source alarm needs three empty runs to notice.
         out.append(f"LinkedIn: {unreadable} answers held job cards that could not be read. "
                    f"The page layout has probably changed; the LinkedIn lane needs a look.")
+    if LINKEDIN_REPORT.get("result_page_unread"):
+        out.append("LinkedIn: its result page could not be read, so this run went on with 10 ads an answer instead "
+                   "of 60. If this comes back, the page has changed and the reader needs a look.")
     if LINKEDIN_REPORT.get("inbox_unreadable"):
         out.append("LinkedIn: the postings found by the LinkedIn reads between the email runs could not "
                    "be read in this run. They stay kept for three days and follow in the next run.")

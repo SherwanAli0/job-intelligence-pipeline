@@ -4150,15 +4150,28 @@ _RE_DATA_TOOLS = re.compile(
     r"\bpython\b|\bsql\b|machine[\s-]+learning|maschinelle\w*\s+lernen|data\s+science|power\s?bi\b|\btableau\b",
     re.IGNORECASE,
 )
+# For the big boards that are read as whole lists: their keyword searches of before found an
+# ad by any word of its text, so a "Werkstudent (m/w/d)" whose text names Java or a dashboard
+# still goes to the scorer. 26 more ads in the first week of Indeed and the Bundesagentur, 109
+# instead of 83; without any check 313.
+_RE_TECH_TOOLS = re.compile(
+    _RE_DATA_TOOLS.pattern + r"|power\s?(?:platform|automate|apps|query)\b|\bjava(?:script)?\b|\btypescript\b"
+    r"|\breact\b|\bangular\b|\bnode\.?js\b|\bc\+\+|\bc#|(?<![\w.])\.net\b|\bphp\b|\bkotlin\b|\bmatlab\b|\bvba\b"
+    r"|\bdocker\b|\bkubernetes\b|\blinux\b|\bazure\b|\baws\b|\bgit(?:hub|lab)?\b|\bdatenbank\w*|\bdatabases?\b"
+    r"|\bdashboards?\b|\bdatenanaly\w+|\bdata\s+analy\w+|\bcomputer\s+vision\b|\bmachine\s+vision\b|\bllms?\b"
+    r"|\b(?:generative|k[üu]nstliche\w*|artificial)\s+(?:ai|ki|intelligen\w*)\b|\bprogrammier\w*|\bprogramming\b"
+    r"|\binformatik\w*|\bcomputer\s+science\b|\bsoftwareentwickl\w*", re.IGNORECASE)
 # Title words of tech work that the check of the LinkedIn cards does not know.
 _RE_INDEX_TITLE = re.compile(r"\bweb\w*|digital|\bsap\b|\bcrm\b|\berp\b|robot|cyber|\binformati\w*", re.IGNORECASE)
 
 
 def _index_row_is_tech(j: dict) -> bool:
-    if not set(j.get("_seen_on") or [j.get("source")]) <= _whole_lists():
+    sources = set(j.get("_seen_on") or [j.get("source")])
+    if not sources <= _whole_lists():
         return True
+    tools = _RE_DATA_TOOLS if sources <= _OPEN_INDEX_SOURCES else _RE_TECH_TOOLS
     return bool(j.get("_tech") or _title_names_tech(j) or _RE_INDEX_TITLE.search(j.get("title") or "")
-                or _RE_DATA_TOOLS.search(j.get("description") or ""))
+                or tools.search(j.get("description") or ""))
 
 
 # Student-role requirement: Werkstudent-class roles AND internships.
@@ -5359,8 +5372,9 @@ def _fresh_by_date(j: dict) -> bool:
 _NEW_ON_BOARD_CAP = 60
 _NEW_ON_BOARD_WAIT = 600        # ten runs' worth; the three feeds of 14 November held 642 ads
 # The lists of Indeed and the Bundesagentur (2026-12-28, indeed_lists.py, ba_lists.py) are
-# asked for a stretch of time: a week the first time, after that only the newer hours. So the
-# backlog of their first reading cannot
+# asked for a stretch of time: a week the first time, after that only the newer hours. So an
+# ad that is new on them and older than the age rule allows, most of all the backlog of their
+# first reading, cannot
 # wait for a later run, and it has a limit of its own. Measured on that day: 983 ads of the
 # week with tech work were past the age rule, and of the first 200 in the order below 16
 # reached the model, of all 983 25.
@@ -5381,7 +5395,10 @@ def _board_standing(j: dict) -> str:
         if read is None:
             return "first" if key.startswith("board|") and "_board_new" not in j else ""
         hours = (sweep.run_start() - read).total_seconds() / 3600.0
-        return "new" if 0 < hours <= max_filter_age_hours() else ""
+        # Indeed's and the Bundesagentur's lists ask for all the time since their last read,
+        # up to a week, so after a gap of days an ad of those days is new as well.
+        limit = sweep.MAX_HOURS if key.startswith(_TIMED_LISTS) else max_filter_age_hours()
+        return "new" if 0 < hours <= limit else ""
     except Exception:
         return ""
 
@@ -5440,16 +5457,16 @@ def _mark_new_on_read_boards(jobs: list[dict], skip_ids=()) -> tuple[int, int]:
     def timed(j: dict) -> bool:
         return str(j.get("_board") or "").startswith(_TIMED_LISTS)
 
-    once = sorted((j for j in first if timed(j)), key=lambda j: _board_queue(j, True))
+    once = sorted((j for j in new + first if timed(j)), key=lambda j: _board_queue(j, True))
     for n, j in enumerate(once):
         if n < _TIMED_FIRST_CAP:
             j["_new_on_board"] = j["_first_read"] = True
         else:
             j["_new_on_board_past"] = True          # the printed date decides
     if once:
-        first = [j for j in first if not timed(j)]
-        print(f"[Freshness] {min(len(once), _TIMED_FIRST_CAP)} ads of the past week kept from the complete lists of "
-              f"Indeed and the Bundesagentur, read for the first time ({len(once)} were older than the rule allows)")
+        new, first = [j for j in new if not timed(j)], [j for j in first if not timed(j)]
+        print(f"[Freshness] {min(len(once), _TIMED_FIRST_CAP)} older ads kept that are new on the complete lists of "
+              f"Indeed and the Bundesagentur ({len(once)} were older than the rule allows)")
     # Who gets the run's limit first: the ads most likely to be wanted
     # (_board_queue), so a large backlog does not use it up on ads the later
     # checks drop anyway (a new board of 600 ads would otherwise take five days
@@ -6258,7 +6275,7 @@ def node_scrape(state: dict) -> dict:
             _coverage.check(all_jobs, lambda title: _text_rank(title) <= 1 and not _senior_by_title({"title": title})
                             and _is_eligible_form({"title": title, "source": ""}))
             if _coverage.note():
-                run_notes.append(_coverage.note())
+                run_notes.insert(0, _coverage.note())
     except Exception as e:
         print(f"[Coverage] the weekly check could not be made ({type(e).__name__})")
     for n in run_notes:
@@ -7134,6 +7151,8 @@ def node_rank(state: dict) -> dict:
     if len(good) > len(top):
         print(f"[Digest cap] {len(good) - len(top)} jobs scored >= {MIN_SCORE} "
               f"but were cut by the {cap}-job cap")
+        live_warnings.append(f"{len(good) - len(top)} more jobs reached {MIN_SCORE} points than one email holds "
+                             f"({cap}). The ones with the lowest scores were left out.")
     # Digest order (2026-09-07): remote, then the Bonn belt, then the rest of
     # NRW, then hybrid elsewhere; score decides within each group.
     top.sort(key=lambda x: (x.get("_where_rank", 3), -x.get("score", 0)))

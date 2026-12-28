@@ -18,7 +18,11 @@ A list asks for the last day, or for a week when it was last read longer ago (th
 knows only 1, 7, 14 and 28 days). Its rows carry the list's name, as Indeed's do
 (indeed_lists.py). The ad's text is one request more, so it is asked for ads not seen before
 only: first those with tech work in the title, then the other student and internship ads,
-whose text can still name Python or SQL (main._index_row_is_tech drops the rest).
+whose text can still name Python or SQL (main._index_row_is_tech drops the rest). A run asks for
+_TEXTS of them. What is left over is not handed on, and its list does not count as read: the
+next run asks for the week again and goes on with the texts (the first reading: some 1,000).
+
+After a refusal nothing more is asked in the run.
 
 JOBHUNTER_BA_LISTS=off: the keyword searches again.
 """
@@ -40,6 +44,8 @@ _PAGES = 30                  # of 100 ads
 _PAUSE = 0.5
 _SECONDS = 420               # the lists and the texts together
 _TEXTS = 300                 # texts asked in one run
+_REFUSED = (403, 429, 451, 503)
+_NO_ANSWER = 5               # texts in a row without an answer: the rest waits
 _INTERN = re.compile(r"praktik|\bintern|trainee", re.IGNORECASE)
 
 REPORT: dict = {}
@@ -91,11 +97,12 @@ def read(clock=time.monotonic) -> list[dict]:
     """The rows of every list, each ad once, the new ones with their text."""
     REPORT.clear()
     started, found, kept, requests, unread, places = clock(), {}, [], 0, [], 0
+    refused, marks = "", []
     for name, params in LISTS:
         key = f"board|arbeitsagentur|{name}".lower()
         days, read_, done, status = _days(key), 0, False, 200
         for page in range(1, _PAGES + 1):
-            if clock() - started > _SECONDS * 0.6 or status != 200:
+            if refused or clock() - started > _SECONDS * 0.6:
                 break
             try:
                 items, total, status = _page(params, days, page)
@@ -103,6 +110,7 @@ def read(clock=time.monotonic) -> list[dict]:
                 items, total, status = None, None, type(e).__name__
             requests += 1
             if items is None:
+                refused = str(status) if status in _REFUSED else ""
                 break
             read_ += len(items)
             for item in items:
@@ -128,36 +136,43 @@ def read(clock=time.monotonic) -> list[dict]:
                 break
         if not done:
             unread.append(name)
-        if "scrape_arbeitsagentur" not in scrapers._ABANDONED:
-            sweep.record(key, done, days * 24, "end" if done else str(status), read=read_)
+        marks.append((key, done, days * 24, "end" if done else str(status), read_))
 
     new = sorted((k for k in kept if k[3]["id"] not in scrapers.KNOWN_JOB_IDS), key=lambda k: k[0])
-    texts = 0
+    texts, silent, waiting = 0, 0, set()
     for rank, ref, item, row in new:
-        if texts >= _TEXTS or clock() - started > _SECONDS:
-            break
+        if refused or silent >= _NO_ANSWER or texts >= _TEXTS or clock() - started > _SECONDS:
+            waiting.add(ref)
+            continue
         details = scrapers._ba_enrich(ref)
         texts += 1
+        silent = 0 if details else silent + 1
         time.sleep(0.25)
         text = details.get("description", "")
         for field in ("apply_url", "contact", "salary"):
             row[field] = details.get(field, "") or row[field]
         # Without this the work mode could not be told, and such a job read as on site.
         row["description"] = (("[Homeoffice möglich]\n" if item.get("homeofficemoeglich") else "") + text)[:5000]
+    later = {row["_board"] for _rank_, ref, _item, row in kept if ref in waiting}
+    if "scrape_arbeitsagentur" not in scrapers._ABANDONED:
+        for key, done, hours, why, read_ in marks:
+            sweep.record(key, done and key not in later, hours, "texts" if done and key in later else why, read=read_)
     REPORT.update({"lists": len(LISTS), "done": len(LISTS) - len(unread), "ads": len(found), "kept": len(kept),
-                   "new": len(new), "texts": texts, "requests": requests, "other_places": places, "unread": unread,
-                   "seconds": round(clock() - started)})
+                   "new": len(new), "texts": texts, "waiting": len(waiting), "requests": requests,
+                   "other_places": places, "unread": unread, "refused": refused, "seconds": round(clock() - started)})
     print(f"  [Arbeitsagentur] {REPORT['done']} of {len(LISTS)} lists read to the end: {len(found)} ads, {len(kept)} kept "
           f"({places} on site elsewhere left out), {len(new)} not seen before, {texts} texts, {requests} searches in "
-          f"{REPORT['seconds']}s" + (f"; not read: {', '.join(unread)}" if unread else ""))
-    return [row for *_ignored, row in kept]
+          f"{REPORT['seconds']}s" + (f"; {len(waiting)} wait for their text in the next run" if waiting else "")
+          + (f"; not read: {', '.join(unread)}" if unread else "") + (f"; refused ({refused})" if refused else ""))
+    return [row for _rank_, ref, _item, row in kept if ref not in waiting]
 
 
 def warnings() -> list[str]:
     if not REPORT or not REPORT["unread"]:
         return []
     return [f"Arbeitsagentur: {len(REPORT['unread'])} of {REPORT['lists']} lists could not be read to the end "
-            f"({', '.join(REPORT['unread'][:6])}); the next run asks for these days again."]
+            f"({', '.join(REPORT['unread'][:6])}{'; it refused' if REPORT['refused'] else ''}); the next run asks for "
+            f"these days again."]
 
 
 def note() -> str:

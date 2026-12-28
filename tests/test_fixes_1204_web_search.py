@@ -798,10 +798,10 @@ class TestReporting:
         assert not [n for n in out["run_notes"] if n.startswith("Web search:")]
         assert out["web_search"] == {}
 
-    def test_the_email_shows_five_notes(self):
+    def test_the_email_shows_eight_notes(self):
         import notifier
-        html = notifier._build_html([], notes=[f"note {i}" for i in range(6)])
-        assert "note 4" in html and "note 5" not in html
+        html = notifier._build_html([], notes=[f"note {i}" for i in range(9)])
+        assert "note 7" in html and "note 8" not in html
 
     def _persist(self, monkeypatch, tmp_path, **state_kw):
         import metrics
