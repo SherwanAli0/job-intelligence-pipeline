@@ -32,6 +32,15 @@ def _no_robots_requests(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _pages_forgotten():
+    """Which ad pages were read holds for one run (cleared by scrape_all), and
+    main.node_persist writes it to the seen list: every test starts without."""
+    import scrapers
+    for marks in (scrapers.PAGES_BEFORE, scrapers.PAGES_EMPTY, scrapers.PAGE_OF_ROW):
+        marks.clear()
+
+
+@pytest.fixture(autouse=True)
 def _job_boards_as_keyword_searches(monkeypatch):
     """The tests written before 28 December 2026 describe the reading of LinkedIn and
     Indeed that these switches bring back. tests/test_fixes_1228_coverage.py switches the
