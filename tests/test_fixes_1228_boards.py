@@ -237,6 +237,39 @@ class TestESO:
         assert there["Engineering & Technology Internship"] and not there["Site Characterization Student"]
 
 
+class TestWhoPassesFirstOnNewBoards:
+    """What stands on a new board passes the age rule within a limit of 60 a run. On 28 December the
+    52 new boards held 2,639 ads; in the order of the boards 30 student and junior jobs would have
+    fallen behind the waiting list and been dropped as old."""
+    ADS = [("Senior Data Engineer", "Berlin, Germany"), ("Software Engineer Intern", "New York, NY"),
+           ("Data Engineer", "Berlin, Germany"), ("Account Executive", "Berlin, Germany"),
+           ("Marketing Intern", "Berlin, Germany"), ("Junior Data Analyst", "Berlin, Germany"),
+           ("Working Student Data Science", "Munich, Germany")]
+    ORDER = ["Working Student Data Science", "Junior Data Analyst", "Marketing Intern", "Data Engineer",
+             "Account Executive", "Software Engineer Intern", "Senior Data Engineer"]
+
+    def _passed(self, monkeypatch, limit):
+        monkeypatch.setattr(main, "_NEW_ON_BOARD_CAP", limit)
+        monkeypatch.setattr(main, "_board_standing", lambda j: "first")
+        jobs = [scrapers.job(title=t, company="Example", location=p, url=f"https://jobs.example.org/{n}",
+                             source="Ashby", description="An ad.", posted_at="2026-10-01")
+                for n, (t, p) in enumerate(self.ADS)]
+        assert main._mark_new_on_read_boards(jobs) == (limit, len(jobs) - limit)
+        return {j["title"] for j in jobs if j.get("_new_on_board")}
+
+    @pytest.mark.parametrize("limit", [1, 2, 3, 4, 5])
+    def test_student_and_junior_jobs_go_first(self, monkeypatch, limit):
+        assert self._passed(monkeypatch, limit) == set(self.ORDER[:limit])
+
+    def test_the_switch_restores_tech_titles_first(self, monkeypatch):
+        monkeypatch.setenv("JOBHUNTER_NEW_BOARD_ORDER", "old")
+        assert self._passed(monkeypatch, 2) == {"Senior Data Engineer", "Software Engineer Intern"}
+
+    def test_an_odd_row_never_stops_the_run(self):
+        assert main._board_queue({"title": None, "location": None}) == (False, 4)
+        assert main._board_queue({"title": 5, "location": ["x"]}) == (False, 4)
+
+
 class TestTheNewBoards:
     LISTS = ("GREENHOUSE_SLUGS", "LEVER_SLUGS", "PERSONIO_SLUGS", "SMARTRECRUITERS_SLUGS", "ASHBY_SLUGS", "RECRUITEE_SLUGS")
 

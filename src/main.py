@@ -5357,6 +5357,27 @@ def _title_names_tech(j: dict) -> bool:
         return False
 
 
+# Who gets the run's limit first (2026-12-28). It went to every title that names tech work,
+# in the order the boards were read. With 52 boards added on one day (2,639 ads) 35 of the 93
+# fitting ones stood behind the waiting list and would have been dropped as old, 30 of them
+# student or junior jobs, and 22 would have come through in the first run. Now the ads a later
+# filter drops whatever they say (a place abroad, a senior title) go last, and student and
+# junior jobs go first: 44 fitting ones in the first run, 76 after three, no student or junior
+# job lost. JOBHUNTER_NEW_BOARD_ORDER=old: tech titles first, as before.
+_QUEUE_RANK = {0: 0, 1: 1, 3: 2, 2: 3, 4: 4}      # _text_rank, with student jobs before other tech work
+
+
+def _board_queue(j: dict) -> tuple:
+    if os.environ.get("JOBHUNTER_NEW_BOARD_ORDER", "on").strip().lower() == "old":
+        return (not _title_names_tech(j),)
+    try:
+        from filters import is_foreign_location
+        last = is_foreign_location(j.get("location") or "") or _senior_by_title(j)
+        return (last, _QUEUE_RANK[_text_rank(j.get("title") or "")])
+    except Exception:
+        return (False, 4)
+
+
 def _mark_new_on_read_boards(jobs: list[dict], skip_ids=()) -> tuple[int, int]:
     """Flag the jobs the age rule would drop for their printed date although
     they are new on a board that was read before, or stand on a board that is
@@ -5371,13 +5392,14 @@ def _mark_new_on_read_boards(jobs: list[dict], skip_ids=()) -> tuple[int, int]:
             new.append(j)
         elif standing == "first":
             first.append(j)
-    # Who gets the run's limit first: ads whose title names tech work, so a
-    # large backlog does not use it up on ads the later checks drop anyway
-    # (a new board of 600 ads would otherwise take five days in the order the
-    # board lists them). Among equals an ad that is new on a known board goes
-    # before a new board's backlog, then the order the boards were read in.
+    # Who gets the run's limit first: the ads most likely to be wanted
+    # (_board_queue), so a large backlog does not use it up on ads the later
+    # checks drop anyway (a new board of 600 ads would otherwise take five days
+    # in the order the board lists them). Among equals an ad that is new on a
+    # known board goes before a new board's backlog, then the order the boards
+    # were read in.
     backlog_ids = {id(j) for j in first}
-    late = sorted(new + first, key=lambda j: (not _title_names_tech(j), id(j) in backlog_ids))
+    late = sorted(new + first, key=lambda j: (*_board_queue(j), id(j) in backlog_ids))
     kept, rest = late[:_NEW_ON_BOARD_CAP], late[_NEW_ON_BOARD_CAP:]
     over, past = rest[:_NEW_ON_BOARD_WAIT], rest[_NEW_ON_BOARD_WAIT:]
     for j in kept:

@@ -207,7 +207,7 @@ the repository.
 | [handler.py](src/handler.py) / [storage.py](src/storage.py) | AWS entrypoint, S3 state and the overlap claim guard |
 | [secrets_loader.py](src/secrets_loader.py) / [metrics.py](src/metrics.py) | SSM secrets into the environment; optional CloudWatch metrics |
 | [robots.py](src/robots.py) / [robots_audit.py](src/robots_audit.py) | robots.txt rules every scraper request is checked against, and the audit that lists what they do not allow |
-| [tests/](tests/) | 5,658 offline tests (`pytest --collect-only -q`, 2026-12-28), run on every push to `main` and every pull request |
+| [tests/](tests/) | 5,665 offline tests (`pytest --collect-only -q`, 2026-12-28), run on every push to `main` and every pull request |
 | [data/](data/) | The two state files the rollback workflow commits: a snapshot from July 2026, production state lives in S3 |
 | [examples/](examples/) | Fictional profile file that shows the schema of the private one |
 | [aws/](aws/) | Task, schedule and IAM definitions, and `run-now.ps1` for a manual run |
@@ -2096,11 +2096,19 @@ address (Trade Republic, GetYourGuide, Qonto, MaibornWolff, tonies). Choco is go
 read here, and PwC's two worldwide lists hold no job in Germany. **ESO** in Garching joins the watchlist:
 paid internships in English that stand on no job board.
 
+What stands on a board read for the first time passes the age rule 60 ads a run, 600 wait, and for the rest
+the printed date decides. That limit went to every title that names tech work, in the order of the boards.
+With 52 boards on one day (2,639 ads) 35 of the 93 fitting ads would have been dropped as old, 30 of them student or
+junior jobs. Now ads abroad and senior titles go last and student and junior jobs first
+([main.py](src/main.py), `_board_queue`): 44 fitting ads in the first run instead of 22, 76 after three, and no
+student or junior job lost.
+
 | Setting | Meaning | Default |
 |---|---|---|
 | `JOBHUNTER_WORKDAY_OWN_FACET` | `off`: the usual name of the filter or none | on |
 | `JOBHUNTER_WORKDAY_KNOWN_ADS` | `ask`: the pages of known ads are asked in every run again | skip |
 | `JOBHUNTER_STUDENT_CAPS` | `off`: every cap holds for student jobs too | on |
+| `JOBHUNTER_NEW_BOARD_ORDER` | `old`: on new boards every tech title comes first, as before | on |
 
 Limits: for an employer that lists only single places, a German town that neither place list knows is not
 asked for, and one whose list names no known place in Germany is still searched worldwide; the score without
