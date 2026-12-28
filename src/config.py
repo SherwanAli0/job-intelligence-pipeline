@@ -227,14 +227,11 @@ LOCATION = "Germany"
 # etc.) get score=0 and are excluded by the >=45 cutoff.
 MIN_SCORE = 45
 
-# Per-band caps for email size (no more global MAX_RESULTS truncation that
-# silently hid borderline matches).
-BAND_A_MAX = 20   # high-confidence - always show
-BAND_B_MAX = 20
-BAND_C_MAX = 15
-
-# Legacy alias retained for any code still importing MAX_RESULTS.
-MAX_RESULTS = BAND_A_MAX + BAND_B_MAX + BAND_C_MAX
+# The most jobs one email holds. A job past it is marked as seen like the others and never
+# comes back, so the number is there to stop a broken scorer and not to shorten a good day:
+# 55 until 28 December 2026 (the largest email of the weeks before had 19), 150 since the big
+# boards are read as whole lists. When it cuts after all, the email says so.
+MAX_RESULTS = 150
 
 # -- Boards removed on 2026-12-02 -----------------------------------------------
 # Each answered HTTP 404 on its own public endpoint every time it was asked on
@@ -342,7 +339,8 @@ GREENHOUSE_SLUGS = [
     "discord",         # 77 jobs
     "gusto",           # 74 jobs
     "monzo",           # 68 jobs, UK neobank
-    "getyourguide",    # 65 jobs, Berlin
+    # getyourguide moved to Ashby, traderepublic to the name below (2026-12-28)
+    "traderepublicbank", # 36 - Trade Republic, Berlin; "traderepublic" above is empty since
     "mercury",         # 56 jobs, fintech
     "carta",           # 56 jobs
     "cabify",          # 56 jobs
@@ -363,7 +361,6 @@ GREENHOUSE_SLUGS = [
     "bitwarden",       # 8 jobs
     "buynomics",       # 8 jobs, Cologne pricing AI
     "watershed",       # 8 jobs, climate tech
-    "trivago",         # 7 jobs, Düsseldorf
     "inflectionai",    # 6 jobs
     "public",          # 5 jobs
     "warp",            # 5 jobs, AI terminal
@@ -402,6 +399,14 @@ GREENHOUSE_SLUGS = [
     "grover",          # Grover - 5 jobs, Berlin tech rental
     "airup",           # Air up - 5 jobs, Munich D2C
     "spryker",         # Spryker - 2 jobs, Berlin commerce
+    # -- Boards that bring student, intern or junior ads in tech (2026-12-28, each read live; the number is its jobs) --
+    "bitmovin",        # 10 - Berlin/Vienna video tech, AI and software internships in English
+    "agilerobotsse",   # 73 - Munich robotics
+    "atosssoftwarese", # 44 - Munich/Hamburg, working students in software
+    "constructortech", # 27 - Bremen, software and QA internships in English
+    "mailmediaportal-eng", # 12 - GMX, WEB.DE and mail.com, Karlsruhe (its English board)
+    "teampicnic",      # 334 - Picnic, Düsseldorf (its SmartRecruiters board, listed below, holds almost none)
+    "thequalitygroupgmbh2", # 86 - Hamburg, analytics internships
 ]
 
 # -- Companies with Lever JSON API (free, no scraping needed) ------------------
@@ -424,6 +429,11 @@ LEVER_SLUGS = [
     "veo",             # Veo - 23 jobs
     "vestiairecollective", # Vestiaire Collective - 12 jobs
     "factor",          # Factor - 11 jobs, meal kits
+    # -- Boards that bring student, intern or junior ads in tech (2026-12-28, each read live; the number is its jobs) --
+    "netlight",        # 42 - Köln, Berlin, Hamburg, IT consultancy, works in English
+    "quantco-",        # 15 - QuantCo, Köln/Berlin/München; the hyphen belongs to the name
+    "sonarsource",     # 110 - Bochum office, English
+    "impossiblecloud", # 11 - Hamburg
 ]
 
 # -- Companies with Personio public XML feeds ----------------------------------
@@ -459,7 +469,7 @@ PERSONIO_SLUGS = [
     "foodforecast",        # 2, Köln - AI food-waste startup
     "effzeh",              # 14, 1. FC Köln - Werkstudent Digitale Projekte, analysis internships
     "trusteq-gmbh",        # 21, Köln office - AI Developer Intern, AI Strategy Intern (some ask C1)
-    "maibornwolff",        # 47, Bonn office - software/AI consultancy
+    # maibornwolff moved to Recruitee (2026-12-28; its Personio board is empty)
     "1komma5grad",     # 352 positions, solar/energy AI
     "westwing",        # 61, e-commerce
     "vivid",           # 19, Berlin fintech
@@ -514,12 +524,32 @@ PERSONIO_SLUGS = [
     "vara",            # Vara - 1, Berlin medical AI
     "kipu-quantum",    # Kipu Quantum - 1, Berlin quantum
     # -- E-commerce sweep batch (verified live) --
-    "tonies",          # Tonies - 13, audio for kids
+    # tonies moved to Ashby (its Personio board answers 404, 2026-12-28)
     "everphone",       # Everphone - 9, Berlin device rental
     "connox",          # Connox - 4, Hannover home design
     "trbo",            # trbo - 1, Munich e-com personalization
     # -- Germany-wide English sweep 2026-09-07 (verified live) --
     "knime",           # KNIME - 10, Berlin/Konstanz data-science platform, English ads
+    # -- Boards that bring student, intern or junior ads in tech (2026-12-28, each read live; the number is its jobs) --
+    "scalefree",       # 11 - Köln/Hannover, data and AI engineering
+    "accurids-gmbh",   # 3 - Köln, knowledge graphs, English
+    "vmc-gmbh",        # 7 - valantic, Köln
+    "inwerk-gmbh",     # 4 - Meerbusch, Werkstudent KI
+    "accure",          # 4 - Aachen, battery analytics, English
+    "synapticon",      # 18 - Schönaich, AI/ML and computer-vision internships
+    "revel8",          # 24 - München, applied-AI internships
+    "audi-formula-racing", # 16 - Neuburg, data internships
+    "tngtech",         # 16 - TNG, München/Karlsruhe, robotics and AI internships
+    "cloover",         # 34 - Berlin, AI engineering and automation
+    "1nce",            # 14 - Köln, network for connected devices, works in English
+    "mpcm",            # 9 - Münchmeyer Petersen, Hamburg, AI products
+    "shipzero",        # 2 - Hamburg, working student data engineering
+    "sungrow-emea",    # 164 - München, IT and data internships in English
+    "sewts",           # 15 - München, robotics and AI
+    "planqc-gmbh",     # 23 - Garching, quantum software
+    "dotbase",         # 3 - Berlin, working students in software
+    "apexai",          # 4 - München, early-career software
+    "acto",            # 2 - Berlin/remote, AI engineering
 ]
 
 # -- Workday CXS tenants (modern JSON API) -------------------------------------
@@ -568,8 +598,8 @@ WORKDAY_CXS_TENANTS = [
     ("freseniusmedicalcare", "wd3", "fme"),                         # 149 - Bad Homburg
     ("thermofisher",         "wd5", "ThermoFisherCareers"),         # 112
     ("sartorius",            "wd3", "SartoriusCareers"),            # 101 - Goettingen
-    ("pwc",                  "wd3", "Global_Experienced_Careers"),  # 60
-    ("pwc",                  "wd3", "Global_Campus_Careers"),       # 6 - student and graduate roles
+    # pwc removed 2026-12-28: none of the 394 and 242 places of its two lists is in Germany
+    # (PwC Germany has a site of its own; its ads come through the open index).
     ("danaher",              "wd1", "DanaherJobs"),                 # 56
     ("cisco",                "wd5", "Cisco_Careers"),               # 38
     ("analogdevices",        "wd1", "External"),                    # 27 - Munich
@@ -586,6 +616,14 @@ WORKDAY_CXS_TENANTS = [
     ("msd",                  "wd5", "SearchJobs"),                  # 7
     ("hp",                   "wd5", "ExternalCareerSite"),          # 7 - Boeblingen
     ("mastercard",           "wd1", "CorporateCareers"),            # 5
+    # Added 2026-12-28 for their student and intern ads in tech. With each employer asked for
+    # Germany alone, the whole pass sends fewer requests than before.
+    ("gea",                  "wd3", "GEACareers"),                  # Düsseldorf - working students in English
+    ("cognex",               "wd1", "External_Career_Site"),        # Aachen - computer vision
+    ("zeissgroup",           "wd3", "External"),                    # Karlsruhe/Oberkochen - AI internships in English
+    ("trumpf",               "wd3", "TRUMPF_Students"),             # Ditzingen - its student board
+    ("miele",                "wd3", "miele-jobs"),                  # Gütersloh
+    ("embl",                 "wd103", "EMBL"),                      # Heidelberg - research, English
 ]
 
 # -- Companies on SmartRecruiters (enterprise ATS) -----------------------------
@@ -627,6 +665,10 @@ SMARTRECRUITERS_SLUGS = [
     "picnic",          # Picnic - 2 jobs, online grocery
     # -- Germany-wide English sweep 2026-09-07 (verified live, country=de) --
     "Vattenfall",      # Vattenfall - 72 DE jobs; Working Student Data Engineer Berlin, Werkstudent IT Hamburg
+    # -- Boards that bring student, intern or junior ads in tech (2026-12-28, each read live; the number is its jobs) --
+    "Statkraft1",      # 18 - Düsseldorf, quantitative internships in English
+    "MiltenyiBiotec1", # 41 - Bergisch Gladbach/Köln (the 1 belongs to the name)
+    "firevanderrwthaachen", # 56 - FIR at RWTH Aachen, student assistants
 ]
 
 # -- Major German companies - direct career page scraping ----------------------
@@ -725,10 +767,29 @@ ASHBY_SLUGS = [
     "forto",           # Forto - 17 jobs, Berlin logistics
     "babbel",          # Babbel - 4 jobs, Berlin edtech
     "flink",           # Flink - 3 jobs, Berlin grocery
-    "choco",           # Choco - 2 jobs, Berlin food supply
+    # choco removed 2026-12-28: 404 (moved to HiBob, which this pipeline does not read)
     "sellerx",         # SellerX - 1 job, Berlin aggregator
     # -- Germany-wide English sweep 2026-09-07 (verified live) --
     "bettermile",      # Bettermile - 6 jobs, Berlin; Working Student User Operations & Insights
+    # -- Boards that bring student, intern or junior ads in tech (2026-12-28, each read live; the number is its jobs) --
+    "amber",           # 24 - Köln/Aachen, enterprise AI search
+    "tonies",          # 21 - Düsseldorf; its Personio board is gone
+    "quantumdiamonds", # 21 - München, many internships in English
+    "sanovio",         # 7 - München, AI and software internships
+    "comena",          # 8 - München, AI agents
+    "sereact",         # 50 - Stuttgart, robotics AI
+    "neura-robotics-gmbh", # 452 - Metzingen, robotics
+    "thorit",          # 13 - Böblingen, working student AI
+    "uplane",          # 10 - Berlin, AI marketing, internships in English
+    "reonic",          # 31 - Berlin, AI and data internships
+    "limetax",         # 18 - Berlin, AI engineering internships
+    "lyceum",          # 22 - Berlin, GPU cloud
+    "qontext",         # 6 - Berlin, AI context
+    "taktile",         # 46 - Berlin, decision automation
+    "snowflake",       # 397 - Berlin engineering office, internships 2027
+    "plancraft",       # 8 - Hamburg, hybrid
+    "getyourguide",    # 76 - Berlin; its Greenhouse board is gone
+    "qonto",           # 47 - its Lever board above is empty since
 ]
 
 # -- Recruitee ATS slugs (https://{slug}.recruitee.com/api/offers) -------------
@@ -754,4 +815,12 @@ RECRUITEE_SLUGS = [
     "everdrop",      # Everdrop - 11 jobs, Munich D2C
     "rebuy",         # Rebuy - 7 jobs, Berlin recommerce
     "lillydoo",      # Lillydoo - 3 jobs
+    # -- Boards that bring student, intern or junior ads in tech (2026-12-28, each read live; the number is its jobs) --
+    "cbsconsulting",   # 206 - Heidelberg/Dortmund/Köln, SAP and AI, 23 student ads
+    "freihoffgruppe1", # 29 - Langenfeld
+    "wmdservicegmbh",  # 90 - Dortmund
+    "tytantechnologiesgmbh", # 48 - München, data engineering, English
+    "quantumsystemsgmbh", # 216 - Gilching, drones, 18 student ads
+    "forwardearth",    # 3 - Berlin, climate software, internships in English
+    "maibornwolffgmbh", # 6 - Bonn office, software/AI consultancy
 ]

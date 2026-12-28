@@ -128,12 +128,17 @@ _SOURCE_PRIORITY: dict[str, int] = {
     "MaxPlanck":        66,
     "Arbeitsagentur":   60,
     "GetInIT":          58,
+    # The open index holds the employer's own text, often copied from a board that
+    # stands above (2026-12-27); the student board gives a summary only.
+    "FreeHire":         57,
     "Absolventa":       56,
     "HiringCafe":       42,
     "Arbeitnow":        55,
     "Remotive":         50,
     # Tier 3 - HN, search
     "HN-Hiring":        40,
+    "WorkingStudentJobs": 30,
+    "EntryJobsDACH":    29,             # a link to the employer's page, no text (2026-12-28)
     "Adzuna":           38,
     "BraveSearch":      20,
     "DuckDuckGoSearch": 18,
@@ -1015,6 +1020,12 @@ def _dedup_cross_source(jobs: list[dict]) -> list[dict]:
 
 def _better_copy(j: dict, prior: dict, identity: bool = True) -> bool:
     """Should copy j be kept instead of prior? Decided before any score."""
+    if bool(j.get("_known_ad")) != bool(prior.get("_known_ad")):
+        # A Workday ad judged in an earlier run comes back without its text
+        # (2026-12-28, scrapers._wd_known_skipped) and is dropped by its id. A
+        # copy from another source never goes with it: it is judged by its own
+        # text, or stopped by the emailed memory, which knows the merged copy.
+        return not j.get("_known_ad")
     if _title_only(j) != _title_only(prior):
         # One copy is known by title only (its site refuses the page, or its
         # page is not the ad), the other can be read and scored: the readable
@@ -2365,6 +2376,18 @@ def _fill_missing_bodies(jobs: list[dict]) -> list[str]:
     return _fill_missing_bodies_inner(jobs)
 
 
+def _texts_elsewhere(rows: list[dict]) -> None:
+    """The texts of other copies of these ads (2026-12-28, text_lookup.py): what it finds
+    needs no page, and LinkedIn answers few."""
+    try:
+        import text_lookup
+        found = sum(1 for j in rows if _without_ad_text(j) and text_lookup.fill(j))
+        if found:
+            print(f"[Body fetch] {found} texts from another copy of the ad")
+    except Exception as e:
+        print(f"[Body fetch] other copies could not be looked for ({type(e).__name__})")
+
+
 def _fill_missing_bodies_inner(jobs: list[dict]) -> list[str]:
     """Fetch the full ad for candidates whose body is too short for the
     language test to judge. Under the English-only rule a stub body is a
@@ -2414,6 +2437,7 @@ def _fill_missing_bodies_inner(jobs: list[dict]) -> list[str]:
         print("[Body fetch] nothing to fetch \u2014 every candidate already has a body")
         return []
     before = {id(j): (j.get("description") or "") for j in need + form}
+    _texts_elsewhere([j for j in need + form if "linkedin.com" in (j.get("url") or "")])
 
     def without_text(rows):
         """The rows no text has come for; the others are marked as having theirs."""
@@ -2435,6 +2459,10 @@ def _fill_missing_bodies_inner(jobs: list[dict]) -> list[str]:
     if form:
         _ask_form_pages(form, min(_FORM_PAGES_MAX, cap - len(need)), need, unresolved)
         unresolved += without_text(form)
+    if unresolved:
+        # What no page gave: another copy of the ad (2026-12-28, text_lookup.py).
+        _texts_elsewhere(unresolved)
+        unresolved = without_text(unresolved)
     got = len(need) + len(form) - len(unresolved)
     unresolved += over
     for j in unresolved:
@@ -3006,7 +3034,8 @@ _SCORE_RETRY_MAX = 3             # total attempts, including the first
 _SCORE_RETRY_TEXT_CHARS = 8000
 _SCORE_RETRY_ROWS_MAX = 300      # a run judges up to about 140 new jobs
 _RETRY_ROW_FIELDS = ("id", "title", "company", "location", "url", "apply_url", "source", "description",
-                     "posted_at", "salary", "contact", "_seen_on", "_merged_ids", "_also", "_merged_from")
+                     "posted_at", "salary", "contact", "_seen_on", "_merged_ids", "_also", "_merged_from",
+                     "_tech", "_origin")               # the open index's marks (2026-12-28)
 
 
 def _score_retry_rows_on() -> bool:
@@ -4076,7 +4105,7 @@ _TECH_TERMS_LOWER = re.compile(
     # data platform / BI
     r"|pipeline|airflow|dbt\b|spark|databricks|snowflake|tableau|power ?bi|looker"
     r"|dashboard|business intelligence|reporting|datenbank|database|data ?warehouse"
-    r"|power platform|microsoft 365|sharepoint|salesforce|erp\b|platform|plattform|\bsystem"
+    r"|power platform|microsoft 365|sharepoint|salesforce|erp\b|platform|plattform|\bsystem(?!gastro)"
     # LLM / GenAI
     r"|llm|large language|genai|generative|prompt|rag\b|chatbot|conversational"
     r"|hugging ?face|pytorch|tensorflow|scikit|xgboost|pandas|numpy|jupyter",
@@ -4091,6 +4120,58 @@ def _is_tech_relevant(j: dict) -> bool:
     if _TECH_TOKENS_CASED.search(raw):
         return True
     return bool(_TECH_TERMS_LOWER.search(raw.lower()))
+
+
+# -- The open index lists every internship in Germany (2026-12-27) ---------------------
+# A student or internship ad has no check for tech work in its title here: the boards
+# read until now bring few others, and the scorer judges those. The open index
+# (open_index.py) brings care, restaurant and sales internships from all of Germany:
+# 506 of the 896 ads of its week to 27 December that passed every filter. So a row that
+# only it or the student board holds must name tech work in its title, be marked as a
+# tech job there, or name one of these tools or methods in its text.
+_OPEN_INDEX_SOURCES = frozenset({"FreeHire", "WorkingStudentJobs", "EntryJobsDACH"})
+
+
+def _whole_lists() -> frozenset:
+    """The sources that hand over whole lists of student and beginner ads, whatever the
+    work: the ones above, and since they are read that way Indeed, the Bundesagentur and Adzuna."""
+    try:
+        import ba_lists
+        import indeed_lists
+        import scrapers as _scrapers
+        return (_OPEN_INDEX_SOURCES | ({"indeed"} if indeed_lists.switched_on() else set())
+                | ({"Arbeitsagentur"} if ba_lists.switched_on() else set())
+                | ({"Adzuna"} if _scrapers.adzuna_lists_on() else set()))
+    except Exception:
+        return _OPEN_INDEX_SOURCES
+
+
+_RE_DATA_TOOLS = re.compile(
+    r"\bpython\b|\bsql\b|machine[\s-]+learning|maschinelle\w*\s+lernen|data\s+science|power\s?bi\b|\btableau\b",
+    re.IGNORECASE,
+)
+# For the big boards that are read as whole lists: their keyword searches of before found an
+# ad by any word of its text, so a "Werkstudent (m/w/d)" whose text names Java or a dashboard
+# still goes to the scorer. 26 more ads in the first week of Indeed and the Bundesagentur, 109
+# instead of 83; without any check 313.
+_RE_TECH_TOOLS = re.compile(
+    _RE_DATA_TOOLS.pattern + r"|power\s?(?:platform|automate|apps|query)\b|\bjava(?:script)?\b|\btypescript\b"
+    r"|\breact\b|\bangular\b|\bnode\.?js\b|\bc\+\+|\bc#|(?<![\w.])\.net\b|\bphp\b|\bkotlin\b|\bmatlab\b|\bvba\b"
+    r"|\bdocker\b|\bkubernetes\b|\blinux\b|\bazure\b|\baws\b|\bgit(?:hub|lab)?\b|\bdatenbank\w*|\bdatabases?\b"
+    r"|\bdashboards?\b|\bdatenanaly\w+|\bdata\s+analy\w+|\bcomputer\s+vision\b|\bmachine\s+vision\b|\bllms?\b"
+    r"|\b(?:generative|k[üu]nstliche\w*|artificial)\s+(?:ai|ki|intelligen\w*)\b|\bprogrammier\w*|\bprogramming\b"
+    r"|\binformatik\w*|\bcomputer\s+science\b|\bsoftwareentwickl\w*", re.IGNORECASE)
+# Title words of tech work that the check of the LinkedIn cards does not know.
+_RE_INDEX_TITLE = re.compile(r"\bweb\w*|digital|\bsap\b|\bcrm\b|\berp\b|robot|cyber|\binformati\w*", re.IGNORECASE)
+
+
+def _index_row_is_tech(j: dict) -> bool:
+    sources = set(j.get("_seen_on") or [j.get("source")])
+    if not sources <= _whole_lists():
+        return True
+    tools = _RE_DATA_TOOLS if sources <= _OPEN_INDEX_SOURCES else _RE_TECH_TOOLS
+    return bool(j.get("_tech") or _title_names_tech(j) or _RE_INDEX_TITLE.search(j.get("title") or "")
+                or tools.search(j.get("description") or ""))
 
 
 # Student-role requirement: Werkstudent-class roles AND internships.
@@ -4521,6 +4602,57 @@ def _page_not_ad(j: dict) -> bool:
     return bool(j.get("_page_not_ad")) and _page_check_on()
 
 
+# What the web search must have said for a row to be worth a look by hand (2026-12-28).
+# No ad text was read of these rows, and of the 34 entries listed from 18 to 27 December
+# 14 were news, lists of jobs, a program's page or jobs abroad. The title must name a job,
+# and the title, the place, the snippet or the address must show that it is in Germany or
+# remote without a country.
+# JOBHUNTER_HAND_CHECK=off lists them all.
+_RE_HAND_JOB = re.compile(
+    r"werkstud|student|praktik|\bintern(?:ship)?s?\b|trainee|junior|hilfskraft|\bhiwi\b|aushilfe|mitarbeit|engineer"
+    r"|analyst|scientist|developer|entwickl|programmier|informatiker|administrator|consultant|berater|manager"
+    r"|spe[cz]ialist|researcher|referent|controller|architect|architekt|koordinator|coordinator|support",
+    re.IGNORECASE)
+_RE_HAND_ARTICLE = re.compile(
+    r"^\W*github\b|\?|\b(?:what|why|how|warum|wieso|lohnt)\b|(?<![.\w])jobs\s+(?:worldwide|weltweit|[—–]\s)",
+    re.IGNORECASE)
+_RE_HAND_GERMANY = re.compile(
+    r"german|deutsch|\bgmbh\b|\bmbh\b|\be\.\s?v\.|werkstud|praktik|hilfskraft|studentische|mitarbeit|\ball genders?\b",
+    re.IGNORECASE)
+_RE_HAND_ABROAD = re.compile(r"\b[Uu]nited [Ss]tates\b|\bu\.?s\.?a\b|\bnyc\b|,\s?(?:CA|NY|TX|WA|MA|IL|FL|NJ|VA|GA|NC|CO|AZ)\b")
+
+
+def _not_worth_a_look(j: dict) -> str:
+    """Why a web-search row without its ad text is not listed by hand; "" when it is."""
+    if os.environ.get("JOBHUNTER_HAND_CHECK", "on").strip().lower() == "off":
+        return ""
+    import urllib.parse
+    from filters import FOREIGN_CITIES, FOREIGN_COUNTRIES, is_german_location
+    title = str(j.get("title") or "")
+    marked = bool(_RE_GENDER_MARKER.search(title))       # "(m/w/d)": an ad, whatever else the title says
+    if not marked and (_RE_HAND_ARTICLE.search(title) or not _RE_HAND_JOB.search(title)):
+        return "its title names no job"
+    _, towns = _place_lists()
+
+    def names_a_town(text: str) -> bool:
+        folded = f" {' '.join(re.findall(r'[a-z]+', _fold_place(text)))} "
+        return any(f" {t} " in folded for t in towns if len(t) > 3)
+
+    words = f" {' '.join(re.findall(r'[a-z]+', _fold_place(title)))} "
+    german_town = names_a_town(title) or is_german_location(str(j.get("location") or ""))
+    abroad = (_RE_HAND_ABROAD.search(title)
+              or any(f" {_fold_place(c)} " in words for c in tuple(FOREIGN_COUNTRIES) + tuple(FOREIGN_CITIES) if len(c) > 3))
+    if abroad and not german_town and not re.search(r"german|deutschland", title, re.IGNORECASE):
+        return "its title names a place outside Germany"
+    host = (urllib.parse.urlsplit(str(j.get("url") or "")).hostname or "").lower()
+    said = f"{title} {j.get('description') or ''}"
+    if (german_town or marked or host.endswith(".de") or _RE_HAND_GERMANY.search(said) or names_a_town(said)
+            # remote work without a country may be open to Germany
+            or (re.search(r"\bremote\b", said, re.IGNORECASE) and not _RE_HAND_ABROAD.search(said))):
+        return ""
+    return "nothing says that it is in Germany"
+
+
 def _web_rows_by_hand(jobs: list[dict], by_hand: list[dict]) -> tuple[list[dict], list[dict]]:
     """Move the web-search rows with too little text to judge from `jobs` to
     the end of `by_hand`, and since 2026-12-11 every web-search or Brave row
@@ -4544,7 +4676,16 @@ def _web_rows_by_hand(jobs: list[dict], by_hand: list[dict]) -> tuple[list[dict]
         for j in short[:5]:
             print(f"  - {j.get('title', '')[:90]} ({len((j.get('description') or '').strip())} characters)")
     moved = {id(j) for j in not_ad + short}
-    return [j for j in jobs if id(j) not in moved], list(by_hand) + [j for j in jobs if id(j) in moved]
+    listed = []
+    for j in not_ad + short:
+        why = _not_worth_a_look(j)
+        if why:
+            print(f"  - not listed, {why}: {j.get('title', '')[:90]}")
+            _RUN_AUDIT.append(_audit_row(j, "filter", filter="By-hand check", why=why))
+        else:
+            listed.append(id(j))
+    return ([j for j in jobs if id(j) not in moved],
+            list(by_hand) + [j for j in jobs if id(j) in listed])
 
 
 def _job_form(j: dict) -> str:
@@ -4585,6 +4726,21 @@ _RE_DEGREE_LIST_IN_TITLE = re.compile(
 )
 
 
+# School pupils' placements, the practical year of a vocational secondary school (FOS),
+# placements before a degree, and apprenticeships whose title adds "Praktikum
+# möglich": the word Praktikum let them pass as internships. The open index brings
+# them from all of Germany (2026-12-27: 122 of the 896 ads of its week that passed
+# every filter). A title that also names students stays ("Praktikum für Schüler und
+# Studierende").
+_RE_SCHOOL_PLACEMENT_TITLE = re.compile(
+    r"^\W*(?:berufs)?(?:ausbildung|auszubildende|azubi|umschulung)"
+    r"|\bsch(?:ü|ue)ler\W{0,3}(?:innen|in)?\W?(?:betriebs)?praktik|praktik\w*\W[^|]{0,30}\bsch(?:ü|ue)ler"
+    r"|(?<!hoch)schulprakti|schnupperprakti|vorprakti|\bfos\b|fachoberschul",
+    re.IGNORECASE,
+)
+_RE_STUDENTS_NAMED = re.compile(r"student|studier|werkstud|pflichtprakti", re.IGNORECASE)
+
+
 def _is_eligible_form(j: dict) -> bool:
     """Employment-form gate: every regular form, except thesis, Ausbildung /
     dual study, PhD, professorships and freelance work (and pages that are not
@@ -4603,7 +4759,7 @@ def _is_eligible_form(j: dict) -> bool:
     title = _RE_DEGREE_LIST_IN_TITLE.sub(" ", title)
     if _RE_NOT_A_JOB_TITLE.search(title) and not _RE_STUDENT_WORK_MARKER.search(title):
         return False
-    return True
+    return not (_RE_SCHOOL_PLACEMENT_TITLE.search(title) and not _RE_STUDENTS_NAMED.search(title))
 
 
 def _fulltime_title_ok(j: dict) -> bool:
@@ -5215,6 +5371,15 @@ def _fresh_by_date(j: dict) -> bool:
 # which tells new postings by their id: neither has such a backlog.
 _NEW_ON_BOARD_CAP = 60
 _NEW_ON_BOARD_WAIT = 600        # ten runs' worth; the three feeds of 14 November held 642 ads
+# The lists of Indeed and the Bundesagentur (2026-12-28, indeed_lists.py, ba_lists.py) are
+# asked for a stretch of time: a week the first time, after that only the newer hours. So an
+# ad that is new on them and older than the age rule allows, most of all the backlog of their
+# first reading, cannot
+# wait for a later run, and it has a limit of its own. Measured on that day: 983 ads of the
+# week with tech work were past the age rule, and of the first 200 in the order below 16
+# reached the model, of all 983 25.
+_TIMED_LISTS = ("board|indeed|", "board|arbeitsagentur|")
+_TIMED_FIRST_CAP = 400
 
 
 def _board_standing(j: dict) -> str:
@@ -5230,6 +5395,11 @@ def _board_standing(j: dict) -> str:
         if read is None:
             return "first" if key.startswith("board|") and "_board_new" not in j else ""
         hours = (sweep.run_start() - read).total_seconds() / 3600.0
+        # Indeed's and the Bundesagentur's lists ask for all the time since their last complete
+        # read. So whatever they show that no run has seen is new, also after a gap of days and
+        # while a first reading goes on over several runs.
+        if key.startswith(_TIMED_LISTS):
+            return "new" if hours > 0 else ""
         return "new" if 0 < hours <= max_filter_age_hours() else ""
     except Exception:
         return ""
@@ -5248,6 +5418,30 @@ def _title_names_tech(j: dict) -> bool:
         return False
 
 
+# Who gets the run's limit first (2026-12-28). It went to every title that names tech work,
+# in the order the boards were read. With 52 boards added on one day (2,639 ads) 35 of the 93
+# fitting ones stood behind the waiting list and would have been dropped as old, 30 of them
+# student or junior jobs, and 22 would have come through in the first run. Now the ads a later
+# filter drops whatever they say (a place abroad, a senior title) go last. An ad that is new
+# on a known board and names tech work goes first of all: it is really new. Then comes the
+# backlog of the new boards, student and junior jobs before the others: 44 fitting ones in
+# the first run, 76 after three, no student or junior job lost.
+# JOBHUNTER_NEW_BOARD_ORDER=old: tech titles first, as before.
+_QUEUE_RANK = {0: 0, 1: 1, 3: 2, 2: 3, 4: 4}      # _text_rank, with student jobs before other tech work
+
+
+def _board_queue(j: dict, backlog: bool = False) -> tuple:
+    if os.environ.get("JOBHUNTER_NEW_BOARD_ORDER", "on").strip().lower() == "old":
+        return (not _title_names_tech(j), backlog)
+    try:
+        from filters import is_foreign_location
+        last = is_foreign_location(j.get("location") or "") or _senior_by_title(j)
+        rank = _QUEUE_RANK[_text_rank(j.get("title") or "")]
+    except Exception:
+        last, rank = False, 4
+    return (last, backlog or rank in (2, 4), rank, backlog)      # 2 and 4 name no tech work
+
+
 def _mark_new_on_read_boards(jobs: list[dict], skip_ids=()) -> tuple[int, int]:
     """Flag the jobs the age rule would drop for their printed date although
     they are new on a board that was read before, or stand on a board that is
@@ -5262,13 +5456,27 @@ def _mark_new_on_read_boards(jobs: list[dict], skip_ids=()) -> tuple[int, int]:
             new.append(j)
         elif standing == "first":
             first.append(j)
-    # Who gets the run's limit first: ads whose title names tech work, so a
-    # large backlog does not use it up on ads the later checks drop anyway
-    # (a new board of 600 ads would otherwise take five days in the order the
-    # board lists them). Among equals an ad that is new on a known board goes
-    # before a new board's backlog, then the order the boards were read in.
+    def timed(j: dict) -> bool:
+        return str(j.get("_board") or "").startswith(_TIMED_LISTS)
+
+    once = sorted((j for j in new + first if timed(j)), key=lambda j: _board_queue(j, True))
+    for n, j in enumerate(once):
+        if n < _TIMED_FIRST_CAP:
+            j["_new_on_board"] = j["_first_read"] = True
+        else:
+            j["_new_on_board_past"] = True          # the printed date decides
+    if once:
+        new, first = [j for j in new if not timed(j)], [j for j in first if not timed(j)]
+        print(f"[Freshness] {min(len(once), _TIMED_FIRST_CAP)} older ads kept that are new on the complete lists of "
+              f"Indeed and the Bundesagentur ({len(once)} were older than the rule allows)")
+    # Who gets the run's limit first: the ads most likely to be wanted
+    # (_board_queue), so a large backlog does not use it up on ads the later
+    # checks drop anyway (a new board of 600 ads would otherwise take five days
+    # in the order the board lists them). An ad that is new on a known board
+    # goes before a new board's backlog; among equals the order the boards were
+    # read in.
     backlog_ids = {id(j) for j in first}
-    late = sorted(new + first, key=lambda j: (not _title_names_tech(j), id(j) in backlog_ids))
+    late = sorted(new + first, key=lambda j: _board_queue(j, id(j) in backlog_ids))
     kept, rest = late[:_NEW_ON_BOARD_CAP], late[_NEW_ON_BOARD_CAP:]
     over, past = rest[:_NEW_ON_BOARD_WAIT], rest[_NEW_ON_BOARD_WAIT:]
     for j in kept:
@@ -5448,6 +5656,16 @@ def _linkedin_lane_stats() -> dict:
     try:
         import scrapers as _scrapers
         return dict(_scrapers.LINKEDIN_REPORT)
+    except Exception:
+        return {}
+
+
+def _lists_stats(module: str) -> dict:
+    """What the complete lists read by indeed_lists or ba_lists gave in this run (run stats);
+    empty when they did not run."""
+    try:
+        import importlib
+        return dict(importlib.import_module(module).REPORT)
     except Exception:
         return {}
 
@@ -5983,7 +6201,10 @@ def node_scrape(state: dict) -> dict:
     _note_lane_misses(bool(state.get("dry_run")))
 
     from collections import Counter as _Counter
-    src_counts = dict(_Counter(j.get("source", "?") for j in all_jobs))
+    src_counts = _Counter(j.get("source", "?") for j in all_jobs)
+    # The ads a board still lists whose pages an earlier run has read (2026-12-28).
+    src_counts.update({source: len(pages) for source, pages in _scrapers.PAGES_BEFORE.items()})
+    src_counts = dict(src_counts)
     global _SKIPPED_SOURCES
     skipped = dict(_cadence.SKIPPED)
     _SKIPPED_SOURCES = frozenset(skipped)       # the checks below leave these out
@@ -6001,6 +6222,9 @@ def node_scrape(state: dict) -> dict:
     # python-jobspy >= 1.2.0 reports a blocked board instead of raising.
     try:
         health_warnings.extend(_scrapers.jobspy_lane_warnings())
+        import ba_lists as _ba
+        import indeed_lists as _indeed
+        health_warnings.extend(_indeed.warnings() + _ba.warnings())
     except Exception:
         pass
     # A LinkedIn search that has gone unread for longer than the freshness
@@ -6040,11 +6264,22 @@ def node_scrape(state: dict) -> dict:
         run_notes.append("Second run of the day: the job boards were asked only for postings "
                          f"of the last {_cfg.max_posting_age_hours()} hours.")
     try:
-        lane_note = _scrapers.linkedin_lane_note()
-        if lane_note:
-            run_notes.append(lane_note)
+        import ba_lists as _ba
+        import indeed_lists as _indeed
+        run_notes.extend(n for n in (_scrapers.linkedin_lane_note(), _indeed.note(), _ba.note()) if n)
     except Exception:
         pass
+    try:
+        # Once a week the pipeline is held against a list made by others (2026-12-28).
+        import coverage_check as _coverage
+        _coverage.REPORT.clear()
+        if _coverage.due(not _cfg.source_window_narrowed()):
+            _coverage.check(all_jobs, lambda title: _text_rank(title) <= 1 and not _senior_by_title({"title": title})
+                            and _is_eligible_form({"title": title, "source": ""}))
+            if _coverage.note():
+                run_notes.insert(0, _coverage.note())
+    except Exception as e:
+        print(f"[Coverage] the weekly check could not be made ({type(e).__name__})")
     for n in run_notes:
         print(f"NOTE: {n}")
     for w in health_warnings:
@@ -6100,6 +6335,8 @@ def _audit_row(j: dict, stage: str, **extra) -> dict:
            "source": j.get("source", ""), "form": j.get("_form", ""),
            "where": j.get("_where", ""), "url": j.get("url", ""),
            "seen_on": ",".join(j.get("_seen_on") or [j.get("source", "")])}
+    if j.get("_origin"):                    # where the open index found it (2026-12-27)
+        row["origin"] = j["_origin"]
     row.update(extra)
     return row
 
@@ -6258,6 +6495,133 @@ def _by_hand_kept(rows: list[dict]) -> list[dict]:
         else:
             kept.append(j)
     return kept
+
+
+# -- An ad's text against the emailed ones (2026-12-28, ad_texts.py) ---------------------
+# After every other filter, on the few ads that are left: an ad of the series of
+# invented employers goes, a copy of an emailed ad goes, and copies of one ad in this
+# run become one row before the model is paid for each. The texts of the emailed ads are
+# in postings_<date>.jsonl; the last _EMAILED_TEXT_DAYS of them are read. What was left
+# out is said in one line of the email, the first kind with its links, as a rule about
+# texts can be wrong about an ad.
+_EMAILED_TEXT_DAYS = 45
+_LEFT_OUT_NAMED = 4          # of each kind in that line
+
+
+def _emailed_texts(today=None) -> list[dict]:
+    """The emailed ads of the last weeks with what their texts are compared by, newest
+    first. Empty when they cannot be read: this check is a refinement, and the memory of
+    employers and titles has blocked what it knows by now."""
+    from datetime import datetime, timedelta, timezone
+    import ad_texts
+    day = today or datetime.now(timezone.utc).date()
+    out: list[dict] = []
+    try:
+        for back in range(_EMAILED_TEXT_DAYS + 1):
+            for line in reversed((storage.read_text(f"postings_{day - timedelta(days=back)}.jsonl") or "").splitlines()):
+                try:
+                    rec = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(rec, dict) and rec.get("description"):
+                    out.append({"rec": rec, "text": ad_texts.ad_text(rec), "ident": _ident(rec, day.toordinal())})
+    except Exception as e:
+        print(f"[Repeats] the texts of the emailed ads could not be read ({type(e).__name__}): "
+              "no comparison by text in this run")
+        return []
+    return out
+
+
+def _another_town(j: dict, earlier: dict) -> bool:
+    """The same ad for another town is another job (the owner's rule, _other_site_on),
+    also when its text names the first town alone: that can be the head office."""
+    if not _other_site_on():
+        return False
+    here, there = (_site_towns(_named_places(str(a.get("title") or ""), str(a.get("location") or ""))
+                               | _near_towns(str(a.get("location") or ""))) for a in (j, earlier))
+    if not here or not there or here & there:
+        return False
+    # "Hannover-Stöcken" is in Hannover
+    return not any(a.startswith(f"{b}-") or b.startswith(f"{a}-") for a in here for b in there)
+
+
+def _copy_of(j: dict, text, ident, others: list[dict]) -> dict | None:
+    """The first of `others` (as _emailed_texts gives them) that `j` is a copy of."""
+    import ad_texts
+    for o in others:
+        if ad_texts.same_ad(text, o["text"], _same_employer(ident, o["ident"])) and not _another_town(j, o["rec"]):
+            return o["rec"]
+    return None
+
+
+def _ad_name(j: dict) -> str:
+    return f"{str(j.get('title') or '?')[:70]} at {str(j.get('company') or '?')[:40]}"
+
+
+def _text_checks(jobs: list[dict], apply_filter) -> tuple[list[dict], list[str]]:
+    """The checks above on the jobs that passed every filter. Returns (the jobs left, the
+    lines for the email)."""
+    from datetime import date as _date
+    import ad_texts
+    lines: list[str] = []
+
+    def more(items):
+        return f" and {len(items) - _LEFT_OUT_NAMED} more" if len(items) > _LEFT_OUT_NAMED else ""
+
+    if jobs and ad_texts.invented_on():
+        hits = [j for j in jobs if ad_texts.invented_series(j.get("description") or "")]
+        for j in hits:
+            j["_drop_note"] = "remote from anywhere in Germany, a team hours away and German benefits: the series"
+        marked = {id(j) for j in hits}
+        jobs = apply_filter(jobs, lambda j: id(j) not in marked, "Invented-employer filter (one text pattern, many names)")
+        if hits:
+            lines.append(f"Left out {len(hits)} ad{'' if len(hits) == 1 else 's'} of the series by employers that do not "
+                         "seem to exist: "
+                         + "; ".join(f"{_ad_name(j)} {j.get('url') or ''}".strip() for j in hits[:_LEFT_OUT_NAMED])
+                         + more(hits) + ".")
+    if not jobs or not ad_texts.repeats_on():
+        return jobs, lines
+    emailed = _emailed_texts()
+    today = _date.today().toordinal()
+    mine = {id(j): {"rec": j, "text": ad_texts.ad_text(j), "ident": _ident(j, today)} for j in jobs}
+    repeats: list[dict] = []
+
+    def not_a_copy(j: dict) -> bool:
+        rec = _copy_of(j, mine[id(j)]["text"], mine[id(j)]["ident"], emailed)
+        if rec is None:
+            return True
+        j["_drop_note"] = (f"the text of {_ad_name(rec)} ({rec.get('source') or '?'}), "
+                           f"emailed {str(rec.get('archived_at') or '')[:10]}")
+        repeats.append(j)
+        return False
+
+    jobs = apply_filter(jobs, not_a_copy, "Repeat filter (the text of an emailed ad under another name)")
+    if repeats:
+        lines.append(f"Left out {len(repeats)} cop{'y' if len(repeats) == 1 else 'ies'} of jobs you already got, under "
+                     "another name: " + "; ".join(_ad_name(j) for j in repeats[:_LEFT_OUT_NAMED]) + more(repeats) + ".")
+    # Copies of one ad within the run: one row, the best copy of them (_better_copy).
+    groups: list[list[dict]] = []
+    for j in jobs:
+        for g in groups:
+            if _copy_of(j, mine[id(j)]["text"], mine[id(j)]["ident"], [mine[id(g[0])]]) is not None:
+                g.append(j)
+                break
+        else:
+            groups.append([j])
+    kept_jobs = []
+    for g in groups:
+        kept = g[0]
+        for j in g[1:]:
+            if _better_copy(j, kept):
+                kept = j
+        if len(g) > 1:
+            _merge_copies(kept, g)
+            for c in g:
+                if c is not kept:
+                    _RUN_AUDIT.append(_merged_audit_row(c, kept, "the same ad text in one run"))
+            print(f"[Repeats] {_ad_name(kept)}: {len(g)} copies of one ad in this run, one row")
+        kept_jobs.append(kept)
+    return kept_jobs, lines
 
 
 def node_filter(state: dict) -> dict:
@@ -6436,6 +6800,8 @@ def node_filter(state: dict) -> dict:
     # ...and a row kept for its ad text, also one waiting for the list to check
     # by hand, which has no count left (2026-12-09, follow-up).
     retrying |= {j["id"] for j in new_jobs if j.get("_body_kept")}
+    new_jobs = _apply_filter(new_jobs, _index_row_is_tech,
+                             "Whole-list filter (tech work in the title, the index's mark or the text)")
     # An ad that is new on a board read before is new, whatever date it prints.
     _, over_the_limit = _mark_new_on_read_boards(new_jobs, retrying)
     new_jobs = _apply_filter(new_jobs, lambda j: j["id"] in retrying or _fresh_or_noted(j),
@@ -6562,6 +6928,11 @@ def node_filter(state: dict) -> dict:
     new_jobs = _apply_filter(new_jobs, _no_experience_overload, "ExperienceFilter (>=2 years)")
     new_jobs = _apply_filter(new_jobs, _not_fulltime_senior, "Senior-title filter")
     new_jobs = _apply_filter(new_jobs, _no_masters_required, "MastersFilter")
+    left_out: list[str] = []
+    try:
+        new_jobs, left_out = _text_checks(new_jobs, _apply_filter)
+    except Exception as e:                    # a repeated row, never a lost run
+        print(f"[Repeats] the checks of the ad texts stopped in this run ({type(e).__name__}): the jobs go on without them")
     # Web-search rows with too little text to judge are listed by hand after
     # every check, not scored (2026-12-01, _web_rows_by_hand), and since
     # 2026-12-11 every web-search or Brave row whose page is not the ad.
@@ -6614,8 +6985,14 @@ def node_filter(state: dict) -> dict:
     out = {"new_jobs": new_jobs, "drop_by_filter_track": drop_by_filter_track,
            "body_unresolved": body_unresolved, "by_hand": by_hand, "held_over": held_over,
            "retry_reads": retry_reads}
+    if not new_jobs and not by_hand and _quiet_email_on():
+        out["quiet_note"] = True         # the graph goes to node_notify for its one line
     if text_retry:
         out["text_retry"] = text_retry
+    if left_out:                         # first: the email shows five notes
+        for line in left_out:
+            print(f"NOTE: {line}")
+        out["run_notes"] = left_out + list(state.get("run_notes") or [])
     if over_the_limit:
         # A newly added board with many ads, or far more new ads than usual
         # on known boards: seen_jobs emptied, or a board that changed every link.
@@ -6776,6 +7153,8 @@ def node_rank(state: dict) -> dict:
     if len(good) > len(top):
         print(f"[Digest cap] {len(good) - len(top)} jobs scored >= {MIN_SCORE} "
               f"but were cut by the {cap}-job cap")
+        live_warnings.append(f"{len(good) - len(top)} more jobs reached {MIN_SCORE} points than one email holds "
+                             f"({cap}). The ones with the lowest scores were left out.")
     # Digest order (2026-09-07): remote, then the Bonn belt, then the rest of
     # NRW, then hybrid elsewhere; score decides within each group.
     top.sort(key=lambda x: (x.get("_where_rank", 3), -x.get("score", 0)))
@@ -6818,6 +7197,26 @@ def node_rank(state: dict) -> dict:
     return out
 
 
+# -- An email also when there is nothing (2026-12-28) ------------------------------------
+# On 27 December the 10:00 run found nothing for the first time and sent nothing, which
+# looks the same as a run that did not take place. It now sends one line: what was read
+# and how close the best ad came. The email is a courtesy: when it cannot be sent, the run
+# still counts as delivered. JOBHUNTER_QUIET_EMAIL=off sends nothing, as before.
+def _quiet_email_on() -> bool:
+    return os.environ.get("JOBHUNTER_QUIET_EMAIL", "on").strip().lower() != "off"
+
+
+def _quiet_line(state: dict) -> str:
+    seen = state.get("seen") or {}
+    new = sum(1 for j in state.get("all_jobs") or [] if j.get("id") not in seen)
+    judged = [j for j in state.get("scored") or [] if not j.get("disqualified_category")]
+    line = (f"No new job for you in this run. {len(state.get('src_counts') or {})} sources delivered, "
+            f"{new:,} ads were new to the pipeline, {len(judged)} passed your rules and were scored")
+    if judged:
+        line += f"; the best got {max(j.get('score', 0) for j in judged)} points ({MIN_SCORE} are needed)"
+    return line + "."
+
+
 def node_notify(state: dict) -> dict:
     top, near = state.get("top", []), state.get("near", [])
     by_hand = state.get("by_hand") or []
@@ -6836,6 +7235,16 @@ def node_notify(state: dict) -> dict:
         if top:
             add_to_notion(top)
         return {"email_ok": ok}
+    if _quiet_email_on():
+        try:
+            from notifier import send_quiet_note
+            sent = send_quiet_note(_quiet_line(state), warnings=state.get("health_warnings"),
+                                   notes=state.get("run_notes"))
+        except Exception as e:
+            print(f"  [Email] the short email about a run without matches failed: {type(e).__name__}")
+            sent = False
+        print("No jobs above threshold - " + ("a short email says so." if sent else "no notifications sent."))
+        return {"email_ok": True}
     print("No jobs above threshold - no notifications sent.")
     return {"email_ok": True}
 
@@ -6885,6 +7294,13 @@ def node_persist(state: dict) -> dict:
         # one (_dedup_cross_source): read is read, under whichever link.
         seen.update({i: today for j in all_jobs if j["id"] not in retry
                      for i in (j.get("_merged_ids") or [])})
+        # ...and the pages these ads were read from, with those an earlier run had read and
+        # the boards still list (2026-12-28, scrapers.PAGES_BEFORE).
+        import scrapers as _pages
+        read_now = {i for j in all_jobs if j["id"] not in retry for i in [j["id"], *(j.get("_merged_ids") or [])]}
+        seen.update({page: today for i, page in _pages.PAGE_OF_ROW.items() if i in read_now})
+        for pages in (*_pages.PAGES_BEFORE.values(), *_pages.PAGES_EMPTY.values()):
+            seen.update(dict.fromkeys(pages, today))
         save_seen(seen)
         # Remember what was actually EMAILED by company+title, so the same
         # posting can never return under a fresh tracking URL or via another
@@ -6954,6 +7370,9 @@ def node_persist(state: dict) -> dict:
             # What the LinkedIn lane read: searches done and cut short,
             # requests, refusals, and the size of every full list.
             "linkedin_lane": _linkedin_lane_stats(),
+            # The complete lists of Indeed and the Bundesagentur (2026-12-28).
+            "indeed_lists": _lists_stats("indeed_lists"), "ba_lists": _lists_stats("ba_lists"),
+            "coverage": _lists_stats("coverage_check"),           # the weekly check from outside
             # Web search through the Claude API, and the sources this run left
             # out on purpose: skipped, not zero (2026-12-04).
             "web_search": web,
@@ -7041,7 +7460,7 @@ def read_linkedin_only(dry_run: bool = False) -> dict:
     _scrapers.LINKEDIN_REPORT.clear()
     # The keyword searches ask for the time since LinkedIn was last read, like
     # the second email run of the day, not for a whole day or an internship week.
-    since = _sweep.hours_unread("linkedin|nrw|werkstudent")
+    since = _sweep.hours_unread(_scrapers.linkedin_first_list())
     _cfg.set_source_window_hours(math.ceil(since) + _sweep.SLACK_HOURS if since else None)
     _offer_waiting_texts(seen, waiting)
     found = _scrapers.scrape_linkedin(with_inbox=False)

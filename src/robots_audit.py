@@ -25,6 +25,7 @@ import robots
 
 def _endpoints() -> list[tuple[str, str, str]]:
     import config
+    import open_index
     import scrapers as s
 
     rows: list[tuple[str, str, str]] = []
@@ -48,11 +49,15 @@ def _endpoints() -> list[tuple[str, str, str]]:
     add("Arbeitnow", "https://www.arbeitnow.com/api/job-board-api", "api")
     add("Remotive", "https://remotive.com/api/remote-jobs", "api")
     add("Jobicy", "https://jobicy.com/api/v2/remote-jobs", "api")
+    add("FreeHire", open_index.INDEX_API)
+    add("WorkingStudentJobs", open_index.BOARD_API)
+    add("EntryJobsDACH", open_index.ENTRY_FILE)
     for slug in [w[0] for w in getattr(s, "_WORKABLE_ACCOUNTS", ())][:3]:
         add("Workable", f"https://apply.workable.com/api/v1/widget/accounts/{slug}?details=true", "api")
 
     # Owner-accepted exceptions
     add("LinkedIn guest", s._LI_GUEST_URL + "?keywords=werkstudent&location=Germany", "exception")
+    add("LinkedIn results", s._LI_PAGE_URL + "?keywords=werkstudent&location=Germany", "exception")
     add("JobSpy Indeed", "https://de.indeed.com/jobs?q=werkstudent&l=Germany", "exception")
 
     # Web pages, sitemaps and site feeds

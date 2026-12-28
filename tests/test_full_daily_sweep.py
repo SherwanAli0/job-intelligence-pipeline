@@ -35,6 +35,9 @@ def _clean_state(monkeypatch, tmp_path):
     monkeypatch.delenv("JOBHUNTER_LINKEDIN_LANE", raising=False)
     monkeypatch.delenv("JOBHUNTER_LINKEDIN_SHARE", raising=False)
     monkeypatch.delenv("JOBHUNTER_SOURCE_WINDOW", raising=False)
+    # The order and the gap of before 28 December 2026: tests/test_fixes_1228_linkedin_turns.py has the new ones.
+    monkeypatch.setenv("JOBHUNTER_LINKEDIN_TURNS", "off")
+    monkeypatch.setattr(scrapers, "_LI_LIST_GAP_MIN", 100)
     sweep.begin(NOW)
     scrapers._ABANDONED.clear()
     scrapers.LINKEDIN_REPORT.clear()
@@ -397,8 +400,8 @@ class TestTheOrderOfTheSearches:
         # with the description fetches in between. How many requests a read gets
         # is LinkedIn's decision: from 18 November 11:58 on it refused about every
         # fifth request (70 to 176 a read). One keyword search may take at most
-        # twenty pages, a fifth of a daytime read, so it cannot eat a read.
-        assert (scrapers._LI_PACE, scrapers._LI_DEPTH, scrapers._LI_SECONDS) == (3.0, 200, 2400)
+        # six pages (twenty until 28 December 2026), so it cannot eat a read.
+        assert (scrapers._LI_PACE, scrapers._LI_DEPTH, scrapers._LI_SECONDS) == (3.0, 60, 2400)
         assert scrapers._LI_DEPTH // scrapers._LI_PAGE_SIZE * 3.9 < scrapers._LI_SECONDS / 20
         assert scrapers._LI_LIST_LIMIT == 800 and scrapers._LI_GIVE_UP_AFTER == 4
 

@@ -49,6 +49,9 @@ def _switches(monkeypatch):
     # main sets the hook for a run; each test gets it back as it was (the second hook, for
     # the Full-time title filter, has been gone since later on 11 December)
     monkeypatch.setattr(scrapers, "TITLE_FORM_OK", None)
+    # The order and the gap of before 28 December 2026: tests/test_fixes_1228_linkedin_turns.py has the new ones.
+    monkeypatch.setenv("JOBHUNTER_LINKEDIN_TURNS", "off")
+    monkeypatch.setattr(scrapers, "_LI_LIST_GAP_MIN", 100)
 
 
 @pytest.fixture

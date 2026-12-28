@@ -283,6 +283,7 @@ SCORE_BATCH_MEANS: list = []
 # 2026-12-02 (_check_cap):
 #   cap_refused       caps not applied for their kind: a place in Germany, or
 #                     German with no German demand above the candidate's level
+#                     (since 2026-12-28 also three kinds on student jobs, _student_cap_refused)
 #   cap_refused_kept  of those, the score stayed: the answer gave no higher
 #                     score without the cap
 #   cap_no_kind       caps applied although the answer named no kind of the list
@@ -1874,6 +1875,10 @@ def _hard_disqualify(j: dict) -> tuple[bool, str, str]:
     if _ai_title_beats_domain():
         wrong_domain = ((domain_in_title or _RE_BAD_DOMAIN.search(d_low))
                         and not (_RE_DATA_OR_ML_TITLE.search(t_low) or _RE_AGENT_TITLE.search(t_low)))
+        # A software internship or student job with the domain only in its text (2026-12-28).
+        if (wrong_domain and not domain_in_title and _student_caps_on() and _student_job(j)
+                and _RE_SOFTWARE_TITLE.search(title)):
+            wrong_domain = False
     else:
         wrong_domain = domain_in_title or (_RE_BAD_DOMAIN.search(d_low) and not _RE_DATA_OR_ML_TITLE.search(t_low))
     if wrong_domain:
@@ -2588,7 +2593,114 @@ def _cap_refusal_on() -> bool:
 _REFUSED_WHY = {
     "place": "the filters decide the place",
     "german": "the German check finds no demand above the candidate's level in the ad",
+    # Internships and student jobs only (2026-12-28, _student_cap_refused).
+    "domain": "a student job in data, AI or software asks for interest in the field, not for experience in it",
+    "experience": "a student job asks for no years in the profession",
+    "degree": "the ad asks for no doctorate and no finished Master's degree",
 }
+
+
+# -- Caps for experienced hires, held against student jobs (2026-12-28) ----------
+# In the 38 days to 27 December the model held 26 jobs to a domain cap although its own
+# score without it was 45 or more, 20 of them internships and student jobs. A quantitative
+# internship in intraday trading in Düsseldorf (Python, machine learning, in English) went
+# from 65 to 20 for "demonstrated interest in and knowledge of energy or financial markets",
+# a "Working Student Data & AI Platform in Renewable Energies" from 72 to 35, a Werkstudent
+# in business intelligence from 48 to 20 because the employer serves an energy group. An
+# internship on AI-ready databases went from 78 to 35 for "two years of demonstrated
+# programming experience", which a degree gives, and two student jobs were held to a degree
+# cap for the field of study, which is no cap of the prompt. So for a title that names an
+# internship or a student job
+# - a domain cap is not applied when the title also names data, AI, agent or software work,
+# - an experience cap is not applied,
+# - a degree cap is applied only when the ad speaks of a doctorate or asks for a finished
+#   Master's degree.
+# None of this holds when the title names a doctorate ("AI Research Intern (PhD)"), nor for a
+# job that only has interns in it ("Internship Program Manager", "Senior Data Scientist -
+# mentoring interns", "Data Engineer - kein Praktikum").
+# The score is then the one the model gave without the cap, and the reason says so. The same
+# student titles are no longer dropped before the model for a domain word that stands only in
+# the ad text, when they name software work (_hard_disqualify, check 4: four software
+# internships in Berlin were lost to "embedded" on 17 December).
+# JOBHUNTER_STUDENT_CAPS=off holds student jobs to every cap, as before.
+_RE_STUDENT_JOB_TITLE = re.compile(
+    r"\bintern(?:ship|s)?\b|praktik\w*|praxissemester|werkstud\w*|\bworking[\s-]+stud\w*"
+    r"|\bstudent(?:ische\w*|\w*[\s-]+(?:worker|assistant|job))|hilfskraft|hilfskräfte|\bhiwi\b",
+    re.IGNORECASE)
+# A title that opens with a rank is no student job, whatever follows ("Senior Data Scientist -
+# mentoring interns", "Head of Internships"); the other phrases speak of somebody else's
+# internship, and what is left of the title decides ("Werkstudent Recruiting &
+# Praktikantenbetreuung" is one, "Internship Program Manager" is none).
+_RE_RANK_TITLE = re.compile(
+    r"^\s*(?:senior(?!\s+year)|sr\.?|principal|head\s+of|lead(?!\s+gen)|leiter\w*|leitung|director(?!'))\b",
+    re.IGNORECASE)
+_RE_OTHERS_INTERNSHIP = re.compile(
+    r"\b(?:intern(?:ship)?s?|student\w*|praktik\w*)[\s-]+program\w*[\s-]+(?:manager\w*|coordinator|lead|leiter\w*)\b"
+    r"|(?:praktikant|werkstudent)\w*(?:programm|betreu)\w*"
+    r"|\b(?:mentor|supervis|coach|betreu)\w*\s+(?:\w+\s+){0,2}(?:interns|praktikant(?:en|innen)|werkstudent(?:en|innen)|students)\b"
+    r"|\b(?:kein\w*|no|not\s+an?)\s+(?:intern(?:ship)?|praktik\w*|werkstud\w*|working\s+student)\b",
+    re.IGNORECASE)
+_RE_SOFTWARE_TITLE = re.compile(
+    r"\bsoftware\w*|\b(?:web|app|backend|frontend|full[\s-]?stack)\b|entwickler\w*|\bdeveloper\w*"
+    r"|programmier\w*|\bpython\b|\bsql\b|\bcloud\b|\bdevops\b|informatik\w*|computer\s+science",
+    re.IGNORECASE)
+_RE_DOCTORATE = re.compile(
+    r"\bph\.?\s?d\b|\bdoctora\w*|\bdoktor(?:and|at)\w*|\bpromotions(?:stud\w*|stelle\w*)|\bpromovier\w*"
+    r"|\bpost-?doc\w*", re.IGNORECASE)
+
+
+_RE_MASTER_WORD = re.compile(
+    r"(?<!scrum )\bmaster(?:abschluss|studium|niveau|degree|'?s)?\b(?!'?s?\s+(?:data|thesis)|\s+of\s+(?!science|arts|engineering))"
+    r"|\bmsc\b|\bms\s+degree", re.IGNORECASE)
+_RE_FINISHED_WORD = re.compile(
+    r"\b(?:holds?|completed|finished|obtained|required|mandatory|must|erforderlich|vorausgesetzt|zwingend)\b"
+    r"|abgeschlossen|abschluss|\b(?:have|with|possess)\s+(?:an?\s+)?(?:\w+\s+)?(?:master|msc)|^\W*(?:an?\s+)?(?:master|msc)",
+    re.IGNORECASE)
+_RE_STUDYING_WORD = re.compile(
+    r"enrol|pursu|studying|\bstudy\b|student|studier|immatrikul|eingeschrieben|currently|derzeit|aktuell|laufend|bachelor"
+    r"|semester|bevor\b|program", re.IGNORECASE)
+
+
+def _asks_finished_master(text: str) -> bool:
+    """Does a sentence of the ad ask for a finished Master's degree? One that also takes a
+    Bachelor's, or speaks of people still studying, does not."""
+    if _RE_MASTERS_REQ.search(text):
+        return True
+    text = re.sub(r"\bm\.\s?sc\b\.?", "msc", text, flags=re.IGNORECASE)
+    return any(_RE_MASTER_WORD.search(s) and _RE_FINISHED_WORD.search(s) and not _RE_STUDYING_WORD.search(s)
+               for s in re.split(r"[.;!?\n\u2022]", text))
+
+
+def _student_caps_on() -> bool:
+    return os.environ.get("JOBHUNTER_STUDENT_CAPS", "on").strip().lower() != "off"
+
+
+def _student_job(j: dict) -> bool:
+    """An internship or a student job by its title; one the form check read as something
+    else ("(Junior) Consultant ... oder Werkstudent" as full-time) is none."""
+    title = j.get("title") or ""
+    return (not _RE_RANK_TITLE.search(title)
+            and bool(_RE_STUDENT_JOB_TITLE.search(_RE_OTHERS_INTERNSHIP.sub(" ", title)))
+            and (j.get("_form") or "student") in ("internship", "student"))
+
+
+def _names_tech_work(title: str) -> bool:
+    return bool(_RE_DATA_OR_ML_TITLE.search(title) or _RE_AGENT_TITLE.search(title)
+                or _RE_SOFTWARE_TITLE.search(title))
+
+
+def _student_cap_refused(j: dict, kind) -> bool:
+    """Is this a cap that does not hold for a student job (see above)?"""
+    if kind not in ("domain", "experience", "degree") or not (_student_caps_on() and _student_job(j)):
+        return False
+    title, text = j.get("title") or "", j.get("description") or ""
+    if _RE_DOCTORATE.search(title):
+        return False
+    if kind == "domain":
+        return _names_tech_work(title)
+    if kind == "degree":
+        return not (_RE_DOCTORATE.search(text) or _asks_finished_master(text))
+    return True
 
 
 def _cap_raise_checked() -> bool:
@@ -2725,6 +2837,8 @@ def _cap_refused_why(j: dict, kind, reason: str = "") -> str:
                       f"German at {quoted}, which the ad states too: {(j.get('title') or '')[:70]}")
                 return ""
             return _REFUSED_WHY["german"]
+    if _student_cap_refused(j, kind):
+        return _REFUSED_WHY[kind]
     return ""
 
 

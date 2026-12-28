@@ -31,6 +31,33 @@ def _no_robots_requests(monkeypatch):
     monkeypatch.setenv("JOBHUNTER_ROBOTS", "0")
 
 
+@pytest.fixture(autouse=True)
+def _pages_forgotten():
+    """Which ad pages were read holds for one run (cleared by scrape_all), and
+    main.node_persist writes it to the seen list: every test starts without."""
+    import scrapers
+    for marks in (scrapers.PAGES_BEFORE, scrapers.PAGES_EMPTY, scrapers.PAGE_OF_ROW):
+        marks.clear()
+
+
+@pytest.fixture(autouse=True)
+def _job_boards_as_keyword_searches(monkeypatch):
+    """The tests written before 28 December 2026 describe the reading of LinkedIn and
+    Indeed that these switches bring back. tests/test_fixes_1228_coverage.py switches the
+    complete lists and the look for other copies of an ad on."""
+    for name in ("JOBHUNTER_LINKEDIN_WIDE", "JOBHUNTER_INDEED_LISTS", "JOBHUNTER_BA_LISTS",
+                 "JOBHUNTER_ADZUNA_LISTS", "JOBHUNTER_TEXT_LOOKUP"):
+        monkeypatch.setenv(name, "off")
+
+
+@pytest.fixture(autouse=True)
+def _workday_filters_forgotten():
+    """The filters found for Germany hold for one run (scrapers._WD_OWN_FACETS,
+    cleared by scrape_workday_cxs); a test that reads one employer is a run."""
+    import scrapers
+    scrapers._WD_OWN_FACETS.clear()
+
+
 @pytest.fixture
 def job():
     """Factory for a minimal valid job dict; override any field per test."""

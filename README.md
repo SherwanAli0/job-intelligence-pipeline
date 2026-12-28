@@ -80,9 +80,8 @@ read stops the run: carrying on with empty history would re-send old jobs.
 
 **Sources** (public endpoints; some are unofficial scrapes of public pages): Greenhouse,
 Lever, Ashby, Personio, Recruitee, SmartRecruiters and Workday endpoints across 300+
-company boards (317 distinct board slugs plus 43 Workday tenants in
-[config.py](src/config.py), counted 2026-12-02 after 41 boards that answer 404 were
-removed); the official **Bundesagentur für Arbeit**
+company boards (372 boards plus 47 Workday tenants in
+[config.py](src/config.py), counted 2026-12-28); the official **Bundesagentur für Arbeit**
 job-search API; the **Adzuna** API; the **Brave Search** API (off until 13 December 2026,
 when a web search through the Claude API takes its place: see the section of 4 December); the JobSpy library
 (`scrape_jobspy`), further job-board scrapers (see `scrape_all` in
@@ -193,6 +192,11 @@ the repository.
 | [main.py](src/main.py) | Orchestrator: scrape → dedup → filter → score → rank → notify |
 | [scrapers.py](src/scrapers.py) | All source integrations |
 | [web_search.py](src/web_search.py) / [source_cadence.py](src/source_cadence.py) | Web search through the Claude API until 13 December 2026, within a daily cap; the sources a run leaves out on purpose, and when the slow ones were last read |
+| [open_index.py](src/open_index.py) | Two open job APIs, an index of employers' own job pages and a board of student jobs, and an open list of entry jobs (28 December 2026) |
+| [indeed_lists.py](src/indeed_lists.py) / [ba_lists.py](src/ba_lists.py) | Indeed and the Bundesagentur read as complete lists of student, internship and beginner ads |
+| [text_lookup.py](src/text_lookup.py) | The text of a LinkedIn ad from another copy of the same ad |
+| [coverage_check.py](src/coverage_check.py) | Once a week: how much of a list made by others the pipeline had found by itself |
+| [ad_texts.py](src/ad_texts.py) | What an ad's text says about it: copies of an emailed ad, ads of employers that do not seem to exist |
 | [scorer.py](src/scorer.py) | Pre-screen + Claude Haiku scoring, Batches API layer |
 | [graph.py](src/graph.py) | LangGraph state machine that sequences the stages in `main.py` |
 | [filters.py](src/filters.py) | Shared Germany-eligibility term lists (single source of truth) |
@@ -206,7 +210,7 @@ the repository.
 | [handler.py](src/handler.py) / [storage.py](src/storage.py) | AWS entrypoint, S3 state and the overlap claim guard |
 | [secrets_loader.py](src/secrets_loader.py) / [metrics.py](src/metrics.py) | SSM secrets into the environment; optional CloudWatch metrics |
 | [robots.py](src/robots.py) / [robots_audit.py](src/robots_audit.py) | robots.txt rules every scraper request is checked against, and the audit that lists what they do not allow |
-| [tests/](tests/) | 5,355 offline tests (`pytest --collect-only -q`, 2026-12-25), run on every push to `main` and every pull request |
+| [tests/](tests/) | 5,821 offline tests (`pytest --collect-only -q`, 2026-12-28), run on every push to `main` and every pull request |
 | [data/](data/) | The two state files the rollback workflow commits: a snapshot from July 2026, production state lives in S3 |
 | [examples/](examples/) | Fictional profile file that shows the schema of the private one |
 | [aws/](aws/) | Task, schedule and IAM definitions, and `run-now.ps1` for a manual run |
@@ -1838,7 +1842,7 @@ Neither change adds a request.
 | `JOBHUNTER_FORM_WAITS_FOR_TEXT` | `off`: a LinkedIn card without its text is judged by the Full-time title filter on its title, before the text fetch | on |
 | `JOBHUNTER_WORKDAY_LEGACY_REFUSALS` | `off`: the older Workday source asks every data centre for every keyword, as before | on |
 | `JOBHUNTER_BUND_STOP_ON_404` | `off`: service.bund.de is asked for all five searches whatever it answers | on |
-| `JOBHUNTER_LINKEDIN_LIST_GAP_MIN` | minutes after a list's last read before it is due again; `0` or `off` asks the lists in every read | 100 |
+| `JOBHUNTER_LINKEDIN_LIST_GAP_MIN` | minutes after a list's last read before it is due again; `0` or `off` asks the lists in every read | 100 (300 since 28 December) |
 | `JOBHUNTER_LINKEDIN_TEXT_GATE` | `off`: a job page for every unseen card the title screen lets through | on |
 
 **The schedule.** The back-to-back runs (`job-hunter-back-to-back`) ended on 16 December
@@ -1980,6 +1984,230 @@ pages it answers, so the pile of less wanted ads can go on growing up to its cap
 searches get up to six requests a read less, and a refusal in that step costs them its wait
 and a slower pace; "wanted" is read from the title alone.
 
+## Two open job APIs, LinkedIn's pages shared out, repeats found by their text (28 December 2026)
+
+A check of the runs from 16 to 27 December, before the busy weeks of January. All of them worked,
+but the emails held ads of employers that do not seem to exist, jobs already sent under another
+name, and little from LinkedIn's keyword searches.
+
+**New sources** ([open_index.py](src/open_index.py))
+
+- **FreeHire** (freehire.me): an open index of the job pages of employers on 187 recruiting systems
+  and of some 270 job boards, with the full ad text. On 27 December it held 594,000 open jobs in Germany, 77,000 of
+  them internships and student jobs, also of employers this pipeline cannot read itself or is often
+  refused by. Its API is free for one's own job search and its robots.txt allows it. Seven searches
+  are read back to their last read by a delivered run: about ten requests a run. An ad recorded
+  since then counts as new also when it prints an earlier date, up to two weeks.
+- **WorkingStudentJobs** (workingstudentjobs.de): student jobs and internships, asked only for those
+  for which English is enough. Its terms allow programs the API alone, and that gives no ad text, so
+  a row holds a summary of the API's fields and says so.
+- An internship in Germany passes most filters whatever the work is. A row that only these two hold
+  must name tech work in its title, be marked as a tech job there, or name a data tool in its text.
+- School placements and apprenticeships whose title adds "Praktikum möglich" are no internships. In
+  the index's week to 27 December these two rules leave 360 of 896 ads for the scorer.
+- **The job agency** is asked for student jobs and internships in all of Germany (its own class,
+  nine searches), not only around Bonn. The three nearest **Workday** employers are asked before the
+  43 others: after them they were refused at the first request on five mornings.
+
+**LinkedIn's pages take turns.** From 16 to 18 December the two lists for North Rhine-Westphalia took
+all 390 answered search pages, and none of the 112 keyword searches was asked. Since 19 November
+6,927 pages of the lists brought 1,308 new ads and 4,330 pages of the keyword searches 9,330; counting
+how many of each kind fitted, a keyword page brought about three times as many fitting ads. Now one page
+goes to the lists, then two to the keyword searches; a list is due after 300 minutes instead of 100,
+so the email runs leave the lists to the three LinkedIn-only reads; a keyword search takes 60 results
+in one read instead of 200; and the hours a student search has waited count three times. A card whose
+title names neither tech work nor a student form waits for the later text fetch. No request is added.
+
+**What an ad's text says** ([ad_texts.py](src/ad_texts.py)), checked after every other filter:
+
+- *Repeats.* The memory of emailed jobs knows a job by employer and title, and the same ad comes back
+  under the name of the group, the industry or the board that copied it. Its text is now compared
+  with the emailed ones of the last 45 days. An employer also uses one text for several jobs, so a
+  word that only one of the two titles has must stand in the other ad's text, and the same ad for
+  another town stays another job. Replayed over the 815 jobs emailed since 20 November, 52 repeats
+  would have been left out and 15 more merged into one row within their email.
+- *Employers that do not seem to exist.* A series of ads shares one pattern of text under changing
+  names: remote from anywhere in Germany, a team so many "hours behind", German benefits. All 32 judged
+  since 20 November have it, and none of the 4,580 others. The email names what was left out, with links.
+
+**Small things.** A run that finds nothing sends one line that says what was read and how close the
+best ad came, so a quiet day does not look like a failed run. A web-search row without its ad text is
+listed by hand only when it names a job, in Germany or remote (14 of 34 entries were news, lists or
+jobs abroad).
+
+| Setting | Meaning | Default |
+|---|---|---|
+| `JOBHUNTER_OPEN_INDEX`, `JOBHUNTER_STUDENT_BOARD`, `JOBHUNTER_BA_STUDENT` | `off` leaves out FreeHire, WorkingStudentJobs, the job agency's nationwide pass | on |
+| `JOBHUNTER_LINKEDIN_TURNS` | `off` puts the lists first again | on |
+| `JOBHUNTER_LINKEDIN_DEPTH`, `JOBHUNTER_LINKEDIN_LIST_GAP_MIN` | results of a keyword search in one read; minutes until a list is due | 60, 300 |
+| `JOBHUNTER_TEXT_REPEATS`, `JOBHUNTER_INVENTED` | `off` switches the check off | on |
+| `JOBHUNTER_QUIET_EMAIL`, `JOBHUNTER_HAND_CHECK` | `off`: no email on an empty run; every web-search row is listed | on |
+
+Limits: the index finds an ad three hours to four days after its employer posted it, depending on the
+system; ads it takes from Adzuna are previews without a town; the student board's rows rest on a
+summary; what a keyword search on LinkedIn lists past its 60th result is not asked for again; and a
+rule about texts can be wrong about an ad, which is why the email names what it left out.
+
+Tests: [test_fixes_1228_sources.py](tests/test_fixes_1228_sources.py),
+[test_fixes_1228_linkedin_turns.py](tests/test_fixes_1228_linkedin_turns.py),
+[test_fixes_1228_texts.py](tests/test_fixes_1228_texts.py).
+
+## Workday asked for Germany, caps on student jobs, more boards (28 December 2026, second part)
+
+A second look the same night at open jobs that had never reached an email.
+
+**Workday was searched worldwide** ([scrapers.py](src/scrapers.py), `_wd_germany_facet`). The reader asks
+each employer for its jobs in Germany, under the one name that filter usually has. 13 of the 43
+employers name it otherwise (`locationHierarchy1`, `Country`, `Location_Country`) and 12 more list only
+single places. Those 25 were searched worldwide, and a search reads its first 100 hits: of the 60 ads read
+from NVIDIA and Deutsche Bank on 28 December, 4 were in Germany, where the two had 307 open jobs. Of the
+7,040 Workday rows that reached the filters in December, 656 named a place in Germany and 4,204 one abroad.
+Every answer names the employer's own filters. So when the usual name is refused or ignored, the whole list is asked once and
+Germany is looked up in it, as a country or as all its places there. The same two employers then gave 25
+ads, all in Germany, with 27 list requests instead of 38. An empty answer to a filter that works is no
+longer repeated worldwide. Some lists hold bare towns ("Penzberg", "Buechen - TUC"): 713 German towns that
+the place filters do not name stand in [de_towns.py](src/de_towns.py), read for these lists alone.
+
+The page of an ad that earlier runs have judged is not asked again (up to 30 per employer and run until
+now). Its row comes back without a text and is dropped by its id; a new copy of the job from another source
+never goes with it ([main.py](src/main.py), `_better_copy`).
+
+**Caps meant for experienced hires were held against student jobs** ([scorer.py](src/scorer.py),
+`_student_cap_refused`). Since 20 November the model held 20 internships and student jobs to its cap for
+an unknown domain although its own score without it was 45 or more: a quantitative internship in
+power trading (Python, machine learning, in English) went from 65 to 20 for "interest in and
+knowledge of energy or financial markets". Others met the cap for years of experience, for years of
+programming in a degree, or a degree cap for their field of study. For a title that names an internship or
+a student job
+
+- the domain cap is not applied when the title also names data, AI, agent or software work,
+- the experience cap is not applied,
+- the degree cap holds only when the ad speaks of a doctorate or asks for a finished Master's degree.
+
+A title that names a doctorate keeps every cap, and so does a job that only has interns in it
+("Internship Program Manager", "Senior Data Scientist - mentoring interns").
+
+The score is then the model's own without the cap, and the reason says so. Replayed over the 4,612 jobs
+scored since 20 November, 14 more would have been emailed, none lost. A software internship is no longer
+dropped before the model for a word like "embedded" that stands only in its text.
+
+**More boards** ([config.py](src/config.py)). The open index shows which employers publish fitting ads and on
+which system. 54 of their boards are now read directly as well, so they do not depend on the index
+(QuantCo, Scalefree, amber, Statkraft, Miltenyi Biotec, Bitmovin and others), and six more Workday employers
+(GEA, Cognex, ZEISS, TRUMPF's student board, Miele, EMBL). Five boards had moved and are read at their new
+address (Trade Republic, GetYourGuide, Qonto, MaibornWolff, tonies). Choco is gone from the systems
+read here, and PwC's two worldwide lists hold no job in Germany. **ESO** in Garching joins the watchlist:
+paid internships in English that stand on no job board. So does **RWTH Aachen's** own job list, where chairs look
+for student assistants, some of them in English, that no student board shows (`_wl_rwth_rows`).
+
+What stands on a board read for the first time passes the age rule 60 ads a run, 600 wait, and for the rest
+the printed date decides. That limit went to every title that names tech work, in the order of the boards.
+With the first 52 of them on one day (2,639 ads) 35 of the 93 fitting ads would have been dropped as old, 30 of them student or
+junior jobs. Now tech ads that are new on a known board go first, then the new boards' student and junior jobs, and
+ads abroad and senior titles last ([main.py](src/main.py), `_board_queue`): 44 fitting ads of the new boards in the
+first run instead of 22, 76 after three, and no student or junior job lost.
+
+| Setting | Meaning | Default |
+|---|---|---|
+| `JOBHUNTER_WORKDAY_OWN_FACET` | `off`: the usual name of the filter or none | on |
+| `JOBHUNTER_WORKDAY_KNOWN_ADS` | `ask`: the pages of known ads are asked in every run again | skip |
+| `JOBHUNTER_STUDENT_CAPS` | `off`: every cap holds for student jobs too | on |
+| `JOBHUNTER_NEW_BOARD_ORDER` | `old`: on new boards every tech title comes first, as before | on |
+
+Limits: for an employer that lists only single places, a German town that neither place list knows is not
+asked for, and one whose list names no known place in Germany is still searched worldwide; the score without
+a cap is the model's own estimate; and a board read for the first time brings only ads the usual age rules
+let through.
+
+Tests: [test_fixes_1228_workday.py](tests/test_fixes_1228_workday.py),
+[test_fixes_1228_boards.py](tests/test_fixes_1228_boards.py).
+
+## The big boards read as complete lists (28 December 2026, third part)
+
+Every run read its sources without an error, and still nobody could say how much of the market it saw.
+So each big board was read whole once and held against what the pipeline had met in December.
+In one week LinkedIn, Indeed, the Bundesagentur für Arbeit and Adzuna held 767 different student,
+internship and beginner ads in Germany with tech work in the title. The pipeline had met 440 of them (57%): 66%
+of the student jobs and internships, 37% of the beginner jobs. By board: 89% of LinkedIn's, 64% of Indeed's, 43% of
+Adzuna's and 39% of the Bundesagentur's. An ad counts as met when any source had brought a job of the same employer with
+nearly the same title. Nothing had failed. The boards were asked
+word pairs ("Werkstudent Data Science"), and an ad that matches none of the pairs is never listed.
+
+**Now they are asked for every ad that carries the form in its words, and the filters decide.**
+
+| Board | Before | Now |
+|---|---|---|
+| Indeed ([indeed_lists.py](src/indeed_lists.py)) | 84 keyword searches | 53 lists, one per word ("werkstudent", "praktikum", "junior", the names of data work). Indeed ends every search near 600 results, so a longer list is asked for each state too |
+| LinkedIn ([scrapers.py](src/scrapers.py), `_LI_WIDE`) | two lists for North Rhine-Westphalia, 112 keyword searches, 10 ads an answer | seven lists for Germany first, 60 ads in the first answer; 30 keyword searches with the time left, one request each |
+| Bundesagentur ([ba_lists.py](src/ba_lists.py)) | 41 keyword searches for student jobs and internships | its own class for them read whole, and 17 words |
+| Adzuna (`_ADZUNA_LISTS`) | 20 searches, the newest 50 of each | eight lists back to the last read, at most 30 requests a run |
+
+*Indeed.* Over one week the 84 searches found 678 ads and the lists 4,028. Indeed marks 594 of that week's ads
+as internships or student jobs itself; 580 stood in the first version of the lists, and of the 14 others the
+three that were student jobs stand in the lists by state. In the state of that morning 31 of the new ads reached the scorer
+instead of 2.
+
+*LinkedIn* answers about 50 requests in a read, and half of them went to the pages of single ads. Its result page
+gives 60 ads in one answer and says how many there are in all. LinkedIn searches by meaning: "Werkstudent" and
+"Working Student" bring the same number of results. Joined with words of tech work, the first 60 results of two searches held
+29 of the 32 student and internship ads that eleven searches of the same day found together. A read now begins with the
+first page of seven lists, goes on in each until two pages bring nothing new of its kind, for half of the
+read at most, and only then asks for texts. One read with 44 answers looked at 790 results and found 100 postings
+no run had seen; of the 46 student, internship and beginner jobs among them 19 had come through no other source. What the
+lists add here is mostly time: an ad no longer waits for days until its keyword search has a turn (23 of the 112 had one
+in twelve days). The pace, the waits and the time of a read are the same.
+
+*Texts.* A LinkedIn ad mostly stands somewhere else as well. Before its page is asked, its text is looked for in
+this run's rows from Indeed and in the open index ([text_lookup.py](src/text_lookup.py)). A text of another job would
+be a score for another job, so employer and title must agree, a short title ("Werkstudent IT") needs the same town, an ad
+for another town counts only when two of them have one text, and copies whose texts differ give none. Tried on 3,723 ads of
+Indeed: 3,711 got their own text, 12 none, none another's. In that read 23 of 55 texts came this way, before the rule was that strict.
+
+*Bundesagentur.* Of the 155 ads of one week with tech work in the title that the rule on places lets through 60 had
+been met. The text of an ad is one request more: a run asks for 300, and the rest of
+the first reading follows in the next runs.
+
+*What passes.* The lists hold care, sales and restaurant jobs as well. An ad goes on when its title names tech work or its
+text names a tool of it (Python, Java, a dashboard, Power Platform): in the first week of Indeed and the Bundesagentur 109 ads
+reached the scorer, without this check 313.
+
+**The same fault in smaller readers.** Arbeitnow, XING, Stellenwerk and Absolventa kept only ads with a word from
+short lists of their own, which knew "data" and "software" but not "IT", "SAP" or "Digitalisierung": XING's left out 144 of 393
+fitting ads in two days. They now also take every title that the pipeline's own test ranks as a student, internship or beginner
+job in tech (`_wanted_title`). GermanTechJobs' feed held 1,983 ads and the first 300 were read, and of its 33 student and
+beginner ads of two weeks no run had seen 12; now all of the last two weeks are read. EY, Vodafone, Deloitte and others list links, and the first 60 were opened in every run: of the next 300 ads
+154 had never been seen. A page read once is no longer opened again (`_pages_to_read`), so each run goes on where the
+last one stopped, and the page itself says where the job is (EY's list holds the whole world).
+
+**An open list of entry jobs** (source "EntryJobsDACH"): the student, internship and junior jobs that 240 employers have on
+their own systems, one file a day, free to use. Its main use is a check from outside
+([coverage_check.py](src/coverage_check.py)): in the first email run of a Monday the email says how many of that list's tech jobs the
+pipeline had found by itself, and names the ones it had not. By hand on 28 December: 57 of 66 with the
+sources of that morning, and the open index held six of the nine others.
+
+The email also says how much of each board was read ("LinkedIn: 790 of 4,701 matching ads read, the most likely ones
+first"), and warns when a list could not be read to its end. One email now holds up to 150 jobs instead of 55, because a
+job past the limit never came back. If LinkedIn's result page cannot be read twice, the read goes on with the address
+that gives 10 ads an answer, and the email says so.
+
+| Setting | Meaning | Default |
+|---|---|---|
+| `JOBHUNTER_LINKEDIN_WIDE`, `JOBHUNTER_INDEED_LISTS`, `JOBHUNTER_BA_LISTS`, `JOBHUNTER_ADZUNA_LISTS` | `off`: that board as before | on |
+| `JOBHUNTER_TEXT_LOOKUP` | `off`: every LinkedIn text from its own page | on |
+| `JOBHUNTER_TITLE_TEST`, `JOBHUNTER_PAGE_MEMORY` | `off`: each reader's own words alone; the first pages of a list in every run | on |
+| `JOBHUNTER_ENTRY_LIST` | `off` leaves the open list out | on |
+| `JOBHUNTER_COVERAGE_CHECK` | `off`: no weekly check; `now`: in every run | on |
+
+Limits: LinkedIn decides how many requests it answers, and what ranks low in a list is not read; the figures compare titles, so
+an ad counts as "met" when the same employer had nearly the same title; the lists hold what the four boards
+show, not what stands on StepStone or on an employer's page alone; and the first reading of each list asks for a week, so the first
+email after this change can be longer than usual.
+
+Looked at and left out: karriere.nrw (1,364 ads, no fitting one), the ad lists of BITE (425, none) and HRworks (10 ads),
+greenjobs (one fitting ad among 91).
+
+Tests: [test_fixes_1228_coverage.py](tests/test_fixes_1228_coverage.py).
+
 ## Evidence retrieval (RAG)
 
 An optional layer that checks every job against what the candidate can actually show. For
@@ -2047,7 +2275,7 @@ not been re-measured.
 | Figure | Value | Measured | Source |
 |---|---|---|---|
 | Offline tests | 4,492 collected, run in CI on every push | 2026-12-10 | `pytest --collect-only -q`, Python 3.11, `constraints.txt` |
-| Configured company boards | 317 distinct slugs + 43 Workday tenants | 2026-12-02 | [config.py](src/config.py) |
+| Configured company boards | 372 boards + 47 Workday tenants | 2026-12-28 | [config.py](src/config.py) |
 | Postings scraped per run | 8,589 to 9,019 before dedup, 7,415 to 7,776 after | 2026-07-19 and 07-20 (4 runs) | [run_stats.jsonl](data/run_stats.jsonl) |
 | Posting IDs in seen-state | 26,501 | 2026-07-20 snapshot | [seen_jobs.json](data/seen_jobs.json) |
 | Postings sent to Claude | 252 (20 reached the digest) | 2026-09-04 | commit `7d68eba` message |

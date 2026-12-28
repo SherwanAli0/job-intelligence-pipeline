@@ -309,6 +309,7 @@ class TestGermanyWideSources:
         # The facet is no longer opt-in: a tenant configured without the flag
         # is offered it too, with the same fallback.
         calls.clear()
+        scrapers._WD_OWN_FACETS.clear()         # another run (2026-12-28)
         scrapers._workday_cxs_tenant(("stryker", "wd1", "StrykerCareers", "working student"))
         assert calls[0] == {"locationCountry": [scrapers._WD_COUNTRY_DE]} and calls[1] == {}
 

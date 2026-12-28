@@ -417,9 +417,10 @@ class TestWorkdayPutsStudentRolesFirst:
         calls = self._tenant(monkeypatch, lambda s, f, o: (400, []) if f else (200, []))
         scrapers._workday_cxs_tenant(("intel", "wd1", "External"))
         first = scrapers._WD_STUDENT_SEARCHES[0]
-        assert calls[:2] == [(first, True, 0), (first, False, 0)]
+        # Since 2026-12-28 its whole list is asked once for a filter of its own; it has none.
+        assert calls[:3] == [(first, True, 0), ("", False, 0), (first, False, 0)]
         # Once the tenant has rejected the facet it is not offered again.
-        assert not any(f for (s, f, o) in calls[2:])
+        assert not any(f for (s, f, o) in calls[3:])
         assert {s for (s, f, o) in calls} == {*scrapers._WD_STUDENT_SEARCHES, *scrapers._WD_FULLTIME_SEARCHES, ""}
 
     def test_german_postings_rank_above_foreign_ones_within_student_titles(self, monkeypatch):
@@ -450,6 +451,7 @@ class TestWorkdayPutsStudentRolesFirst:
         """Under a time limit the later searches are the ones that get cut."""
         calls = self._tenant(monkeypatch, lambda s, f, o: (400, []) if f else (200, []))
         scrapers._workday_cxs_tenant(("intel", "wd1", "External"))
+        assert calls.pop(1) == ("", False, 0)       # the look-up of its own filter (2026-12-28)
         order = list(dict.fromkeys(s for (s, f, o) in calls))
         assert order == [*scrapers._WD_STUDENT_SEARCHES, "", *scrapers._WD_FULLTIME_SEARCHES]
 

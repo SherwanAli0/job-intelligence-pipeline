@@ -217,6 +217,9 @@ def _other_site_html(j: dict) -> str:
             + "; ".join(parts) + "</span>")
 
 
+_NOTES_SHOWN = 8              # plain facts about the run, in grey under the warnings
+
+
 def _build_html(jobs: list[dict], warnings: list[str] | None = None,
                 notes: list[str] | None = None, by_hand: list[dict] | None = None) -> str:
     today = date.today().strftime("%d %b %Y")
@@ -244,10 +247,11 @@ def _build_html(jobs: list[dict], warnings: list[str] | None = None,
     # Plain facts about this run (which sources were checked), in grey. Not
     # warnings: they are the proof that a quiet day was a checked day.
     # Five since 2026-12-04: a run every two hours already has four, and the
-    # web-search line is the fifth.
+    # web-search line is the fifth. Eight since 2026-12-28: how much of LinkedIn, Indeed
+    # and the Bundesagentur was read, and on Mondays the check from outside.
     if notes:
         # Escaped like everything else that comes from a board (2026-12-04).
-        items = "".join(f"<div>{html.escape(str(n), quote=False)}</div>" for n in notes[:5])
+        items = "".join(f"<div>{html.escape(str(n), quote=False)}</div>" for n in notes[:_NOTES_SHOWN])
         warn_html += (
             f'<div style="background:#f9fafb;border:1px solid #e5e7eb;color:#4b5563;'
             f'border-radius:8px;padding:8px 14px;margin:10px 28px 0;font-size:12px;">'
@@ -411,6 +415,8 @@ def _build_html(jobs: list[dict], warnings: list[str] | None = None,
         # Evidence table rides on tailor_html so the flag-off HTML is byte-identical.
         tailor_html += _evidence_html(j)
 
+        # An ad of the open index names the system it was found on as well (2026-12-28).
+        source = f"{j.get('source') or ''} ({j['_origin']})" if j.get("_origin") else j.get("source")
         url = str(j.get("url") or "")
         title_html = (
             f'<a href="{html.escape(url, quote=True)}" style="font-weight:600;color:#111827;'
@@ -430,7 +436,7 @@ def _build_html(jobs: list[dict], warnings: list[str] | None = None,
             <span style="background:{color};color:#fff;padding:3px 10px;border-radius:12px;font-size:13px;font-weight:600;">
               {j['score']} \u2014 {label}
             </span><br>
-            <span style="color:#9ca3af;font-size:11px;">{esc(j.get('source'))}</span>
+            <span style="color:#9ca3af;font-size:11px;">{esc(source)}</span>
           </td>
         </tr>"""
         if j.get("near_miss"):
@@ -622,6 +628,36 @@ def send_email(jobs: list[dict], warnings: list[str] | None = None,
     html = _build_html(jobs, warnings, notes, by_hand)
     msg.attach(MIMEText(html, "html"))
 
+    return _deliver(msg, gmail_user, gmail_pass, gmail_to,
+                    f"Sent digest with {len(jobs)} jobs ({fresh_count} fresh"
+                    + (f", {listed} to check by hand" if by_hand else "") + ")")
+
+
+def send_quiet_note(line: str, warnings: list[str] | None = None, notes: list[str] | None = None) -> bool:
+    """The short email of a run without matches (main._quiet_line), with its warnings and
+    notes. True only on confirmed delivery."""
+    gmail_user = os.environ.get("GMAIL_USER")
+    gmail_pass = os.environ.get("GMAIL_APP_PASSWORD")
+    gmail_to   = os.environ.get("GMAIL_TO", gmail_user)
+    if not gmail_user or not gmail_pass:
+        print("  [Email] GMAIL_USER or GMAIL_APP_PASSWORD not set, skipping.")
+        return False
+    msg = MIMEMultipart("alternative")
+    msg["Subject"] = f"No new job matches \u2014 {date.today().strftime('%d %b %Y')}"
+    msg["From"]    = gmail_user
+    msg["To"]      = gmail_to
+    small = "".join(f"<p style=\"margin:8px 0 0;font-size:12px;color:{colour};\">{html.escape(str(t), quote=False)}</p>"
+                    for colour, texts in (("#991b1b", (warnings or [])[:5]), ("#6b7280", (notes or [])[:_NOTES_SHOWN]))
+                    for t in texts)
+    msg.attach(MIMEText(
+        '<!DOCTYPE html><html><head><meta charset="UTF-8"></head>'
+        '<body style="font-family:-apple-system,BlinkMacSystemFont,\'Segoe UI\',sans-serif;color:#111827;padding:16px;">'
+        f'<p style="margin:0;font-size:14px;">{html.escape(line, quote=False)}</p>{small}</body></html>', "html"))
+    return _deliver(msg, gmail_user, gmail_pass, gmail_to, "Sent the short email of a run without matches")
+
+
+def _deliver(msg, gmail_user: str, gmail_pass: str, gmail_to: str, sent_line: str) -> bool:
+    """Hand one email to Gmail. True only on confirmed delivery."""
     # Three attempts with a short backoff: a dropped connection or a
     # transient 4xx from Gmail should not cost the day's digest. A persistent
     # failure (revoked app password) still ends in False, and main.main()
@@ -648,8 +684,7 @@ def send_email(jobs: list[dict], warnings: list[str] | None = None,
             # sendmail() returned, so Gmail accepted the message; only the
             # closing QUIT failed. Retrying here would send the digest twice.
             print(f"  [Email] delivered; ignoring an error while closing: {_error_for_log(e, gmail_user, gmail_to)}")
-        print(f"  [Email] Sent digest with {len(jobs)} jobs ({fresh_count} fresh"
-              + (f", {listed} to check by hand" if by_hand else "") + f") to {_recipient_for_log(gmail_to)}"
+        print(f"  [Email] {sent_line} to {_recipient_for_log(gmail_to)}"
               + (f" (attempt {attempt})" if attempt > 1 else ""))
         return True
     print(f"  [Email] Failed: {_error_for_log(last_error, gmail_user, gmail_to)}")
